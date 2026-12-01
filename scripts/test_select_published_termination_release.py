@@ -66,7 +66,7 @@ class SelectionTests(unittest.TestCase):
         with patch.object(selection.alerts, 'send') as send, patch.object(selection, 'aws_s3') as aws:
             with self.assertRaisesRegex(ValueError, 'requires non-empty'):
                 selection.run(self.args, 'webhook')
-            self.assertIn('Termination selection failed', send.call_args.args[1])
+            self.assertIn('Website selection needs attention', send.call_args.args[1])
             aws.assert_not_called()
 
     def exercise_selector(self, apply, fail=False, latest=False):
@@ -109,22 +109,18 @@ class SelectionTests(unittest.TestCase):
             else:
                 self.assertFalse(record.exists())
                 aws.assert_not_called()
-            title = ('Termination selection failed' if fail else 'Termination release selected and verified'
-                     if apply else 'Termination selection preview — no writes')
-            expected = [
-                f'{":rotating_light:" if fail else ":information_source:"} *{title}*',
-                '*Applies to:* Latest checked dataset (`latest-validated`)' if latest
-                else '*Applies to:* Public website (`website-release`)',
-                '*Was showing:* `(unset)`' if latest else '*Was showing:* `release-A`',
-                '*Now showing:* `release-B`',
-                '*Approver:* `Operator`',
-                '*Reason:* `Review`',
-                f"*Selection status:* `{audit['status']}`",
-            ]
+            message = send.call_args.args[1]
+            self.assertIn('Release: `release-B`', message)
+            self.assertIn('<https://github.com/owner/repo/actions/runs/123|Open GitHub run>', message)
+            self.assertNotIn('Operator', message)
+            self.assertNotIn('Public pointer verification failed', message)
             if fail:
-                expected.append('```Public pointer verification failed```')
-            expected.append('<https://github.com/owner/repo/actions/runs/123|Open run and selection record>')
-            self.assertEqual(send.call_args.args[1], '\n'.join(expected))
+                self.assertIn('could not confirm which release is selected', message)
+            elif apply:
+                self.assertIn('Website dataset selection verified', message)
+            else:
+                self.assertIn('selection check finished', message)
+                self.assertIn('No release selected' if latest else 'release-A', message)
 
     def test_dry_run_keeps_r2_read_only(self):
         self.exercise_selector(apply=False)

@@ -20,6 +20,7 @@ import uuid
 
 import alerts
 from select_published_termination_release import RECORDS_BUCKET, upload_record_key
+import termination_notifications as notifications
 
 ROOT = Path(__file__).resolve().parent.parent
 # Directory whose `aws` command is the stdlib client. Publication children see
@@ -256,13 +257,15 @@ def run(args, executor=execute):
         scientific = json.loads((analysis / 'run-report.json').read_text())
         if scientific.get('status') != 'passed' or scientific.get('validation', {}).get('mode') != 'enforce' or scientific['validation'].get('status') != 'passed':
             raise RuntimeError('Scientific run did not pass enforced validation')
-        alerts.send(webhook, alerts.validation_alert(scientific['validation'], {'release': release_id}, blocked=False))
+        data_warning = scientific['validation']['warnings'] or scientific['validation']['errors']
+        if data_warning:
+            alerts.send(webhook, notifications.candidate_warning(release_id, coverage=False))
         step('build', [args.release_python, scimap / 'scripts/build_termination_release.py', '--analysis-dir', analysis,
              '--release-id', release_id, '--output', release])
         manifest = json.loads((release / 'manifest.json').read_text())
         warnings = manifest.get('release_validation', {}).get('warnings', [])
         if warnings:
-            alerts.send(webhook, alerts.message('warning', 'Termination release coverage warnings', {'release': release_id}, warnings))
+            alerts.send(webhook, notifications.candidate_warning(release_id, coverage=True))
         if args.publish:
             upload_record = work / 'upload-record.json'
             # Flags match publish_termination_release.py at the pinned website
@@ -284,14 +287,9 @@ def run(args, executor=execute):
                 step('latest', [args.release_python, scimap / 'scripts/select_termination_release.py', '--upload-record', upload_record,
                      '--pointer', 'latest-validated', '--apply', '--record', work / 'selection-record.json'], publish=True)
         report['status'] = 'passed'
-        outcome = 'Candidate published' if args.publish else 'Local candidate built; nothing uploaded'
-        url = alerts.ci_run_url()
-        if alerts.send(webhook, '\n'.join(filter(None, [
-            f'{outcome}: {alerts.escape(release_id)}',
-            f'Report: {alerts.escape(str(report_path))}',
-            'Website selection was not changed.',
-            f'<{url}|Open run and reports>' if url else '',
-        ]))):
+        reference_match = not (data_warning or warnings) and notifications.reference_tables_match(scientific)
+        if alerts.send(webhook, notifications.candidate_ready(
+                release_id, uploaded=args.publish, reference_match=reference_match)):
             mark_slack_reported()
     except BaseException as error:
         report['status'] = 'failed'
@@ -300,9 +298,7 @@ def run(args, executor=execute):
         if report['stages']:
             report['stages'][-1]['status'] = 'failed'
         # A publisher may have completed before a later pointer failure. Do not claim otherwise.
-        if alerts.send(webhook, alerts.message('error', f'Termination daily run failed at {stage}',
-                    {'release': release_id, 'report': str(report_path), 'stage': stage},
-                    [alerts.code_block(alerts.failure_reason(error)), 'Website selection was not changed. Inspect stage logs before retrying with a new release ID.'])):
+        if alerts.send(webhook, notifications.candidate_failed(stage, release_id)):
             mark_slack_reported()
         raise
     finally:

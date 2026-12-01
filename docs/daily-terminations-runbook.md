@@ -90,7 +90,7 @@ forces `AWS_REGION=auto`, and ignores `AWS_CONFIG_FILE` and
 `AWS_SHARED_CREDENTIALS_FILE`. A real-AWS region or config file makes R2 return
 HTTP 400. A missing secret, a missing object, or a checksum mismatch fails the
 fetch step before the orchestrator starts. When the Slack webhook is set, the
-alert is `Daily input fetch failed — nothing was published`.
+alert says the NIH and NSF daily run stopped while fetching the files it needs.
 `latest-validated` and `website-release` are not changed.
 
 `SCIMAP_INPUT_ROOT` is not a workflow input. The fetch step writes the two
@@ -103,7 +103,7 @@ those paths.
 2. Actions → **Daily termination candidate** → **Run workflow** on the reviewed branch.
 3. `as_of` blank uses the current UTC date. Set `YYYY-MM-DD` to replay a cutoff.
 4. Leave `publish` false for the first hosted run. That run still downloads the private county file, so it reads R2. It does not upload a release or move a pointer. Use it to confirm the toolchain, the scientific job, and the 180-minute hosted-runner memory and disk limit. That fit was not measured in this change.
-5. Set `publish` true only when an immutable upload is intended. A missing or blank R2 secret fails at the fetch step before capture. The Slack alert names `Daily input fetch`, and neither pointer is written. If fetch succeeded, the same credentials are present for publication.
+5. Set `publish` true only when an immutable upload is intended. A missing or blank R2 secret fails at the fetch step before capture. The Slack alert directs the SciMap operations owner to the GitHub run. If fetch succeeded, the same credentials are present for publication.
 6. Set `historical` true to keep `latest-validated` where it is. `publish` must also be true if the immutable objects should be stored. Historical never selects a pointer.
 
 The daily and selection workflows share `termination-release-publication`, so

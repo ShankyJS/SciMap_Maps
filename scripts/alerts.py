@@ -48,10 +48,16 @@ def check_lines(validation, statuses=("error", "warning")):
     return lines
 
 
+def ci_repo_url():
+    parts = [os.environ.get(name, "").strip() for name in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY")]
+    return "/".join(parts) if all(parts) else None
+
+
 def ci_run_url():
     """GitHub Actions run page, where the scheduled workflow keeps run-report.json as an artifact."""
-    parts = [os.environ.get(name, "").strip() for name in ("GITHUB_SERVER_URL", "GITHUB_REPOSITORY", "GITHUB_RUN_ID")]
-    return "{}/{}/actions/runs/{}".format(*parts) if all(parts) else None
+    repo = ci_repo_url()
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    return f"{repo}/actions/runs/{run_id}" if repo and run_id else None
 
 
 def warning_summary(validation):

@@ -10,7 +10,8 @@ import run_daily_terminations as daily
 
 
 class DailyTests(unittest.TestCase):
-    def exercise(self, fail=None, publish=True, historical=False):
+    def exercise(self, fail=None, publish=True, historical=False, *, reference_match=False,
+                 data_warning=False, coverage_warning=True):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -32,10 +33,21 @@ class DailyTests(unittest.TestCase):
                 raise RuntimeError('Institution Example has material loss with zero grants')
             if log.stem == 'science':
                 (root / 'run/analysis').mkdir()
-                (root / 'run/analysis/run-report.json').write_text(json.dumps({'status': 'passed', 'validation': {'mode': 'enforce', 'status': 'passed', 'warnings': [], 'errors': [], 'checks': []}}))
+                (root / 'run/analysis/run-report.json').write_text(json.dumps({
+                    'status': 'passed',
+                    'validation': {'mode': 'enforce', 'status': 'passed', 'errors': [],
+                                   'warnings': ['Example warning'] if data_warning else [], 'checks': []},
+                    'comparison': {'files': {'states.csv': {
+                        'keys_added': 0, 'keys_removed': 0, 'coordinate_keys_changed': 0,
+                        'changed_values': 0 if reference_match else 1,
+                    }}},
+                }))
             if log.stem == 'build':
                 (root / 'run/release').mkdir()
-                (root / 'run/release/manifest.json').write_text(json.dumps({'release_validation': {'status': 'passed', 'warnings': ['Guam missing geometry']}}))
+                (root / 'run/release/manifest.json').write_text(json.dumps({
+                    'release_validation': {'status': 'passed',
+                                           'warnings': ['Guam missing geometry'] if coverage_warning else []},
+                }))
             if log.stem == 'publish':
                 (root / 'run/upload-record.json').write_text('{"status":"published","release_id":"test"}')
         publish_env = {}
@@ -49,11 +61,12 @@ class DailyTests(unittest.TestCase):
             if fail:
                 with self.assertRaises(RuntimeError):
                     daily.run(args, executor)
-                alerts = [call.args[1] for call in send.call_args_list if call.args[1]]
-                self.assertIn(f'failed at {fail}', alerts[-1])
-                self.assertIn('Institution Example', alerts[-1])
             else:
                 daily.run(args, executor)
+            self.messages = [call.args[1] for call in send.call_args_list if call.args[1]]
+            if fail:
+                self.assertIn('Hold publication', self.messages[-1])
+                self.assertNotIn('Institution Example', self.messages[-1])
         report = json.loads((root / 'run/daily-report.json').read_text())
         return calls, commands, report
 
@@ -116,6 +129,20 @@ class DailyTests(unittest.TestCase):
     def test_local_default_never_publishes(self):
         calls, _, _ = self.exercise(publish=False)
         self.assertEqual(calls[-1][0], 'build')
+        self.assertIn('test build finished', self.messages[-1])
+
+    def test_reference_match_still_uploads_and_advances_candidate_preview(self):
+        calls, _, _ = self.exercise(reference_match=True, coverage_warning=False)
+        self.assertEqual(calls[-1][0], 'latest')
+        self.assertEqual(len(self.messages), 1)
+        self.assertIn('tables match the reference', self.messages[0])
+
+    def test_warnings_keep_a_reference_match_in_the_review_path(self):
+        self.exercise(reference_match=True, data_warning=True)
+        self.assertEqual(len(self.messages), 3)
+        self.assertIn('data checks flagged a warning', self.messages[0])
+        self.assertIn('map coverage needs a check', self.messages[1])
+        self.assertIn('candidate ready for review', self.messages[2])
 
     def test_credentials_only_reach_publishing_children(self):
         with patch.dict(daily.os.environ, {
@@ -193,7 +220,7 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(report['failed_stage'], 'publish')
         self.assertIn('SCIMAP_PUBLISH_CONCURRENCY', report['error'])
-        self.assertIn('Website selection was not changed', message)
+        self.assertIn('The public website selection stayed the same.', message)
         self.assertFalse(report['website_selection_changed'])
 
     def test_account_id_can_supply_the_endpoint(self):
@@ -222,8 +249,8 @@ class DailyTests(unittest.TestCase):
         self.assertFalse(report['website_selection_changed'])
         self.assertIn('Missing publication credentials', report['error'])
         self.assertIn('latest-validated and website-release were not changed', report['error'])
-        self.assertIn('failed at publish', message)
-        self.assertIn('Website selection was not changed', message)
+        self.assertIn('stopped while preparing or uploading the candidate', message)
+        self.assertIn('The public website selection stayed the same.', message)
 
     def test_workflow_pins_aws_publisher_and_keeps_gates(self):
         text = Path(__file__).resolve().parents[1].joinpath('.github/workflows/daily-terminations.yml').read_text()
@@ -282,8 +309,8 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(report['failed_stage'], 'science')
         self.assertFalse(report['website_selection_changed'])
         self.assertIn('enforced validation', report['error'])
-        self.assertIn('failed at science', message)
-        self.assertIn('Website selection was not changed', message)
+        self.assertIn('stopped while checking the NIH and NSF data', message)
+        self.assertIn('The public website selection stayed the same.', message)
 
 
     def test_execute_keeps_the_stage_log(self):

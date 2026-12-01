@@ -158,21 +158,16 @@ jobs:
         working-directory: analysis
         env:
           SCIMAP_ALERT_WEBHOOK_URL: ${{ secrets.SCIMAP_ALERT_WEBHOOK_URL }}
-          INPUT_ERROR: ${{ runner.temp }}/input-fetch-error.txt
+          INPUT_RESULT: ${{ steps.inputs.outcome }}
         run: |
           python3 - <<'PY'
           import os
-          from pathlib import Path
           import sys
           sys.path.insert(0, 'scripts')
           import alerts
-          detail = 'See the failed setup step'
-          title = 'Daily runtime setup'
-          error_path = Path(os.environ.get('INPUT_ERROR', ''))
-          if error_path.is_file():
-              detail = error_path.read_text()[:1500]
-              title = 'Daily input fetch'
-          if alerts.send(alerts.webhook_from_env(), alerts.run_failed(title, RuntimeError(detail), {})):
+          import termination_notifications as notifications
+          stage = 'inputs' if os.environ.get('INPUT_RESULT') == 'failure' else 'setup'
+          if alerts.send(alerts.webhook_from_env(), notifications.candidate_failed(stage)):
               output = os.environ.get('GITHUB_OUTPUT', '').strip()
               if output:
                   with open(output, 'a') as handle:
@@ -191,7 +186,7 @@ jobs:
           if-no-files-found: warn
 
   report-unalerted-failure:
-    needs: candidate
+    needs: [preflight, candidate]
     if: "(failure() || cancelled()) && needs.candidate.outputs.slack_reported != 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -206,24 +201,18 @@ jobs:
         env:
           SCIMAP_ALERT_WEBHOOK_URL: ${{ secrets.SCIMAP_ALERT_WEBHOOK_URL }}
           CANDIDATE_RESULT: ${{ needs.candidate.result }}
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
         run: |
           python3 - <<'PY'
           import os
           import sys
           sys.path.insert(0, 'scripts')
           import alerts
-          result = os.environ.get('CANDIDATE_RESULT', 'failure')
-          webhook = alerts.webhook_from_env()
-          text = alerts.message(
-              'error',
-              f'Candidate job {result} before it reported',
-              {'result': result},
-              [
-                  'The candidate runner ended without recording a Slack alert.',
-                  'Nothing in this job writes a selection pointer.',
-                  'Inspect the run before retrying. Use a new release ID if any objects were uploaded.',
-              ],
+          import termination_notifications as notifications
+          text = notifications.candidate_stopped(
+              os.environ.get('CANDIDATE_RESULT'),
+              preflight_failed=os.environ.get('PREFLIGHT_RESULT') == 'failure',
           )
-          if not alerts.send(webhook, text):
+          if not alerts.send(alerts.webhook_from_env(), text):
               sys.exit(1)
           PY
