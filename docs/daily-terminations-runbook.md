@@ -10,29 +10,28 @@ flag and does not create GitHub secrets or variables.
 
 The workflow installs the pinned toolchain on the runner and caches it: R
 4.6.1 from `r-version.txt`, every package in `r-packages.lock.csv`, Python
-3.12, pandas 2.2.3, geopandas 1.1.0, Tippecanoe 2.79.0, AWS CLI 2.40.0, and
-rclone 1.75.1. The runtime check still requires AWS CLI v2 with
-`put-object --if-none-match` and `list-objects-v2 --no-paginate`, and rclone
-1.75.1, because pointer selection at the pinned website revision still calls
-rclone. Memory and time for a full scientific run on the hosted runner were
+3.12, pandas 2.2.3, geopandas 1.1.0, Tippecanoe 2.79.0, and AWS CLI 2.40.0.
+The runtime check requires AWS CLI v2 with `put-object --if-none-match` and
+`list-objects-v2 --no-paginate`. Memory and time for a full scientific run on the hosted runner were
 not measured. The first manual run below is how the team confirms they fit.
 
-Website tooling is pinned to `ca167515757a295df811d8a9df7a40b80a3c1f37` on
-https://github.com/clvcooke/scimap/pull/49. That is the newest commit on that
-pull request that contains the AWS CLI publisher and whose checks passed
-(`release-tooling`, `test`, and Cloudflare Pages on 2026-11-19). The publisher
-scripts are unchanged since `c118efe46779e4748dc08426829bc7adb93d6756`.
-`publish_termination_release.py` reads `R2_ACCESS_KEY_ID`,
-`R2_SECRET_ACCESS_KEY`, and `R2_ENDPOINT` or `R2_ACCOUNT_ID`. It does not call
-rclone. `select_termination_release.py` at this pin still calls rclone for
-pointer reads and writes. The daily orchestrator derives the `r2` rclone remote
-from `R2_*` for publication children only.
+Website tooling is pinned to `8a266bb3b4ab36f2e5dc57a024b9761a7ba7431f` on
+https://github.com/clvcooke/scimap/pull/49. That commit incorporates the
+reviewed AWS CLI selector from https://github.com/clvcooke/scimap/pull/52.
+Both the publisher and selector read
+`R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_ENDPOINT` (which the
+orchestrator can derive from `R2_ACCOUNT_ID`). R2 requests use `--region auto`.
+The publisher and private receipt writer use the existing AWS CLI-compatible
+transport, with a bounded upload pool for the publisher. Selection of
+`latest-validated` uses the installed AWS CLI and verifies the pointer in R2
+and at the public URL.
+The release builder passes arguments to `terminations.py`, so it uses local
+mode and never invokes that script's legacy no-argument uploader.
 
-This pin is for the release scripts, not the deployed website. Neither
-workflow deploys website code, so the site can ship independently. When the
-release tools need a fix or the site requires a new dataset format, test the
-new tooling against the site and update the `clvcooke/scimap` checkout ref in
-both `daily-terminations.yml` and `select-termination-release.yml` together.
+This pin is for the daily release scripts, not the deployed website. The
+separate `select-termination-release.yml` keeps its own pin and existing AWS
+CLI transport. Neither workflow deploys website code. Review and test each pin
+before updating the workflow that uses it.
 
 Neither pointer moves unless a later selection command succeeds.
 The daily workflow only moves `latest-validated.json` after a non-historical
@@ -59,7 +58,7 @@ There is no runner registration step. Preflight and the candidate job both use
 stay `contents: read` and add `actions: write` so the toolchain caches can be
 saved. The runtime check requires Python 3.12, pandas 2.2.3, geopandas 1.1.0,
 Tippecanoe 2.79.0, AWS CLI v2 with `put-object --if-none-match` and
-`list-objects-v2 --no-paginate`, and rclone 1.75.1.
+`list-objects-v2 --no-paginate`.
 
 ## Private county input
 
@@ -173,20 +172,12 @@ or Slack notification failed. Read the public pointer before retrying.
 
 ### Manual fallback
 
-If GitHub Actions is unavailable, use the original selector from a clean
-website checkout at `ca167515757a295df811d8a9df7a40b80a3c1f37`. Coordinate
-with the daily/selection workflow operators so no publish or selection runs in
-parallel. Retrieve the receipt from private records or an archived artifact.
-Export the remote from the same R2 values in a private shell. Do not commit them.
-
-```sh
-export RCLONE_CONFIG_R2_TYPE=s3
-export RCLONE_CONFIG_R2_PROVIDER=Cloudflare
-export RCLONE_CONFIG_R2_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID"
-export RCLONE_CONFIG_R2_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY"
-export RCLONE_CONFIG_R2_ENDPOINT="$R2_ENDPOINT"
-export RCLONE_CONFIG_R2_NO_CHECK_BUCKET=true
-```
+If GitHub Actions is unavailable, use the AWS CLI selector from a clean
+website checkout at the daily workflow pin above. Coordinate with the
+daily/selection workflow operators so no publish or selection runs in parallel.
+Retrieve the receipt from private records or an archived artifact. Put AWS CLI
+v2 on `PATH` and set `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and
+`R2_ENDPOINT` in a private shell. Do not commit those values.
 
 Read the current pointer before changing it. `latest-validated` is the daily pointer. `website-release` is the public site and needs `--approved-by` and `--reason` recording a real approval. The acceptance demonstration uses `latest-validated` only.
 

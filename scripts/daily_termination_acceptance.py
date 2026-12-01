@@ -16,7 +16,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / '.github' / 'workflows' / 'daily-terminations.yml'
-WEBSITE_PIN = 'ca167515757a295df811d8a9df7a40b80a3c1f37'
+WEBSITE_PIN = '8a266bb3b4ab36f2e5dc57a024b9761a7ba7431f'
 ENDPOINT = 'https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com'
 
 
@@ -31,8 +31,7 @@ def workflow_checks(text, fetch_text):
         'r2_env': check(
             'R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}' in text
             and 'R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}' in text
-            and f'R2_ENDPOINT: {ENDPOINT}' in text
-            and 'RCLONE_CONFIG_R2_' not in text,
+            and f'R2_ENDPOINT: {ENDPOINT}' in text,
             'workflow passes R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, and R2_ENDPOINT',
         ),
         'schedule_gate': check("vars.SCIMAP_DAILY_ENABLED == 'true'" in text, 'schedule stays behind SCIMAP_DAILY_ENABLED'),
@@ -78,13 +77,10 @@ def tool_check():
     version_text = (version.stdout or version.stderr).strip()
     put = subprocess.run(['aws', 's3api', 'put-object', 'help'], capture_output=True, text=True, env=env)
     listing = subprocess.run(['aws', 's3api', 'list-objects-v2', 'help'], capture_output=True, text=True, env=env)
-    rclone = subprocess.run(['rclone', 'version'], capture_output=True, text=True)
-    rclone_line = (rclone.stdout or '').splitlines()[:1]
     return {
         'aws_cli': check(version.returncode == 0 and version_text.startswith('aws-cli/2.'), version_text),
         'put_object_if_none_match': check(put.returncode == 0 and '--if-none-match' in put.stdout, 'put-object help advertises --if-none-match'),
         'list_objects_no_paginate': check(listing.returncode == 0 and '--no-paginate' in listing.stdout, 'list-objects-v2 help advertises --no-paginate'),
-        'rclone_for_selector': check(rclone.returncode == 0 and rclone_line == ['rclone v1.75.1'], rclone_line[0] if rclone_line else 'rclone not installed'),
         'live_r2': check(True, 'not contacted'),
     }
 

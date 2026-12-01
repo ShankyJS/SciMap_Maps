@@ -165,16 +165,9 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(publishing['R2_ACCESS_KEY_ID'], 'access')
         self.assertEqual(publishing['R2_SECRET_ACCESS_KEY'], 'secret')
         self.assertEqual(publishing['R2_ENDPOINT'], 'https://example.r2.cloudflarestorage.com')
-        self.assertEqual(publishing['RCLONE_CONFIG_R2_SECRET_ACCESS_KEY'], 'secret')
-        self.assertEqual(publishing['RCLONE_CONFIG_R2_ACCESS_KEY_ID'], 'access')
-        self.assertEqual(publishing['RCLONE_CONFIG_R2_TYPE'], 's3')
-        self.assertEqual(publishing['RCLONE_CONFIG_R2_PROVIDER'], 'Cloudflare')
-        self.assertEqual(publishing['RCLONE_CONFIG_R2_ENDPOINT'], 'https://example.r2.cloudflarestorage.com')
-        self.assertEqual(publishing['RCLONE_CONFIG_R2_NO_CHECK_BUCKET'], 'true')
-        self.assertTrue(publishing['PATH'].startswith(str(daily.PUBLISHER_AWS) + daily.os.pathsep))
-        self.assertFalse(plain['PATH'].startswith(str(daily.PUBLISHER_AWS) + daily.os.pathsep))
+        self.assertFalse(any(name.startswith('RCLONE_') for name in publishing))
 
-    def test_publish_step_sets_a_bounded_upload_pool(self):
+    def test_only_publisher_uses_pool_and_selector_uses_aws_cli(self):
         captured = {}
 
         def fake_popen(command, stdout=None, stderr=None, env=None):
@@ -198,12 +191,21 @@ class DailyTests(unittest.TestCase):
             work = Path(tmp)
             daily.execute(['python3', 'publish_termination_release.py'], work / 'publish.log', publish=True)
             publishing = captured['env']
+            daily.execute(['aws', 's3api', 'put-object'], work / 'retain-upload-record.log', publish=True)
+            retaining = captured['env']
             daily.execute(['python3', 'select_termination_release.py'], work / 'latest.log', publish=True)
             selecting = captured['env']
+            self.assertEqual(selecting['PATH'], daily.os.environ['PATH'])
         self.assertEqual(publishing['SCIMAP_PUBLISH_CONCURRENCY'], '32')
         self.assertEqual(publishing['SCIMAP_PUBLISH_POOL_DIR'], str(work / 'publish-pool'))
         self.assertTrue(publishing['PATH'].startswith(str(daily.PUBLISHER_AWS) + daily.os.pathsep))
+        self.assertNotIn('SCIMAP_PUBLISH_POOL_DIR', retaining)
         self.assertNotIn('SCIMAP_PUBLISH_POOL_DIR', selecting)
+        self.assertEqual(retaining['PATH'], publishing['PATH'])
+        self.assertEqual(retaining['R2_ACCESS_KEY_ID'], 'access')
+        self.assertNotIn('AWS_ACCESS_KEY_ID', selecting)
+        self.assertEqual(selecting['R2_ACCESS_KEY_ID'], 'access')
+        self.assertFalse(any(name.startswith('RCLONE_') for name in selecting))
 
     def test_bad_concurrency_fails_before_capture(self):
         calls = []
@@ -234,7 +236,7 @@ class DailyTests(unittest.TestCase):
             self.assertEqual(missing, [])
             self.assertEqual(endpoint, 'https://abc123.r2.cloudflarestorage.com')
             publishing = daily.child_environment(True)
-        self.assertEqual(publishing['RCLONE_CONFIG_R2_ENDPOINT'], 'https://abc123.r2.cloudflarestorage.com')
+        self.assertEqual(publishing['R2_ENDPOINT'], 'https://abc123.r2.cloudflarestorage.com')
         self.assertEqual(publishing['R2_ACCOUNT_ID'], 'abc123')
 
     def test_missing_credentials_do_not_publish_or_move_pointers(self):
@@ -253,10 +255,13 @@ class DailyTests(unittest.TestCase):
         self.assertIn('The public website selection stayed the same.', message)
 
     def test_workflow_pins_aws_publisher_and_keeps_gates(self):
-        text = Path(__file__).resolve().parents[1].joinpath('.github/workflows/daily-terminations.yml').read_text()
-        self.assertIn('ref: ca167515757a295df811d8a9df7a40b80a3c1f37', text)
+        root = Path(__file__).resolve().parents[1]
+        text = root.joinpath('.github/workflows/daily-terminations.yml').read_text()
+        for path in ('scripts/install_daily_toolchain.sh', 'scripts/daily_termination_acceptance.py'):
+            self.assertNotIn('rclone', root.joinpath(path).read_text().lower())
+        self.assertNotIn('rclone', text.lower())
+        self.assertIn('ref: 8a266bb3b4ab36f2e5dc57a024b9761a7ba7431f', text)
         self.assertNotIn('dd191eb', text)
-        self.assertNotIn('RCLONE_CONFIG_R2_', text)
         self.assertIn('R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}', text)
         self.assertIn('R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}', text)
         self.assertIn('R2_ENDPOINT: https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com', text)
@@ -264,6 +269,8 @@ class DailyTests(unittest.TestCase):
         self.assertIn('vars.SCIMAP_RUNTIME_READY', text)
         self.assertIn('aws --version', text)
         self.assertIn('default: false', text)
+        self.assertIn("PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}", text)
+        self.assertIn('if [ "$PUBLISH" = true ]; then flags+=(--publish); fi', text)
         self.assertIn('Historical replay: never advance latest-validated', text)
         self.assertEqual(text.count('runs-on: ubuntu-latest'), 3)
         self.assertNotIn('self-hosted', text)
