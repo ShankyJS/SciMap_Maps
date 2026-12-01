@@ -13,9 +13,8 @@ Every stage has a log and `daily-report.json`. Failure blocks downstream stages.
 With `--notify`, the orchestrator posts actionable failures, scientific warnings
 and release-geometry warnings plus completion summaries to the existing #scimap-alerts webhook. It includes
 stage/run/report context and the end of the failing log, including institution
-names. It strips R2 credentials, derived rclone settings, and AWS credentials
-from capture/science/build child environments; only publication/selection children
-inherit them. Webhook values are never printed
+names. Only publication/selection children receive R2 credentials, and the
+orchestrator ignores inherited AWS credentials. Webhook values are never printed
 or passed to children. SIGTERM becomes an interruption and retains a failed report.
 A hard kill cannot guarantee a Slack notification; check Actions run failure alerts
 as the operational backstop. Stage logs are internal artifacts, not public uploads.
@@ -51,7 +50,7 @@ This change does not register a runner. Scheduled execution remains off until
 
 The workflow installs and caches R matching `r-version.txt`, every package in
 `r-packages.lock.csv`, Python 3.12, pandas 2.2.3, geopandas 1.1.0, Tippecanoe
-2.79.0, AWS CLI v2, and rclone 1.75.1. It fetches `home_119_workTR.csv` from
+2.79.0, and AWS CLI 2.40.0. It fetches `home_119_workTR.csv` from
 public OSF and `county_commute_NIH.csv` from private R2 bucket
 `scimap-private-inputs` at key `inputs/county_commute_NIH.csv`. That bucket has
 no public access and no custom domain. The approved county object is already
@@ -61,10 +60,10 @@ variables the admin must set. The first manual run is the memory and time
 check. Hosted-runner memory and time were not measured here.
 
 The workflow requires Tippecanoe 2.79.0, AWS CLI v2 with `s3api put-object
---if-none-match` and `s3api list-objects-v2 --no-paginate`, and rclone 1.75.1.
-The publisher uploads with the AWS CLI. Pointer selection at the pinned website
-revision still calls rclone; the orchestrator derives that remote from `R2_*`
-and does not read `RCLONE_CONFIG_R2_*` from the workflow.
+--if-none-match` and `s3api list-objects-v2 --no-paginate`. The publisher
+and private receipt writer use the existing AWS CLI-compatible transport, with
+a bounded upload pool for the publisher. Input fetches and pointer selection
+use the installed AWS CLI with R2 credentials and `--region auto`.
 
 Configure the `scimap-candidates` GitHub environment with the existing R2 access
 and Slack webhook secrets: `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`,

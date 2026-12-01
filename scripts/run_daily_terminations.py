@@ -22,12 +22,8 @@ import alerts
 from select_published_termination_release import RECORDS_BUCKET, upload_record_key
 
 ROOT = Path(__file__).resolve().parent.parent
-# Directory whose `aws` command is the stdlib client. Publication children see
-# it first on PATH; the pinned publisher still decides what to upload. The
-# publish stage points that client at a per-run pool so its one-at-a-time
-# puts overlap without editing the pinned publisher.
+# The publisher's AWS CLI stand-in overlaps its puts in a per-run pool.
 PUBLISHER_AWS = Path(__file__).resolve().parent / 'publisher_aws'
-# Names the AWS CLI publisher reads. RCLONE_CONFIG_R2_* is not an input.
 PUBLICATION_NAMES = ('R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_ENDPOINT', 'R2_ACCOUNT_ID')
 
 
@@ -65,12 +61,7 @@ def require_publication_credentials():
 
 
 def child_environment(publish=False):
-    """Pass R2 credentials only to publication and selection children.
-
-    Inbound RCLONE_* and AWS_* values are always removed. The pinned selector
-    still calls rclone, so a complete R2 credential set is mapped into
-    RCLONE_CONFIG_R2_* for those children only.
-    """
+    """Pass R2 credentials only to publication and selection children."""
     env = dict(os.environ)
     for name in list(env):
         if name == alerts.WEBHOOK_ENV or name.startswith(('RCLONE_', 'AWS_')):
@@ -80,20 +71,8 @@ def child_environment(publish=False):
     if not publish:
         return env
     missing, access, secret, endpoint = publication_settings()
-    for name in PUBLICATION_NAMES:
-        value = os.environ.get(name, '').strip()
-        if value:
-            env[name] = value
-    if missing:
-        return env
-    env['R2_ENDPOINT'] = endpoint
-    env['RCLONE_CONFIG_R2_TYPE'] = 's3'
-    env['RCLONE_CONFIG_R2_PROVIDER'] = 'Cloudflare'
-    env['RCLONE_CONFIG_R2_ACCESS_KEY_ID'] = access
-    env['RCLONE_CONFIG_R2_SECRET_ACCESS_KEY'] = secret
-    env['RCLONE_CONFIG_R2_ENDPOINT'] = endpoint
-    env['RCLONE_CONFIG_R2_NO_CHECK_BUCKET'] = 'true'
-    env['PATH'] = str(PUBLISHER_AWS) + os.pathsep + env.get('PATH', '')
+    if not missing:
+        env.update(R2_ACCESS_KEY_ID=access, R2_SECRET_ACCESS_KEY=secret, R2_ENDPOINT=endpoint)
     return env
 
 
@@ -149,8 +128,10 @@ def execute(command, log, publish=False):
     # stderr, which GitHub streams, so a lost runner still leaves progress.
     env = child_environment(publish)
     pool_dir = None
-    # Only the publisher uses the pool. The selector is also a publication
-    # child and must not attach to the upload pool or change its accounting.
+    # Keep the publisher and its private receipt on the existing transport.
+    # The selector runs against AWS CLI directly.
+    if publish and log.stem in ('publish', 'retain-upload-record'):
+        env['PATH'] = str(PUBLISHER_AWS) + os.pathsep + env.get('PATH', '')
     if publish and log.stem == 'publish':
         env['SCIMAP_PUBLISH_CONCURRENCY'] = publish_concurrency()
         pool_dir = log.parent / 'publish-pool'
@@ -267,8 +248,8 @@ def run(args, executor=execute):
             upload_record = work / 'upload-record.json'
             # Flags match publish_termination_release.py at the pinned website
             # revision: positional release directory, --record, and R2_* in the
-            # environment. Defaults keep the r2:scimap-data remote and
-            # terminations/releases prefix. The publisher does not read rclone.
+            # environment. Defaults keep the scimap-data bucket and
+            # terminations/releases prefix.
             step('publish', [args.release_python, scimap / 'scripts/publish_termination_release.py', release,
                  '--record', upload_record], publish=True)
             receipt = upload_record.read_bytes()

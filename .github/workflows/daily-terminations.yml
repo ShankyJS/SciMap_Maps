@@ -53,9 +53,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: clvcooke/scimap
-          # Reviewed AWS CLI publisher on https://github.com/clvcooke/scimap/pull/49.
-          # Newest passing head that contains that publisher (scripts unchanged since c118efe).
-          ref: ca167515757a295df811d8a9df7a40b80a3c1f37
+          # Reviewed AWS CLI publisher and selector on https://github.com/clvcooke/scimap/pull/49.
+          ref: 8a266bb3b4ab36f2e5dc57a024b9761a7ba7431f
           path: website
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -79,8 +78,8 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/.daily-tools
-          key: daily-tools-tippecanoe-2.79.0-rclone-1.75.1-aws-2.40.0
-      - name: Install pinned Tippecanoe, AWS CLI, and rclone
+          key: daily-tools-tippecanoe-2.79.0-aws-2.40.0
+      - name: Install pinned Tippecanoe and AWS CLI
         run: bash analysis/scripts/install_daily_toolchain.sh "${{ github.workspace }}/.daily-tools"
       - name: Put pinned tools on PATH
         run: echo "${{ github.workspace }}/.daily-tools/bin" >> "$GITHUB_PATH"
@@ -97,8 +96,6 @@ jobs:
           aws --version 2>&1 | grep -Eq '^aws-cli/2\.'
           aws s3api put-object help | grep -q -- '--if-none-match'
           aws s3api list-objects-v2 help | grep -q -- '--no-paginate'
-          # select_termination_release.py at this pin still calls rclone for pointer reads and writes.
-          rclone version | head -n 1 | grep -Fx 'rclone v1.75.1'
           python3 -c 'import sys, pandas, geopandas; assert sys.version_info[:2] == (3, 12); assert pandas.__version__ == "2.2.3"; assert geopandas.__version__ == "1.1.0"'
       - name: Fetch approved commuter inputs
         id: inputs

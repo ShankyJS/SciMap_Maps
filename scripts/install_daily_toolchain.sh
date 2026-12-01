@@ -1,5 +1,5 @@
 #!/bin/bash
-# Install pinned Tippecanoe, AWS CLI, and rclone into ROOT/bin.
+# Install pinned Tippecanoe and AWS CLI into ROOT/bin.
 # Targets GitHub-hosted ubuntu-latest (linux amd64). A second run skips a tool
 # whose version already matches. Output is captured to a file so pipefail does
 # not turn SIGPIPE into a false mismatch.
@@ -23,12 +23,6 @@ version_matches() {
   grep -q -- "$pattern" "$out" || return 1
 }
 
-if ! version_matches '^rclone v1\.75\.1$' "$bindir/rclone" version; then
-  curl -fsSL -o "$tmp/rclone.zip" https://downloads.rclone.org/v1.75.1/rclone-v1.75.1-linux-amd64.zip
-  unzip -q "$tmp/rclone.zip" -d "$tmp/rclone"
-  install -m 0755 "$tmp"/rclone/rclone-*/rclone "$bindir/rclone"
-fi
-
 if ! version_matches '^aws-cli/2\.40\.0 ' "$bindir/aws" --version; then
   curl -fsSL -o "$tmp/aws.zip" https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.40.0.zip
   unzip -q "$tmp/aws.zip" -d "$tmp/aws"
@@ -43,6 +37,5 @@ if ! version_matches '^tippecanoe v2\.79\.0$' "$bindir/tippecanoe" --version; th
   install -m 0755 "$tmp/tippecanoe/tippecanoe" "$bindir/tippecanoe"
 fi
 
-version_matches '^rclone v1\.75\.1$' "$bindir/rclone" version
 version_matches '^aws-cli/2\.40\.0 ' "$bindir/aws" --version
 version_matches '^tippecanoe v2\.79\.0$' "$bindir/tippecanoe" --version
