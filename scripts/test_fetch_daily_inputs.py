@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 import fetch_daily_inputs as fetch
@@ -129,6 +130,103 @@ class FetchTests(unittest.TestCase):
                             fetch.OSF_DISTRICT_URL, self.opener, bad_runner)
         self.assertIn('Checksum mismatch for county_commute_NIH.csv', str(raised.exception))
         self.assertIn('Pointers were not changed', str(raised.exception))
+        self.assertFalse((self.root / 'out' / 'county_commute_NIH.csv').exists())
+
+    def response(self, payload):
+        class Response:
+            def read(self):
+                return payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        return Response()
+
+    def http_error(self, status, host_url):
+        return urllib.error.HTTPError(host_url, status, 'no-body', hdrs=None, fp=None)
+
+    def test_transient_osf_failure_then_success_keeps_the_checksum(self):
+        calls = []
+        sleeps = []
+        partial = b'partial-download'
+
+        def opener(request, timeout):
+            calls.append(request.full_url)
+            dest = self.root / 'out' / 'home_119_workTR.csv'
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(partial)
+            if len(calls) == 1:
+                raise TimeoutError('timed out talking to https://files.example/object?X-Amz-Signature=secret')
+            return self.response(self.district[3])
+
+        with patch.dict(os.environ, self.env, clear=False):
+            with patch.object(fetch.time, 'sleep', side_effect=lambda seconds: sleeps.append(seconds)):
+                district, county = fetch.fetch(
+                    self.root / 'out', self.lock, 'scimap-private-inputs', 'inputs/county_commute_NIH.csv',
+                    fetch.OSF_DISTRICT_URL, opener, self.runner,
+                )
+        self.assertEqual(calls, [fetch.OSF_DISTRICT_URL, fetch.OSF_DISTRICT_URL])
+        self.assertEqual(sleeps, [1])
+        self.assertEqual(district.read_bytes(), self.district[3])
+        self.assertNotIn(partial, district.read_bytes())
+        self.assertEqual(county.read_bytes(), self.county[3])
+
+    def test_exhausted_osf_retries_keep_a_sanitized_diagnostic(self):
+        signed = 'https://storage.example/object/98299795?X-Amz-Signature=secret&X-Amz-Credential=hidden'
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(1)
+            dest = self.root / 'out' / 'home_119_workTR.csv'
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b'partial-download')
+            raise self.http_error(500, signed)
+
+        with patch.dict(os.environ, self.env, clear=False):
+            with patch.object(fetch.time, 'sleep', return_value=None) as sleep:
+                with self.assertRaises(RuntimeError) as raised:
+                    fetch.fetch(
+                        self.root / 'out', self.lock, 'scimap-private-inputs', 'inputs/county_commute_NIH.csv',
+                        fetch.OSF_DISTRICT_URL, opener, self.runner,
+                    )
+        message = str(raised.exception)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertIn(fetch.OSF_DISTRICT_URL, message)
+        self.assertIn('HTTP 500', message)
+        self.assertIn('host storage.example', message)
+        self.assertIn('after 3 attempts', message)
+        self.assertIn('Pointers were not changed', message)
+        self.assertNotIn('X-Amz-Signature', message)
+        self.assertNotIn('secret', message)
+        self.assertNotIn('98299795', message)
+        self.assertNotIn('?', message)
+        self.assertFalse((self.root / 'out' / 'home_119_workTR.csv').exists())
+        self.assertFalse((self.root / 'out' / 'county_commute_NIH.csv').exists())
+
+    def test_permanent_osf_http_error_is_not_retried(self):
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(1)
+            raise self.http_error(404, 'https://osf.io/m5kb6/download')
+
+        with patch.dict(os.environ, self.env, clear=False):
+            with patch.object(fetch.time, 'sleep', return_value=None) as sleep:
+                with self.assertRaises(RuntimeError) as raised:
+                    fetch.fetch(
+                        self.root / 'out', self.lock, 'scimap-private-inputs', 'inputs/county_commute_NIH.csv',
+                        fetch.OSF_DISTRICT_URL, opener, self.runner,
+                    )
+        message = str(raised.exception)
+        self.assertEqual(calls, [1])
+        self.assertEqual(sleep.call_count, 0)
+        self.assertIn('HTTP 404', message)
+        self.assertIn('after 1 attempt', message)
+        self.assertNotIn('HTTP 500', message)
         self.assertFalse((self.root / 'out' / 'county_commute_NIH.csv').exists())
 
     def test_main_writes_the_error_log(self):

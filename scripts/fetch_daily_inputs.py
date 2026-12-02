@@ -9,10 +9,14 @@ file in place and does not touch release pointers.
 import argparse
 import csv
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,6 +27,8 @@ DEFAULT_BUCKET = 'scimap-private-inputs'
 DEFAULT_KEY = 'inputs/county_commute_NIH.csv'
 DISTRICT_NAME = 'home_119_workTR.csv'
 COUNTY_NAME = 'county_commute_NIH.csv'
+OSF_ATTEMPTS = 3
+OSF_TRANSIENT_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
 def read_lock(path):
@@ -66,10 +72,61 @@ def verify(path, expected_bytes, expected_sha):
         )
 
 
-def download_osf(url, dest, opener):
-    request = urllib.request.Request(url, headers={'User-Agent': 'scimap-daily-inputs'})
-    with opener(request, timeout=300) as response:
-        dest.write_bytes(response.read())
+def osf_source_label(url):
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != 'https' or parsed.query or parsed.username or parsed.fragment or not parsed.hostname:
+        return 'public OSF district download'
+    return url
+
+
+def osf_error_host(error):
+    raw = getattr(error, 'url', None)
+    if not isinstance(raw, str) or not raw:
+        return None
+    host = urllib.parse.urlparse(raw).hostname
+    if not host or any(character not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-' for character in host):
+        return None
+    return host
+
+
+def osf_transient(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in OSF_TRANSIENT_STATUS
+    return isinstance(error, (TimeoutError, ConnectionError, http.client.IncompleteRead, urllib.error.URLError))
+
+
+def osf_failure(url, error, attempts):
+    detail = 'timeout or connection error'
+    if isinstance(error, urllib.error.HTTPError):
+        detail = f'HTTP {int(error.code)}'
+    host = osf_error_host(error)
+    if host:
+        detail = f'{detail} from host {host}'
+    label = 'attempt' if attempts == 1 else 'attempts'
+    return RuntimeError(
+        f'{osf_source_label(url)} failed: {detail} after {attempts} {label}. Pointers were not changed.'
+    )
+
+
+def download_osf(url, dest, opener, sleeper=None, attempts=OSF_ATTEMPTS):
+    dest = Path(dest)
+    pause = time.sleep if sleeper is None else sleeper
+    for attempt in range(1, attempts + 1):
+        dest.unlink(missing_ok=True)
+        try:
+            request = urllib.request.Request(url, headers={'User-Agent': 'scimap-daily-inputs'})
+            with opener(request, timeout=300) as response:
+                payload = response.read()
+            dest.write_bytes(payload)
+            return
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
+            dest.unlink(missing_ok=True)
+            close = getattr(error, 'close', None)
+            if close is not None:
+                close()
+            if attempt >= attempts or not osf_transient(error):
+                raise osf_failure(url, error, attempt) from None
+            pause(attempt)
 
 
 def download_private(bucket, key, dest, runner):
