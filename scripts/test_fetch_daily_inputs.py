@@ -1,6 +1,9 @@
+import errno
 import hashlib
+import http.client
 import os
 from pathlib import Path
+import ssl
 import subprocess
 import tempfile
 import unittest
@@ -228,6 +231,103 @@ class FetchTests(unittest.TestCase):
         self.assertIn('after 1 attempt', message)
         self.assertNotIn('HTTP 500', message)
         self.assertFalse((self.root / 'out' / 'county_commute_NIH.csv').exists())
+
+    def test_mid_read_tls_eof_retries_then_keeps_the_checksum(self):
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request.full_url)
+
+            class Response:
+                def read(self):
+                    if len(calls) == 1:
+                        raise ssl.SSLEOFError('EOF occurred in violation of protocol')
+                    return self_outer.district[3]
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            self_outer = self
+            return Response()
+
+        with patch.dict(os.environ, self.env, clear=False):
+            with patch.object(fetch.time, 'sleep', return_value=None) as sleep:
+                district, county = fetch.fetch(
+                    self.root / 'out', self.lock, 'scimap-private-inputs', 'inputs/county_commute_NIH.csv',
+                    fetch.OSF_DISTRICT_URL, opener, self.runner,
+                )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sleep.call_count, 1)
+        self.assertEqual(district.read_bytes(), self.district[3])
+        self.assertEqual(county.read_bytes(), self.county[3])
+
+    def test_custom_source_url_logs_only_the_allowlisted_host(self):
+        custom = 'https://:hunter2@host.example/presigned/SECRETTOKEN/file;X-Amz-Signature=SECRET?sig=query#frag'
+        signed = 'https://storage.example/object?X-Amz-Signature=secret'
+
+        def opener(request, timeout):
+            self.assertEqual(request.full_url, custom)
+            raise self.http_error(404, signed)
+
+        with patch.dict(os.environ, self.env, clear=False):
+            with patch.object(fetch.time, 'sleep', return_value=None) as sleep:
+                with self.assertRaises(RuntimeError) as raised:
+                    fetch.fetch(
+                        self.root / 'out', self.lock, 'scimap-private-inputs', 'inputs/county_commute_NIH.csv',
+                        custom, opener, self.runner,
+                    )
+        message = str(raised.exception)
+        self.assertEqual(sleep.call_count, 0)
+        self.assertIn('configured district download (host host.example)', message)
+        self.assertIn('HTTP 404', message)
+        self.assertIn('host storage.example', message)
+        for secret in ('hunter2', 'SECRETTOKEN', 'X-Amz-Signature', 'SECRET', 'query', 'frag', 'presigned'):
+            self.assertNotIn(secret, message)
+        self.assertNotIn(custom, message)
+
+    def test_certificate_protocol_and_local_file_errors_are_not_retried(self):
+        cases = [
+            ssl.SSLCertVerificationError(1, 'certificate verify failed'),
+            ssl.SSLError(1, '[SSL: DECRYPTION_FAILED_OR_BAD_RECORD_MAC]'),
+            http.client.LineTooLong('got more than 65536 bytes when reading chunk size'),
+            OSError(errno.ENOSPC, 'No space left on device'),
+        ]
+        for error in cases:
+            calls = []
+
+            def opener(request, timeout, error=error):
+                calls.append(1)
+
+                class Response:
+                    def read(self):
+                        raise error
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                return Response()
+
+            with patch.dict(os.environ, self.env, clear=False):
+                with patch.object(fetch.time, 'sleep', return_value=None) as sleep:
+                    with self.assertRaises(RuntimeError) as raised:
+                        fetch.fetch(
+                            self.root / 'out', self.lock, 'scimap-private-inputs', 'inputs/county_commute_NIH.csv',
+                            fetch.OSF_DISTRICT_URL, opener, self.runner,
+                        )
+            self.assertEqual(calls, [1], type(error).__name__)
+            self.assertEqual(sleep.call_count, 0, type(error).__name__)
+            message = str(raised.exception)
+            self.assertIn('after 1 attempt', message)
+            self.assertNotIn('certificate verify failed', message)
+            self.assertNotIn('DECRYPTION_FAILED', message)
+            self.assertNotIn('65536', message)
+            self.assertFalse((self.root / 'out' / 'home_119_workTR.csv').exists())
 
     def test_main_writes_the_error_log(self):
         log = self.root / 'error.txt'

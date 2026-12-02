@@ -8,10 +8,12 @@ file in place and does not touch release pointers.
 """
 import argparse
 import csv
+import errno
 import hashlib
 import http.client
 import os
 from pathlib import Path
+import ssl
 import subprocess
 import sys
 import time
@@ -29,6 +31,13 @@ DISTRICT_NAME = 'home_119_workTR.csv'
 COUNTY_NAME = 'county_commute_NIH.csv'
 OSF_ATTEMPTS = 3
 OSF_TRANSIENT_STATUS = frozenset({429, 500, 502, 503, 504})
+OSF_HOST_CHARACTERS = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-')
+OSF_NETWORK_ERRNOS = frozenset({
+    errno.ECONNRESET, errno.ECONNABORTED, errno.ECONNREFUSED, errno.ENETDOWN,
+    errno.ENETUNREACH, errno.ENETRESET, errno.EHOSTUNREACH, errno.EHOSTDOWN,
+    errno.ETIMEDOUT, errno.EPIPE, errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR,
+    errno.ESHUTDOWN,
+})
 
 
 def read_lock(path):
@@ -72,27 +81,55 @@ def verify(path, expected_bytes, expected_sha):
         )
 
 
+def osf_allowlisted_host(host):
+    if not host or any(character not in OSF_HOST_CHARACTERS for character in host):
+        return None
+    return host
+
+
 def osf_source_label(url):
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != 'https' or parsed.query or parsed.username or parsed.fragment or not parsed.hostname:
-        return 'public OSF district download'
-    return url
+    if url == OSF_DISTRICT_URL:
+        return url
+    host = osf_allowlisted_host(urllib.parse.urlparse(url).hostname)
+    if host:
+        return f'configured district download (host {host})'
+    return 'configured district download'
 
 
 def osf_error_host(error):
     raw = getattr(error, 'url', None)
     if not isinstance(raw, str) or not raw:
         return None
-    host = urllib.parse.urlparse(raw).hostname
-    if not host or any(character not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-' for character in host):
-        return None
-    return host
+    return osf_allowlisted_host(urllib.parse.urlparse(raw).hostname)
+
+
+def osf_network_oserror(error):
+    if isinstance(error, (TimeoutError, ConnectionError, ssl.SSLEOFError)):
+        return True
+    return getattr(error, 'errno', None) in OSF_NETWORK_ERRNOS
+
+
+def osf_permanent_tls(error):
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return True
+    return isinstance(error, ssl.SSLError) and not isinstance(error, ssl.SSLEOFError)
 
 
 def osf_transient(error):
     if isinstance(error, urllib.error.HTTPError):
         return error.code in OSF_TRANSIENT_STATUS
-    return isinstance(error, (TimeoutError, ConnectionError, http.client.IncompleteRead, urllib.error.URLError))
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    if osf_permanent_tls(reason):
+        return False
+    if isinstance(reason, http.client.IncompleteRead):
+        return True
+    if isinstance(reason, http.client.HTTPException):
+        return False
+    if isinstance(reason, OSError):
+        return osf_network_oserror(reason)
+    if isinstance(error, urllib.error.URLError):
+        return True
+    return False
 
 
 def osf_failure(url, error, attempts):
@@ -119,7 +156,7 @@ def download_osf(url, dest, opener, sleeper=None, attempts=OSF_ATTEMPTS):
                 payload = response.read()
             dest.write_bytes(payload)
             return
-        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             dest.unlink(missing_ok=True)
             close = getattr(error, 'close', None)
             if close is not None:
