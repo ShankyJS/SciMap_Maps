@@ -15,9 +15,11 @@ The runtime check requires AWS CLI v2 with `put-object --if-none-match` and
 `list-objects-v2 --no-paginate`. Memory and time for a full scientific run on the hosted runner were
 not measured. The first manual run below is how the team confirms they fit.
 
-Website tooling is pinned to `8a266bb3b4ab36f2e5dc57a024b9761a7ba7431f` on
-https://github.com/clvcooke/scimap/pull/49. That commit incorporates the
-reviewed AWS CLI selector from https://github.com/clvcooke/scimap/pull/52.
+Website tooling is pinned to `193a2c2eb7b11ac10cc4f51cfe5a6ea173343047` on
+https://github.com/clvcooke/scimap/pull/49. That commit is the squash of
+https://github.com/clvcooke/scimap/pull/53 onto the previous publisher pin,
+and it incorporates the reviewed AWS CLI selector from
+https://github.com/clvcooke/scimap/pull/52.
 Both the publisher and selector read
 `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_ENDPOINT` (which the
 orchestrator can derive from `R2_ACCOUNT_ID`). R2 requests use `--region auto`.

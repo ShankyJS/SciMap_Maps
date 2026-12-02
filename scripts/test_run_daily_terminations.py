@@ -260,7 +260,7 @@ class DailyTests(unittest.TestCase):
         for path in ('scripts/install_daily_toolchain.sh', 'scripts/daily_termination_acceptance.py'):
             self.assertNotIn('rclone', root.joinpath(path).read_text().lower())
         self.assertNotIn('rclone', text.lower())
-        self.assertIn('ref: 8a266bb3b4ab36f2e5dc57a024b9761a7ba7431f', text)
+        self.assertIn('ref: 193a2c2eb7b11ac10cc4f51cfe5a6ea173343047', text)
         self.assertNotIn('dd191eb', text)
         self.assertIn('R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}', text)
         self.assertIn('R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}', text)

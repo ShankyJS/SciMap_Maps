@@ -54,7 +54,7 @@ jobs:
         with:
           repository: clvcooke/scimap
           # Reviewed AWS CLI publisher and selector on https://github.com/clvcooke/scimap/pull/49.
-          ref: 8a266bb3b4ab36f2e5dc57a024b9761a7ba7431f
+          ref: 193a2c2eb7b11ac10cc4f51cfe5a6ea173343047
           path: website
           persist-credentials: false
       - uses: actions/setup-python@v5
