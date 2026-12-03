@@ -1,0 +1,7 @@
+grant_id,date_status,date,status,total_loss
+SYN-NSF-0001,termination_date,2025-04-18,terminated,200000
+SYN-NSF-0002,termination_date,2025-04-25,reinstated,150000
+SYN-NSF-0002,reinstatement_date,2026-10-16,reinstated,-150000
+SYN-NSF-0003,termination_date,2025-05-09,terminated,90000
+SYN-NSF-0004,termination_date,2025-05-02,terminated,118500
+SYN-NSF-0006,suspension_date,2025-05-16,terminated,70000
