@@ -203,9 +203,38 @@ class DailyTests(unittest.TestCase):
         self.assertNotIn('SCIMAP_PUBLISH_POOL_DIR', selecting)
         self.assertEqual(retaining['PATH'], publishing['PATH'])
         self.assertEqual(retaining['R2_ACCESS_KEY_ID'], 'access')
-        self.assertNotIn('AWS_ACCESS_KEY_ID', selecting)
+        self.assertEqual(retaining['AWS_ACCESS_KEY_ID'], 'access')
+        self.assertEqual(retaining['AWS_SECRET_ACCESS_KEY'], 'secret')
+        for other in (publishing, selecting):
+            self.assertNotIn('AWS_ACCESS_KEY_ID', other)
+            self.assertNotIn('AWS_SECRET_ACCESS_KEY', other)
         self.assertEqual(selecting['R2_ACCESS_KEY_ID'], 'access')
         self.assertFalse(any(name.startswith('RCLONE_') for name in selecting))
+
+    def test_receipt_child_reaches_shim_with_mapped_credentials(self):
+        """Real execute() -> aws shim boundary, offline: credential names must arrive."""
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(daily.os.environ, {
+            'AWS_ACCESS_KEY_ID': 'inherited-aws',
+            'AWS_SECRET_ACCESS_KEY': 'inherited-aws-secret',
+            'R2_ACCESS_KEY_ID': 'synthetic-access',
+            'R2_SECRET_ACCESS_KEY': 'synthetic-secret',
+            'R2_ENDPOINT': 'offline://receipt.invalid',
+        }):
+            work = Path(tmp)
+            body = work / 'upload-record.json'
+            body.write_text('{"status":"published","release_id":"test"}')
+            log = work / 'retain-upload-record.log'
+            command = ['aws', 's3api', 'put-object', '--bucket', 'scimap-private-inputs',
+                       '--key', 'records/releases/test/upload-record.json', '--body', body,
+                       '--if-none-match', '*', '--content-md5', 'AAAAAAAAAAAAAAAAAAAAAA==',
+                       '--endpoint-url', 'offline://receipt.invalid', '--region', 'auto']
+            with self.assertRaises(RuntimeError):
+                daily.execute(command, log, publish=True)
+            output = log.read_text()
+        # The invalid endpoint stops the shim after credential validation, before any connection.
+        self.assertNotIn('missing AWS_ACCESS_KEY_ID', output)
+        self.assertIn('endpoint must be an http(s) URL', output)
+        self.assertNotIn('synthetic-secret', output)
 
     def test_bad_concurrency_fails_before_capture(self):
         calls = []

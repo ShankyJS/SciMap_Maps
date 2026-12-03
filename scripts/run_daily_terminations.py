@@ -133,6 +133,11 @@ def execute(command, log, publish=False):
     # The selector runs against AWS CLI directly.
     if publish and log.stem in ('publish', 'retain-upload-record'):
         env['PATH'] = str(PUBLISHER_AWS) + os.pathsep + env.get('PATH', '')
+    if publish and log.stem == 'retain-upload-record':
+        # The receipt calls the S3 shim directly, which reads AWS_* names. The
+        # publisher maps R2_* itself; no other child receives these names.
+        _, access, secret, _ = publication_settings()
+        env.update(AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret)
     if publish and log.stem == 'publish':
         env['SCIMAP_PUBLISH_CONCURRENCY'] = publish_concurrency()
         pool_dir = log.parent / 'publish-pool'
