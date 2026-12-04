@@ -11,13 +11,15 @@ selection. Default execution is local only. `--publish` enables publication.
 
 Every stage has a log and `daily-report.json`. Failure blocks downstream stages.
 With `--notify`, the orchestrator posts actionable failures, scientific warnings
-and release-geometry warnings plus completion summaries to the existing #scimap-alerts webhook. It includes
-stage/run/report context and the end of the failing log, including institution
-names. Only publication/selection children receive R2 credentials, and the
-orchestrator ignores inherited AWS credentials. Webhook values are never printed
-or passed to children. SIGTERM becomes an interruption and retains a failed report.
-A hard kill cannot guarantee a Slack notification; check Actions run failure alerts
-as the operational backstop. Stage logs are internal artifacts, not public uploads.
+and release-geometry warnings plus completion summaries to the existing
+#scimap-alerts webhook. Messages identify the stage/release and link to the run,
+without copying raw stage diagnostics. Only publication/selection children
+receive R2 credentials from the orchestrator, which ignores inherited AWS
+credentials. Webhook values are never printed or passed to children. SIGTERM
+becomes an interruption and retains a failed report. A hard kill cannot
+guarantee a Slack notification or private diagnostics archive. The public
+Actions artifact contains only the scientific projection; use the runbook to
+retrieve the original reports from restricted records.
 
 ## Local execution
 

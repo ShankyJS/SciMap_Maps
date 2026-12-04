@@ -53,8 +53,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: clvcooke/scimap
-          # Reviewed AWS CLI publisher and selector on https://github.com/clvcooke/scimap/pull/49.
-          ref: 193a2c2eb7b11ac10cc4f51cfe5a6ea173343047
+          # Reviewed public diagnostics projection: https://github.com/clvcooke/scimap/pull/55.
+          ref: 12b1d95a2ea86f390521eebb9d2c0be2faa33423
           path: website
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -107,10 +107,10 @@ jobs:
           SCIMAP_PRIVATE_BUCKET: scimap-private-inputs
           SCIMAP_PRIVATE_KEY: inputs/county_commute_NIH.csv
           INPUT_DIR: ${{ runner.temp }}/daily-inputs
-          INPUT_ERROR: ${{ runner.temp }}/input-fetch-error.txt
         run: |
           set -euo pipefail
-          python3 scripts/fetch_daily_inputs.py --output "$INPUT_DIR" --error-log "$INPUT_ERROR"
+          python3 scripts/fetch_daily_inputs.py --output "$INPUT_DIR" \
+            > "$RUNNER_TEMP/daily-inputs-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.log" 2>&1
       - name: Run daily candidate pipeline
         id: daily
         working-directory: analysis
@@ -126,7 +126,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Stream memory and disk into the job log. A lost runner never uploads the stage files.
+          # Stream only resource usage into the public log; diagnostic text is private.
           resource_pulse() {
             while true; do
               date -u +'resource %Y-%m-%dT%H:%M:%SZ'
@@ -148,7 +148,8 @@ jobs:
             --district-commute "$INPUT_DIR/home_119_workTR.csv" \
             --source-baseline data --reference-output output \
             --output "$RUNNER_TEMP/termination-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            --notify "${flags[@]}"
+            --notify "${flags[@]}" \
+            > "$RUNNER_TEMP/daily-candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.log" 2>&1
       - name: Alert for setup or input failures before the orchestrator starts
         id: early_alert
         if: failure() && steps.daily.outcome != 'failure'
@@ -170,17 +171,22 @@ jobs:
                   with open(output, 'a') as handle:
                       handle.write('slack_reported=true\n')
           PY
-      - name: Retain logs, manifests, upload/selection evidence and validation reports
+      - name: Retain full diagnostics in private records
+        if: always() && steps.inputs.outcome && steps.inputs.outcome != 'skipped'
+        timeout-minutes: 5
+        working-directory: analysis
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com
+        run: python3 scripts/retain_daily_diagnostics.py
+      - name: Retain the public scientific run projection
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: termination-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/termination-${{ github.run_id }}-${{ github.run_attempt }}/*.json
-            ${{ runner.temp }}/termination-${{ github.run_id }}-${{ github.run_attempt }}/*.log
-            ${{ runner.temp }}/termination-${{ github.run_id }}-${{ github.run_attempt }}/analysis/run-report.json
-            ${{ runner.temp }}/termination-${{ github.run_id }}-${{ github.run_attempt }}/release/manifest.json
-          if-no-files-found: warn
+          path: ${{ runner.temp }}/termination-${{ github.run_id }}-${{ github.run_attempt }}/release/inputs/scientific-run.json
+          if-no-files-found: ignore
 
   report-unalerted-failure:
     needs: [preflight, candidate]
