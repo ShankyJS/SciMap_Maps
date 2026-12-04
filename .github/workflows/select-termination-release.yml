@@ -27,6 +27,12 @@ on:
       legacy_run_id:
         description: GitHub run ID fallback for releases without a durable receipt
         type: string
+      publish_request_id:
+        description: Set only by the SCIMaP Slack Publish button; leave empty for manual runs
+        type: string
+      expected_manifest_sha256:
+        description: Set only by the SCIMaP Slack Publish button with publish_request_id; leave empty for manual runs
+        type: string
 
 permissions:
   contents: read
@@ -65,6 +71,11 @@ jobs:
           REASON: ${{ inputs.reason }}
           DRY_RUN: ${{ inputs.dry_run }}
           LEGACY_RUN_ID: ${{ inputs.legacy_run_id }}
+          PUBLISH_REQUEST_ID: ${{ inputs.publish_request_id }}
+          EXPECTED_MANIFEST_SHA256: ${{ inputs.expected_manifest_sha256 }}
+          SCIMAP_OPERATIONS_URL: ${{ vars.SCIMAP_OPERATIONS_URL }}
+          # Only a Slack publish request run receives the executor token.
+          PUBLISH_EXECUTOR_TOKEN: ${{ inputs.publish_request_id != '' && secrets.PUBLISH_EXECUTOR_TOKEN || '' }}
           GH_TOKEN: ${{ github.token }}
           SCIMAP_ALERT_WEBHOOK_URL: ${{ secrets.SCIMAP_ALERT_WEBHOOK_URL }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -77,7 +88,8 @@ jobs:
             --scimap ../website --output "$RUNNER_TEMP/termination-selection" \
             --release-id="$RELEASE_ID" --pointer="$POINTER" \
             --approved-by="$APPROVED_BY" --reason="$REASON" \
-            --legacy-run-id="$LEGACY_RUN_ID" "${flags[@]}"
+            --legacy-run-id="$LEGACY_RUN_ID" --publish-request-id="$PUBLISH_REQUEST_ID" \
+            --expected-manifest-sha256="$EXPECTED_MANIFEST_SHA256" "${flags[@]}"
       - name: Retain selection audit record, including unconfirmed writes
         if: always() && !inputs.dry_run
         uses: actions/upload-artifact@v4

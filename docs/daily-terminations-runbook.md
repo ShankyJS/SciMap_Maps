@@ -54,6 +54,8 @@ the values in the repository. This change does not set them.
 | `R2_ENDPOINT` | Workflow env, not a secret | Already pinned in the workflow | `https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com` |
 | `SCIMAP_RUNTIME_READY` | Repository variable | Operations owner, after the team accepts GitHub-hosted runs | Must be `true` or every run fails preflight. |
 | `SCIMAP_DAILY_ENABLED` | Repository variable | Operations owner, after this acceptance and team sign-off | Must be `true` before the 13:15 UTC schedule can start. Leave unset until then. |
+| `SCIMAP_OPERATIONS_URL` | Repository variable | Operations owner, when Slack Publish is enabled | HTTPS origin of the scimap-operations service, for example `https://ops.example.org` with no path. Only Slack Publish runs use it. Leave unset until then. |
+| `PUBLISH_EXECUTOR_TOKEN` | Environment secret | Repository admin, when Slack Publish is enabled | Same value as the scimap-operations `PUBLISH_EXECUTOR_TOKEN`. Only runs with a `publish_request_id` receive it. Leave unset until then. |
 
 There is no runner registration step. Preflight and the candidate job both use
 `ubuntu-latest`. The candidate timeout stays 180 minutes. Workflow permissions
@@ -171,6 +173,37 @@ A red run does not imply the old pointer is still live. An `unconfirmed`
 record means the pointer write started but verification did not finish. A
 `selected` record means the pointer was verified even if a later audit upload
 or Slack notification failed. Read the public pointer before retrying.
+
+### Slack Publish requests
+
+The scimap-operations service starts this same workflow when an authorized
+publisher clicks **Publish** in Slack after every required approval. It sets
+`release_id`, `pointer=website-release`, `dry_run=false`,
+`expected_manifest_sha256` and `publish_request_id`, and nothing else. Leave
+the last two empty for manual runs; a run with only one of them is refused
+before it reads storage. Manual selection and rollback work as described
+above.
+
+With a `publish_request_id`, the run refuses unless it applies
+`website-release` with no `approved_by`, `reason` or `legacy_run_id`, and the
+durable receipt's `manifest_sha256` equals `expected_manifest_sha256`. The
+public pointer records `approved_by: SCIMaP Slack approval` and
+`reason: scimap-operations publish request <id>`, never Slack user IDs or free
+text. Immediately before its first write the run asks
+`<SCIMAP_OPERATIONS_URL>/v1/publish-requests/<id>/execution` for permission.
+That service rechecks the approvals and publisher and grants one run attempt.
+Anything but an exact grant stops the run with nothing written. After the
+selector finishes or fails, the run reports `selected`,
+`failed_before_write` or `unconfirmed` to `/result`, and the service reads
+the public pointer itself before it records the request as published. The
+token is only sent to that HTTPS origin, never through a redirect or proxy,
+and is not printed.
+
+A failed Slack Publish run is never retried by re-running it: the service
+grants only one run attempt per request. If the run says the result was not
+recorded, or reports `unconfirmed`, read the pointer and the retained
+`selection-record.json`, then reconcile the request in scimap-operations
+before anyone publishes again.
 
 ### Manual fallback
 
