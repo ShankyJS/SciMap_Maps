@@ -1,12 +1,17 @@
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import select_published_termination_release as selection
 
@@ -53,13 +58,15 @@ class SelectionTests(unittest.TestCase):
 
     def test_missing_object_detection_and_no_automatic_put_retries(self):
         with patch.dict(os.environ, {'R2_ACCESS_KEY_ID': 'access', 'R2_SECRET_ACCESS_KEY': 'secret',
-                                     'R2_ENDPOINT': 'https://example.invalid', 'GH_TOKEN': 'token'}), \
+                                     'R2_ENDPOINT': 'https://example.invalid', 'GH_TOKEN': 'token',
+                                     'PUBLISH_EXECUTOR_TOKEN': 'executor'}), \
              patch.object(selection.subprocess, 'run', return_value=subprocess.CompletedProcess([], 254, '',
                           'An error occurred (NoSuchKey) when calling the GetObject operation')) as aws:
             with self.assertRaises(selection.MissingObject):
                 selection.aws_s3('get-object', selection.RECORDS_BUCKET, '--key', 'missing')
             self.assertEqual(aws.call_args.kwargs['env']['AWS_MAX_ATTEMPTS'], '1')
             self.assertNotIn('GH_TOKEN', aws.call_args.kwargs['env'])
+            self.assertNotIn('PUBLISH_EXECUTOR_TOKEN', aws.call_args.kwargs['env'])
 
     def test_website_selection_requires_actual_approval_even_for_dry_run(self):
         self.args.approved_by = ''
@@ -140,6 +147,371 @@ class SelectionTests(unittest.TestCase):
                                          '--header-upload', 'Cache-Control: no-cache', '--header-upload', 'Content-Type: application/json')
             aws.assert_called_once_with('put-object', 'scimap-data', '--key', 'terminations/website-release.json',
                                         '--body', self.receipt, '--content-type', 'application/json', '--cache-control', 'no-cache')
+
+
+MANIFEST = 'a' * 64
+TOKEN = 'synthetic-executor-token'
+REQUEST = 'pub-0001'
+ENV = {'GITHUB_RUN_ID': '9001', 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SERVER_URL': 'https://github.com',
+       'GITHUB_REPOSITORY': 'owner/repo', 'SCIMAP_OPERATIONS_URL': 'https://ops.example.org',
+       'PUBLISH_EXECUTOR_TOKEN': TOKEN}
+GRANT = {'authorized': True, 'request': {'id': REQUEST, 'releaseId': 'release-B', 'manifestSha256': MANIFEST},
+         'approvedBy': 'SCIMaP Slack approval', 'reason': f'scimap-operations publish request {REQUEST}'}
+
+
+class FakeResponse(io.BytesIO):
+    def __init__(self, status, body):
+        super().__init__(body)
+        self.status = status
+
+
+class FakeOperations:
+    """Scripted scimap-operations endpoints. Each reply is (status, body) or an exception to raise."""
+
+    def __init__(self, events, execution=(), result=()):
+        self.events, self.calls = events, []
+        self.replies = {'execution': list(execution) or [(200, GRANT)], 'result': list(result) or [(200, {'state': 'published'})]}
+
+    def __call__(self, request, timeout):
+        call = request.full_url.rsplit('/', 1)[1]
+        body = json.loads(request.data)
+        self.calls.append(SimpleNamespace(url=request.full_url, call=call, body=body,
+                                          auth=request.get_header('Authorization'), timeout=timeout))
+        self.events.append(('callback', call, body.get('outcome')))
+        replies = self.replies[call]
+        reply = replies.pop(0) if len(replies) > 1 else replies[0]
+        if isinstance(reply, BaseException):
+            raise reply
+        status, payload = reply
+        raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        if status >= 300:
+            raise HTTPError(request.full_url, status, 'error', {}, io.BytesIO(raw))
+        return FakeResponse(status, raw)
+
+
+class FakeStore:
+    """In-memory R2 for the AWS CLI calls, recording every write in order."""
+
+    def __init__(self, events, pointer, fail_pointer=False):
+        self.events, self.fail_pointer = events, fail_pointer
+        self.objects = {('scimap-data', 'terminations/website-release.json'): json.dumps(pointer)}
+
+    def __call__(self, operation, bucket, *flags):
+        flags = list(map(str, flags))
+        if operation == 'list-objects-v2':
+            prefix = flags[flags.index('--prefix') + 1]
+            keys = [key for (name, key) in self.objects if name == bucket and key.startswith(prefix)]
+            return json.dumps({'Contents': [{'Key': key} for key in keys]})
+        if operation == 'get-object':
+            Path(flags[-1]).write_text(self.objects[(bucket, flags[flags.index('--key') + 1])])
+            return '{}'
+        if operation == 'put-object':
+            key = flags[flags.index('--key') + 1]
+            self.events.append(('write', bucket, key))
+            if self.fail_pointer and key.endswith('website-release.json'):
+                raise RuntimeError('R2 put-object on scimap-data failed: connection reset')
+            self.objects[(bucket, key)] = Path(flags[flags.index('--body') + 1]).read_text()
+            return '{}'
+        raise AssertionError(operation)
+
+
+def synthetic_selector(public_ok=True):
+    """Follows the pinned website selector's order: reads, prepared record, audit copy, pointer, readbacks."""
+    module = SimpleNamespace(parse_args=lambda flags: dict(flag.lstrip('-').split('=', 1) if '=' in flag
+                                                            else (flag.lstrip('-'), True) for flag in flags))
+
+    def select(args):
+        receipt = json.loads(Path(args['upload-record']).read_text())
+        selection = {'release_id': receipt['release_id'], 'manifest_sha256': receipt['manifest_sha256'],
+                     'manifest_url': f"https://data.scienceimpacts.org/terminations/releases/{receipt['release_id']}/manifest.json",
+                     'approved_by': args['approved-by'], 'reason': args['reason']}
+        target = f"r2:scimap-data/terminations/{args['pointer']}.json"
+        names = module.remote('lsf', 'r2:scimap-data/terminations/', '--max-depth', '1').splitlines()
+        old = json.loads(module.remote('cat', target)) if f"{args['pointer']}.json" in names else None
+        audit = {'status': 'prepared', 'pointer': args['pointer'], 'previous': old, 'selection': selection}
+        if not args.get('apply'):
+            return audit
+        record = Path(args['record'])
+        with record.open('x') as output:
+            json.dump(audit, output)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                history, pointer = Path(tmp) / 'audit.json', Path(tmp) / 'pointer.json'
+                history.write_text(json.dumps(audit))
+                module.remote('copyto', history, 'r2:scimap-data/terminations/selections/' + 'f' * 32 + '.json')
+                pointer.write_text(json.dumps(selection))
+                audit['status'] = 'write_started'
+                record.write_text(json.dumps(audit))
+                module.remote('copyto', pointer, target, '--header-upload', 'Cache-Control: no-cache',
+                              '--header-upload', 'Content-Type: application/json')
+                if json.loads(module.remote('cat', target)) != selection or not public_ok:
+                    raise RuntimeError('Public pointer verification failed')
+            audit['status'] = 'selected'
+        except BaseException:
+            audit['status'] = 'unconfirmed' if audit['status'] == 'write_started' else 'failed_before_write'
+            raise
+        finally:
+            record.write_text(json.dumps(audit))
+        return audit
+
+    module.select = select
+    return module
+
+
+class SlackPublishRequestTests(unittest.TestCase):
+    """Slack publish requests against fake transports and synthetic identities only: no R2, GitHub or network."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.receipt = self.root / 'upload-record.json'
+        self.receipt.write_text(json.dumps({'release_id': 'release-B', 'status': 'published', 'manifest_sha256': MANIFEST}))
+        self.events = []
+        self.store = FakeStore(self.events, {'release_id': 'release-A', 'reason': 'earlier selection'})
+        self.operations = FakeOperations(self.events)
+        self.selector = synthetic_selector()
+
+    def args(self, *extra):
+        return selection.parse_args(['--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}',
+                                     f'--publish-request-id={REQUEST}', f'--expected-manifest-sha256={MANIFEST}',
+                                     '--apply', *extra])
+
+    def publish(self, args=None, env=ENV, error=None):
+        real_handoff = selection.PublishHandoff
+        operations = self.operations
+
+        def handoff(*positional, **keywords):
+            return real_handoff(*positional, **{**keywords, 'opener': operations, 'sleep': lambda seconds: None})
+
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, env, clear=True), \
+             patch.dict(sys.modules, {'select_termination_release': self.selector}), patch.object(sys, 'path', sys.path.copy()), \
+             patch.object(selection, 'PublishHandoff', side_effect=handoff), \
+             patch.object(selection, 'receipt_for', return_value=self.receipt), \
+             patch.object(selection, 'aws_s3', side_effect=self.store), \
+             patch.object(selection.alerts, 'send', return_value=True) as send, \
+             redirect_stdout(out), redirect_stderr(err):
+            if error:
+                with self.assertRaisesRegex(Exception, error):
+                    selection.run(args or self.args(), 'webhook')
+            else:
+                selection.run(args or self.args(), 'webhook')
+        self.assertNotIn(TOKEN, out.getvalue() + err.getvalue())
+        self.output = out.getvalue() + err.getvalue()
+        return send.call_args.args[1]
+
+    def public_writes(self):
+        return [event for event in self.events if event[0] == 'write' and event[1] == 'scimap-data']
+
+    def outcomes(self):
+        return [call.body['outcome'] for call in self.operations.calls if call.call == 'result']
+
+    def test_claim_precedes_the_first_write_and_the_pointer_names_the_request(self):
+        message = self.publish()
+        self.assertEqual(self.events, [
+            ('callback', 'execution', None),
+            ('write', 'scimap-data', 'terminations/selections/' + 'f' * 32 + '.json'),
+            ('write', 'scimap-data', 'terminations/website-release.json'),
+            ('write', 'scimap-private-inputs', 'records/selections/website-release/9001-1.json'),
+            ('callback', 'result', 'selected'),
+        ])
+        claim, result = self.operations.calls
+        self.assertEqual(claim.url, f'https://ops.example.org/v1/publish-requests/{REQUEST}/execution')
+        self.assertEqual(result.url, f'https://ops.example.org/v1/publish-requests/{REQUEST}/result')
+        self.assertEqual(claim.auth, f'Bearer {TOKEN}')
+        self.assertEqual(claim.body, {'releaseId': 'release-B', 'manifestSha256': MANIFEST, 'runId': '9001', 'runAttempt': '1'})
+        self.assertEqual(result.body, {**claim.body, 'outcome': 'selected'})
+        pointer = json.loads(self.store.objects[('scimap-data', 'terminations/website-release.json')])
+        self.assertEqual(pointer['approved_by'], 'SCIMaP Slack approval')
+        self.assertEqual(pointer['reason'], f'scimap-operations publish request {REQUEST}')
+        self.assertIn('Website dataset selection verified', message)
+        self.assertIn('scimap-operations recorded published', self.output)
+
+    def test_wrong_manifest_is_refused_before_any_claim_or_write(self):
+        self.receipt.write_text(json.dumps({'release_id': 'release-B', 'status': 'published', 'manifest_sha256': 'b' * 64}))
+        message = self.publish(error='does not match the approved manifest')
+        self.assertEqual(self.public_writes(), [])
+        self.assertEqual([call.call for call in self.operations.calls], ['result'])
+        self.assertEqual(self.outcomes(), ['failed_before_write'])
+        self.assertIn('needs attention', message)
+
+    def test_refused_stale_or_unauthorized_claims_write_nothing(self):
+        for status, body in [(409, {'error': 'execution_refused'}), (409, {'error': 'already_claimed'}),
+                             (409, {'error': 'identity_mismatch'}), (409, {'error': 'not_dispatched'}),
+                             (401, {'error': 'unauthorized'}), (404, {'error': 'not_found'}),
+                             (503, {'error': 'service_unconfigured'}), (302, b''), (500, b'<html>')]:
+            with self.subTest(status=status, body=body):
+                self.setUp()
+                self.operations.replies['execution'] = [(status, body)]
+                self.publish(error=f'refused the publish request \\(HTTP {status}')
+                self.assertEqual(self.public_writes(), [])
+                self.assertEqual([call.call for call in self.operations.calls], ['execution', 'result'])
+                self.assertEqual(self.outcomes(), ['failed_before_write'])
+
+    def test_malformed_grants_write_nothing(self):
+        other = {**GRANT['request'], 'manifestSha256': 'b' * 64}
+        for body in [{**GRANT, 'authorized': False}, {**GRANT, 'authorized': 'true'}, {**GRANT, 'request': other},
+                     {**GRANT, 'request': {**GRANT['request'], 'id': 'pub-0002'}}, {**GRANT, 'reason': 'something else'},
+                     {**GRANT, 'approvedBy': 'U012345'}, {'authorized': True}, b'not json', b'[true]', b'x' * 70000]:
+            with self.subTest(body=body if len(body) < 100 else 'oversized'):
+                self.setUp()
+                self.operations.replies['execution'] = [(200, body)]
+                self.publish(error='unexpected grant')
+                self.assertEqual(self.public_writes(), [])
+                self.assertEqual(self.outcomes(), ['failed_before_write'])
+
+    def test_lost_claim_response_is_repeated_for_the_same_run_attempt_only(self):
+        self.operations.replies['execution'] = [TimeoutError('timed out'), ConnectionResetError(), (200, GRANT)]
+        self.publish()
+        claims = [call for call in self.operations.calls if call.call == 'execution']
+        self.assertEqual(len(claims), 3)
+        self.assertTrue(all(call.body == claims[0].body for call in claims))
+        self.assertEqual(len([event for event in self.public_writes() if event[2].endswith('website-release.json')]), 1)
+        self.assertEqual(self.outcomes(), ['selected'])
+
+    def test_unreachable_operations_service_writes_nothing(self):
+        self.operations.replies['execution'] = [OSError('network unreachable')]
+        self.operations.replies['result'] = [OSError('network unreachable')]
+        message = self.publish(error='no response')
+        self.assertEqual(self.public_writes(), [])
+        self.assertEqual(len(self.operations.calls), 6)
+        self.assertIn('needs attention', message)
+        self.assertIn('Do not publish again', self.output)
+
+    def test_one_claim_per_run_even_with_two_writes(self):
+        self.publish()
+        self.assertEqual([call.call for call in self.operations.calls], ['execution', 'result'])
+
+    def test_uncertain_pointer_write_reports_unconfirmed_without_retrying(self):
+        self.store.fail_pointer = True
+        message = self.publish(error='connection reset')
+        writes = [event for event in self.public_writes() if event[2].endswith('website-release.json')]
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(self.outcomes(), ['unconfirmed'])
+        self.assertIn('could not confirm which release is selected', message)
+
+    def test_failed_public_readback_reports_unconfirmed(self):
+        self.selector = synthetic_selector(public_ok=False)
+        self.publish(error='Public pointer verification failed')
+        self.assertEqual(self.outcomes(), ['unconfirmed'])
+
+    def test_result_is_repeated_while_readback_is_unavailable(self):
+        self.operations.replies['result'] = [(503, {'error': 'readback_unavailable'}), TimeoutError(), (200, {'state': 'published'})]
+        self.publish()
+        self.assertEqual(self.outcomes(), ['selected'] * 3)
+
+    def test_unrecorded_result_fails_the_run_after_a_verified_selection(self):
+        for reply in [(409, {'error': 'not_executing'}), (503, {'error': 'readback_unavailable'}), OSError('down')]:
+            with self.subTest(reply=reply):
+                self.setUp()
+                self.operations.replies['result'] = [reply]
+                message = self.publish(error='Publish result was not recorded')
+                self.assertEqual(len([event for event in self.public_writes() if event[2].endswith('website-release.json')]), 1)
+                self.assertEqual(len(self.outcomes()), 1 if reply == (409, {'error': 'not_executing'}) else 3)
+                self.assertIn('needs attention', message)
+
+    def test_an_unreadable_selection_record_is_reported_as_unconfirmed(self):
+        record = self.root / 'selection-record.json'
+        self.assertIsNone(selection.recorded_status(record, None))
+        self.assertEqual(selection.recorded_status(record, {'status': 'prepared'}), 'prepared')
+        for text, status in [('{"status": "write_started"', 'unconfirmed'), ('[]', 'unconfirmed'), ('{}', 'unconfirmed'),
+                             ('{"status": "failed_before_write"}', 'failed_before_write')]:
+            record.write_text(text)
+            self.assertEqual(selection.recorded_status(record, None), status)
+
+    def test_slack_requests_only_apply_the_website_pointer_without_free_text(self):
+        for extra, args in [('dry run', selection.parse_args([
+                                '--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}',
+                                f'--publish-request-id={REQUEST}', f'--expected-manifest-sha256={MANIFEST}'])),
+                            ('latest', self.args('--pointer=latest-validated')),
+                            ('legacy', self.args('--legacy-run-id=1234')),
+                            ('approver', self.args('--approved-by=U012345')),
+                            ('reason', self.args('--reason=free text'))]:
+            with self.subTest(extra):
+                self.setUp()
+                self.publish(args, error='A Slack publish request')
+                self.assertEqual(self.events, [('callback', 'result', 'failed_before_write')])
+
+    def test_invalid_request_configuration_never_calls_back_or_reads_storage(self):
+        cases = {
+            'token': {**ENV, 'PUBLISH_EXECUTOR_TOKEN': ''},
+            'token whitespace': {**ENV, 'PUBLISH_EXECUTOR_TOKEN': 'a b'},
+            'run': {**ENV, 'GITHUB_RUN_ATTEMPT': ''},
+            'url missing': {**ENV, 'SCIMAP_OPERATIONS_URL': ''},
+            'http': {**ENV, 'SCIMAP_OPERATIONS_URL': 'http://ops.example.org'},
+            'path': {**ENV, 'SCIMAP_OPERATIONS_URL': 'https://ops.example.org/proxy'},
+            'userinfo': {**ENV, 'SCIMAP_OPERATIONS_URL': 'https://user:pw@ops.example.org'},
+            'query': {**ENV, 'SCIMAP_OPERATIONS_URL': 'https://ops.example.org?next=https://evil.example'},
+            'fragment': {**ENV, 'SCIMAP_OPERATIONS_URL': 'https://ops.example.org#x'},
+            'port': {**ENV, 'SCIMAP_OPERATIONS_URL': 'https://ops.example.org:8443'},
+            'newline': {**ENV, 'SCIMAP_OPERATIONS_URL': 'https://ops.example\\n.org'.replace('\\\\n', '\\n')},
+            'ipv6': {**ENV, 'SCIMAP_OPERATIONS_URL': 'https://[::1]'},
+        }
+        for name, env in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.publish(env=env, error='needs|must be')
+                self.assertEqual(self.events, [])
+        for name, extra in [('id', '--publish-request-id=../x'), ('id length', '--publish-request-id=' + 'a' * 82),
+                            ('hash', '--expected-manifest-sha256=' + 'A' * 64), ('missing hash', '--expected-manifest-sha256=')]:
+            with self.subTest(name):
+                self.setUp()
+                self.publish(self.args(extra), error='publish request ID|lowercase hex')
+                self.assertEqual(self.events, [])
+
+    def test_manual_runs_ignore_the_operations_service(self):
+        args = selection.parse_args(['--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}',
+                                     '--approved-by=Operator', '--reason=Review', '--apply'])
+        self.publish(args, env={k: v for k, v in ENV.items() if k.startswith('GITHUB_')})
+        self.assertEqual(self.operations.calls, [])
+        pointer = json.loads(self.store.objects[('scimap-data', 'terminations/website-release.json')])
+        self.assertEqual((pointer['approved_by'], pointer['reason']), ('Operator', 'Review'))
+
+    def test_manual_runs_may_pin_the_expected_manifest(self):
+        args = selection.parse_args(['--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}',
+                                     '--approved-by=Operator', '--reason=Review', '--apply', '--expected-manifest-sha256=' + 'b' * 64])
+        self.publish(args, env={k: v for k, v in ENV.items() if k.startswith('GITHUB_')}, error='does not match')
+        self.assertEqual(self.events, [])
+
+
+class RedirectHandler(BaseHTTPRequestHandler):
+    seen = []
+
+    def do_POST(self):
+        RedirectHandler.seen.append((self.path, self.headers.get('Authorization')))
+        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        self.send_response(307)
+        self.send_header('Location', '/landing')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+class CallbackTransportTests(unittest.TestCase):
+    def test_the_real_opener_never_follows_a_redirect_with_the_token(self):
+        server = HTTPServer(('127.0.0.1', 0), RedirectHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        RedirectHandler.seen = []
+        with patch.dict(os.environ, {'HTTP_PROXY': 'http://127.0.0.1:9', 'http_proxy': 'http://127.0.0.1:9'}):
+            handoff = selection.PublishHandoff(REQUEST, 'release-B', MANIFEST, ENV, sleep=lambda seconds: None)
+        handoff.base = f'http://127.0.0.1:{server.server_address[1]}/v1/publish-requests/{REQUEST}'
+        with self.assertRaisesRegex(selection.CallbackError, 'HTTP 307'):
+            handoff.claim()
+        self.assertEqual(RedirectHandler.seen, [(f'/v1/publish-requests/{REQUEST}/execution', f'Bearer {TOKEN}')])
+        with self.assertRaisesRegex(selection.CallbackError, 'was not granted'):
+            handoff.transport('copyto', 'pointer.json', 'r2:scimap-data/terminations/website-release.json')
+        self.assertEqual(len(RedirectHandler.seen), 1)
+
+    def test_the_token_is_not_in_the_handoff_representation(self):
+        handoff = selection.PublishHandoff(REQUEST, 'release-B', MANIFEST, ENV)
+        self.assertNotIn(TOKEN, repr(handoff))
+        self.assertEqual(handoff.base, f'https://ops.example.org/v1/publish-requests/{REQUEST}')
 
 
 if __name__ == '__main__':
