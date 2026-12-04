@@ -468,11 +468,20 @@ class SlackPublishRequestTests(unittest.TestCase):
         pointer = json.loads(self.store.objects[('scimap-data', 'terminations/website-release.json')])
         self.assertEqual((pointer['approved_by'], pointer['reason']), ('Operator', 'Review'))
 
-    def test_manual_runs_may_pin_the_expected_manifest(self):
-        args = selection.parse_args(['--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}',
-                                     '--approved-by=Operator', '--reason=Review', '--apply', '--expected-manifest-sha256=' + 'b' * 64])
-        self.publish(args, env={k: v for k, v in ENV.items() if k.startswith('GITHUB_')}, error='does not match')
-        self.assertEqual(self.events, [])
+    def test_a_manifest_without_a_publish_request_is_refused_before_reading_storage(self):
+        for name, pointer, apply in [('manual apply', 'website-release', ['--apply']),
+                                     ('manual dry run', 'website-release', []),
+                                     ('latest', 'latest-validated', ['--apply'])]:
+            with self.subTest(name):
+                self.setUp()
+                args = selection.parse_args(['--release-id=release-B', f'--scimap={self.root}',
+                                             f'--output={self.root / "audit"}', f'--pointer={pointer}',
+                                             '--approved-by=Operator', '--reason=Review',
+                                             f'--expected-manifest-sha256={MANIFEST}', *apply])
+                self.publish(args, env={k: v for k, v in ENV.items() if k.startswith('GITHUB_')},
+                             error='only for a Slack publish request')
+                self.assertEqual(self.events, [])
+                self.assertEqual(self.operations.calls, [])
 
 
 class RedirectHandler(BaseHTTPRequestHandler):

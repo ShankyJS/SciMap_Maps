@@ -180,8 +180,9 @@ The scimap-operations service starts this same workflow when an authorized
 publisher clicks **Publish** in Slack after every required approval. It sets
 `release_id`, `pointer=website-release`, `dry_run=false`,
 `expected_manifest_sha256` and `publish_request_id`, and nothing else. Leave
-the last two empty for manual runs; manual selection and rollback work as
-described above.
+the last two empty for manual runs; a run with only one of them is refused
+before it reads storage. Manual selection and rollback work as described
+above.
 
 With a `publish_request_id`, the run refuses unless it applies
 `website-release` with no `approved_by`, `reason` or `legacy_run_id`, and the

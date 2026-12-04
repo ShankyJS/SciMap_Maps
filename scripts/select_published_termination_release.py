@@ -250,8 +250,8 @@ def slack_request(args, environ=os.environ):
     """Validate a Slack publish request's run. Returns None for every manual run."""
     if args.publish_request_id:
         return PublishHandoff(args.publish_request_id, args.release_id, args.expected_manifest_sha256, environ)
-    if args.expected_manifest_sha256 and not MANIFEST_SHA256.fullmatch(args.expected_manifest_sha256):
-        raise ValueError('expected_manifest_sha256 must be 64 lowercase hex characters')
+    if args.expected_manifest_sha256:
+        raise ValueError('expected_manifest_sha256 is only for a Slack publish request; leave it empty for manual runs')
     return None
 
 
@@ -292,8 +292,7 @@ def run(args, webhook):
         selector.remote = handoff.transport if handoff else selector_transport
         with tempfile.TemporaryDirectory() as tmp:
             receipt = receipt_for(args.release_id, args.legacy_run_id, Path(tmp))
-            if (args.expected_manifest_sha256
-                    and json.loads(receipt.read_text()).get('manifest_sha256') != args.expected_manifest_sha256):
+            if handoff and json.loads(receipt.read_text()).get('manifest_sha256') != handoff.manifest_sha256:
                 raise ValueError('The release manifest does not match the approved manifest; nothing was written')
             flags = [f'--upload-record={receipt}', f'--pointer={args.pointer}',
                      f'--approved-by={args.approved_by}', f'--reason={args.reason}']

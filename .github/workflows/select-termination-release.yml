@@ -31,7 +31,7 @@ on:
         description: Set only by the SCIMaP Slack Publish button; leave empty for manual runs
         type: string
       expected_manifest_sha256:
-        description: Approved manifest SHA-256; the run refuses any other manifest
+        description: Set only by the SCIMaP Slack Publish button with publish_request_id; leave empty for manual runs
         type: string
 
 permissions:
