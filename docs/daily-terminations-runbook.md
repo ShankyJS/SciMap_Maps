@@ -49,7 +49,7 @@ publish with a durable `published` receipt. It never writes
 ## Who sets the GitHub configuration
 
 A repository admin sets these on the `scimap-candidates` environment of
-`scienceimpacts/SciMap_Maps`, except the two repository variables. Do not put
+`scienceimpacts/SciMap_Maps`, except the repository variables. Do not put
 the values in the repository. This change does not set them.
 
 | Name | Kind | Who sets it | Purpose |
@@ -60,7 +60,8 @@ the values in the repository. This change does not set them.
 | `R2_ENDPOINT` | Workflow env, not a secret | Already pinned in the workflow | `https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com` |
 | `SCIMAP_RUNTIME_READY` | Repository variable | Operations owner, after the team accepts GitHub-hosted runs | Must be `true` or every run fails preflight. |
 | `SCIMAP_DAILY_ENABLED` | Repository variable | Operations owner, after this acceptance and team sign-off | Must be `true` before the 13:15 UTC schedule can start. Leave unset until then. |
-| `SCIMAP_OPERATIONS_URL` | Repository variable | Operations owner, when Slack Publish is enabled | HTTPS origin of the scimap-operations service, for example `https://ops.example.org` with no path. Only Slack Publish runs use it. Leave unset until then. |
+| `SCIMAP_OPERATIONS_URL` | Repository variable | Operations owner, when Slack reviews or Slack Publish is enabled | HTTPS origin of the scimap-operations service, for example `https://ops.example.org` with no path. Shared by the daily review sender and Slack Publish. |
+| `SCIMAP_REVIEW_API_TOKEN` | Environment secret | Repository admin, when daily Slack reviews are enabled | Same value as the Worker’s `REVIEW_API_TOKEN`, not its `PUBLISH_EXECUTOR_TOKEN`. Leave unset until review delivery is authorized. |
 | `PUBLISH_EXECUTOR_TOKEN` | Environment secret | Repository admin, when Slack Publish is enabled | Same value as the scimap-operations `PUBLISH_EXECUTOR_TOKEN`. Only runs with a `publish_request_id` receive it. Leave unset until then. |
 
 There is no runner registration step. Preflight and the candidate job both use
@@ -136,6 +137,30 @@ The website selection is unchanged.
 If `retain-upload-record` fails, the release may already exist publicly. The
 daily run fails before moving `latest-validated`. Check private diagnostics and
 private `PutObject` access; don't try to overwrite the immutable release.
+
+## Enable daily Slack review cards
+
+1. Have the operations owner confirm the deployed Worker secret
+   `ALLOWED_PREVIEW_HOSTS` includes both `terminations-candidate.scimap.pages.dev`
+   and `scienceimpacts.org` (comma-separated hostnames, no schemes or paths).
+   The first host serves the exact candidate preview; the second serves
+   `/review/<release-id>` when the manifest has a matching `review_summary`.
+2. Once review delivery is authorized, set the repository variable
+   `SCIMAP_OPERATIONS_URL` and the `scimap-candidates` environment secret
+   `SCIMAP_REVIEW_API_TOKEN`. If either is unset, the daily run logs a skip.
+
+Only a non-historical candidate that passed upload verification, private
+receipt retention and `latest-validated` selection triggers a request. The
+request uses the verified manifest's cutoff and NIH/NSF freshness and lets the
+service choose all required reviewers. A network error or `502 slack_post_failed`
+retries the same request up to twice; the service deduplicates by release ID and
+manifest hash. Never regenerate or edit the request to work around a conflict.
+
+Review delivery failure does not undo or fail the candidate publication. The
+final Slack alert and private `daily-report.json` report the failure. For these
+fixed URLs, `invalid_preview_url` or `invalid_comparison_url` indicates the
+corresponding hostname is missing from the Worker allowlist. Enabling cards
+does not enable Slack Publish or change the public website selection.
 
 ## Promote and roll back
 

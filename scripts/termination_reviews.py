@@ -1,0 +1,92 @@
+"""Create a Slack review for one verified, published termination candidate."""
+import json
+import os
+import re
+import time
+from hashlib import sha256
+from http.client import HTTPException
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
+
+from select_published_termination_release import (
+    MANIFEST_SHA256, OPERATIONS_URL_ENV, RefuseRedirects, operations_origin,
+)
+import termination_notifications as notifications
+
+TOKEN_ENV = 'SCIMAP_REVIEW_API_TOKEN'
+
+
+class ReviewRequestError(RuntimeError):
+    pass
+
+
+def review_body(manifest_bytes, receipt):
+    digest = receipt.get('manifest_sha256', '')
+    if not (isinstance(digest, str) and MANIFEST_SHA256.fullmatch(digest)
+            and sha256(manifest_bytes).hexdigest() == digest):
+        raise ReviewRequestError('Published manifest SHA-256 does not match the upload receipt')
+    manifest = json.loads(manifest_bytes)
+    release_id = receipt['release_id']
+    if (not notifications.release_name(release_id) or len(release_id) > 128
+            or manifest.get('release_id') != release_id):
+        raise ReviewRequestError('Published manifest release ID does not match the upload receipt')
+    body = {
+        'releaseId': release_id,
+        'manifestSha256': digest,
+        'dataCutoff': manifest['as_of'],
+        'previewUrl': notifications.preview_url(release_id),
+    }
+    comparison = notifications.comparison_url(manifest, release_id)
+    if comparison:
+        body['comparisonUrl'] = comparison
+    freshness = (manifest.get('sources') or {}).get('freshness') or {}
+    sources = {}
+    for agency, filename in (('nih', 'nih_v3_terminations.csv'), ('nsf', 'nsf_terminations.csv')):
+        entry = freshness.get(filename) or {}
+        latest, rows = entry.get('latest_event_on_or_before_as_of'), entry.get('rows')
+        if latest is not None and rows is not None:
+            sources[agency] = {'latestEventDate': latest, 'rows': rows}
+    if sources:
+        body['sources'] = sources
+    return body
+
+
+def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time.sleep):
+    origin = environ.get(OPERATIONS_URL_ENV, '').strip()
+    token = environ.get(TOKEN_ENV, '').strip()
+    if not origin or not token:
+        return False
+    if not re.fullmatch(r'[\x21-\x7e]{1,505}', token):
+        raise ReviewRequestError(f'Invalid {TOKEN_ENV}')
+    try:
+        url = f'{operations_origin(origin)}/v1/reviews'
+        body = review_body(manifest_bytes, receipt)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise ReviewRequestError('Invalid operations origin or published manifest data') from None
+    request = Request(url, data=json.dumps(body).encode(), method='POST', headers={
+        'Authorization': f'Bearer {token}', 'Content-Type': 'application/json', 'Accept': 'application/json',
+    })
+    open_request = opener or build_opener(ProxyHandler({}), RefuseRedirects()).open
+    for attempt in range(1, 4):
+        try:
+            with open_request(request, timeout=30) as response:
+                if response.status in (200, 201):
+                    return True
+                raise ReviewRequestError(f'Review service returned HTTP {response.status}')
+        except HTTPError as error:
+            with error:
+                try:
+                    payload = json.loads(error.read(4096))
+                except (OSError, ValueError, HTTPException):
+                    payload = None
+            code = payload.get('error') if isinstance(payload, dict) else None
+            detail = f'Review service returned HTTP {error.code}'
+            if code in ('invalid_preview_url', 'invalid_comparison_url', 'conflict', 'slack_post_failed'):
+                detail += f' ({code})'
+            retry = error.code == 502 and code == 'slack_post_failed'
+        except (OSError, HTTPException):
+            detail, retry = 'No response from review service', True
+        if not retry or attempt == 3:
+            raise ReviewRequestError(detail)
+        # The service deduplicates only if all creation fields stay identical.
+        sleep(attempt)

@@ -1,10 +1,12 @@
 import argparse
+from hashlib import sha256
 import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import run_daily_terminations as daily
 
@@ -15,7 +17,8 @@ REVIEW_LINK = f'<https://scienceimpacts.org/review/{RELEASE_ID}|Review differenc
 
 class DailyTests(unittest.TestCase):
     def exercise(self, fail=None, publish=True, historical=False, *, reference_match=False,
-                 data_warning=False, coverage_warning=True, summary_release=RELEASE_ID):
+                 data_warning=False, coverage_warning=True, summary_release=RELEASE_ID,
+                 review_config=None, review_response=201):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -50,6 +53,11 @@ class DailyTests(unittest.TestCase):
                 (root / 'run/release').mkdir()
                 manifest = {
                     'release_id': RELEASE_ID,
+                    'as_of': '2026-10-26',
+                    'sources': {'freshness': {
+                        'nih_v3_terminations.csv': {'latest_event_on_or_before_as_of': '2026-10-22', 'rows': 5736},
+                        'nsf_terminations.csv': {'latest_event_on_or_before_as_of': '2026-05-13', 'rows': 2018},
+                    }},
                     'release_validation': {'status': 'passed',
                                            'warnings': ['Guam missing geometry'] if coverage_warning else []},
                 }
@@ -59,6 +67,7 @@ class DailyTests(unittest.TestCase):
             if log.stem == 'publish':
                 (root / 'run/upload-record.json').write_text(json.dumps({
                     'status': 'published', 'release_id': RELEASE_ID,
+                    'manifest_sha256': sha256((root / 'run/release/manifest.json').read_bytes()).hexdigest(),
                 }))
         publish_env = {}
         if publish:
@@ -67,7 +76,27 @@ class DailyTests(unittest.TestCase):
                 'R2_SECRET_ACCESS_KEY': 'test-secret',
                 'R2_ENDPOINT': 'https://example.invalid',
             }
-        with patch.dict(daily.os.environ, publish_env), patch.object(daily.alerts, 'webhook_from_env', return_value='test'), patch.object(daily.alerts, 'send') as send:
+        publish_env.update(SCIMAP_OPERATIONS_URL='', SCIMAP_REVIEW_API_TOKEN='')
+        publish_env.update(review_config if review_config is not None else {
+            'SCIMAP_OPERATIONS_URL': 'https://ops.example.org', 'SCIMAP_REVIEW_API_TOKEN': 'test-review-token',
+        })
+        with (patch.dict(daily.os.environ, publish_env),
+              patch.object(daily.alerts, 'webhook_from_env', return_value='test'),
+              patch.object(daily.alerts, 'send') as send,
+              patch.object(daily.reviews, 'build_opener') as opener):
+            self.requests = []
+            response = opener.return_value.open.return_value
+            response.__enter__.return_value.status = 201
+
+            def post(request, *, timeout):
+                self.assertEqual(calls[-1][0], 'latest')
+                self.requests.append(request)
+                if review_response != 201:
+                    raise HTTPError(request.full_url, review_response, 'refused', {},
+                                    io.BytesIO(b'{"error":"invalid_comparison_url"}'))
+                return response
+
+            opener.return_value.open.side_effect = post
             if fail:
                 with self.assertRaises(RuntimeError):
                     daily.run(args, executor)
@@ -78,6 +107,8 @@ class DailyTests(unittest.TestCase):
                 self.assertIn('Hold publication', self.messages[-1])
                 self.assertNotIn('Institution Example', self.messages[-1])
         report = json.loads((root / 'run/daily-report.json').read_text())
+        if self.requests:
+            self.manifest_sha = sha256((root / 'run/release/manifest.json').read_bytes()).hexdigest()
         return calls, commands, report
 
     def run_with(self, executor, publish_env, publish=True):
@@ -109,6 +140,26 @@ class DailyTests(unittest.TestCase):
         self.assertFalse(report['website_selection_changed'])
         self.assertIn(REVIEW_LINK, self.messages[-1].splitlines())
         self.assertNotIn('/review/', '\n'.join(self.messages[:-1]))
+        self.assertEqual(report['review_request'], 'sent')
+        self.assertIn('separate Slack review card', self.messages[-1])
+        self.assertIn('click *Run workflow*', self.messages[-1])
+        self.assertIn('Paste the release above, keep `website-release`, fill in `approved_by` and `reason`, and leave `dry_run` checked.', self.messages[-1].splitlines())
+        request, = self.requests
+        self.assertEqual(request.full_url, 'https://ops.example.org/v1/reviews')
+        self.assertEqual(request.method, 'POST')
+        self.assertEqual(request.get_header('Authorization'), 'Bearer test-review-token')
+        self.assertEqual(request.get_header('Content-type'), 'application/json')
+        self.assertEqual(json.loads(request.data), {
+            'releaseId': RELEASE_ID,
+            'manifestSha256': self.manifest_sha,
+            'dataCutoff': '2026-10-26',
+            'previewUrl': f'https://terminations-candidate.scimap.pages.dev/grants?release={RELEASE_ID}',
+            'comparisonUrl': f'https://scienceimpacts.org/review/{RELEASE_ID}',
+            'sources': {
+                'nih': {'latestEventDate': '2026-10-22', 'rows': 5736},
+                'nsf': {'latestEventDate': '2026-05-13', 'rows': 2018},
+            },
+        })
         by_stage = dict(commands)
         publish = by_stage['publish']
         self.assertTrue(publish[1].endswith('publish_termination_release.py'))
@@ -136,16 +187,20 @@ class DailyTests(unittest.TestCase):
                 self.assertEqual(report['status'], 'failed')
                 self.assertFalse(report['website_selection_changed'])
                 self.assertNotIn('/review/', '\n'.join(self.messages))
+                self.assertEqual(self.requests, [])
 
     def test_historical_publication_skips_pointer(self):
-        calls, _, _ = self.exercise(historical=True)
+        calls, _, report = self.exercise(historical=True)
         self.assertEqual(calls[-2:], [('publish', True), ('retain-upload-record', True)])
+        self.assertEqual(self.requests, [])
+        self.assertNotIn('review_request', report)
 
     def test_local_default_never_publishes(self):
         calls, _, _ = self.exercise(publish=False)
         self.assertEqual(calls[-1][0], 'build')
         self.assertIn('test build finished', self.messages[-1])
         self.assertNotIn('/review/', '\n'.join(self.messages))
+        self.assertEqual(self.requests, [])
 
     def test_published_candidate_without_its_own_summary_omits_review_link(self):
         for summary_release in (None, 'different-release'):
@@ -153,6 +208,25 @@ class DailyTests(unittest.TestCase):
                 self.exercise(summary_release=summary_release)
                 self.assertIn('candidate ready for review', self.messages[-1])
                 self.assertNotIn('/review/', '\n'.join(self.messages))
+                request, = self.requests
+                self.assertNotIn('comparisonUrl', json.loads(request.data))
+
+    def test_review_skips_when_either_setting_missing(self):
+        for config in ({'SCIMAP_OPERATIONS_URL': 'https://ops.example.org'},
+                       {'SCIMAP_REVIEW_API_TOKEN': 'test-review-token'}):
+            with self.subTest(config=config):
+                _, _, report = self.exercise(review_config=config)
+                self.assertEqual(self.requests, [])
+                self.assertEqual(report['status'], 'passed')
+                self.assertEqual(report['review_request'], 'skipped_unconfigured')
+
+    def test_review_refusal_keeps_the_verified_publish_result(self):
+        _, _, report = self.exercise(review_response=400)
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(report['status'], 'passed')
+        self.assertEqual(report['review_request'], 'failed')
+        self.assertIn('HTTP 400 (invalid_comparison_url)', report['review_request_error'])
+        self.assertIn('The candidate was published', self.messages[-1])
 
     def test_reference_match_still_uploads_and_advances_candidate_preview(self):
         calls, _, _ = self.exercise(reference_match=True, coverage_warning=False)
@@ -177,6 +251,7 @@ class DailyTests(unittest.TestCase):
             'R2_SECRET_ACCESS_KEY': 'secret',
             'R2_ENDPOINT': 'https://example.r2.cloudflarestorage.com',
             'SCIMAP_ALERT_WEBHOOK_URL': 'https://hooks.slack.com/services/example',
+            'SCIMAP_REVIEW_API_TOKEN': 'test-review-token',
         }):
             plain = daily.child_environment()
             publishing = daily.child_environment(True)
@@ -184,6 +259,8 @@ class DailyTests(unittest.TestCase):
                      'AWS_ACCESS_KEY_ID', 'RCLONE_CONFIG_R2_SECRET_ACCESS_KEY', 'SCIMAP_ALERT_WEBHOOK_URL'):
             self.assertNotIn(name, plain)
         self.assertNotIn('SCIMAP_ALERT_WEBHOOK_URL', publishing)
+        self.assertNotIn('SCIMAP_REVIEW_API_TOKEN', plain)
+        self.assertNotIn('SCIMAP_REVIEW_API_TOKEN', publishing)
         self.assertNotIn('AWS_ACCESS_KEY_ID', publishing)
         self.assertNotIn('AWS_SECRET_ACCESS_KEY', publishing)
         self.assertEqual(publishing['R2_ACCESS_KEY_ID'], 'access')

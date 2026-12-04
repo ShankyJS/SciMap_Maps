@@ -21,6 +21,7 @@ import uuid
 import alerts
 from select_published_termination_release import RECORDS_BUCKET, upload_record_key
 import termination_notifications as notifications
+import termination_reviews as reviews
 
 ROOT = Path(__file__).resolve().parent.parent
 # The publisher's AWS CLI stand-in overlaps its puts in a per-run pool.
@@ -65,7 +66,7 @@ def child_environment(publish=False):
     """Pass R2 credentials only to publication and selection children."""
     env = dict(os.environ)
     for name in list(env):
-        if name == alerts.WEBHOOK_ENV or name.startswith(('RCLONE_', 'AWS_')):
+        if name in (alerts.WEBHOOK_ENV, reviews.TOKEN_ENV) or name.startswith(('RCLONE_', 'AWS_')):
             del env[name]
         elif not publish and name in PUBLICATION_NAMES:
             del env[name]
@@ -247,7 +248,8 @@ def run(args, executor=execute):
             alerts.send(webhook, notifications.candidate_warning(release_id, coverage=False))
         step('build', [args.release_python, scimap / 'scripts/build_termination_release.py', '--analysis-dir', analysis,
              '--release-id', release_id, '--output', release])
-        manifest = json.loads((release / 'manifest.json').read_text())
+        manifest_bytes = (release / 'manifest.json').read_bytes()
+        manifest = json.loads(manifest_bytes)
         warnings = manifest.get('release_validation', {}).get('warnings', [])
         if warnings:
             alerts.send(webhook, notifications.candidate_warning(release_id, coverage=True))
@@ -273,14 +275,22 @@ def run(args, executor=execute):
                      '--pointer', 'latest-validated', '--apply', '--record', work / 'selection-record.json'], publish=True)
         report['status'] = 'passed'
         reference_match = not (data_warning or warnings) and notifications.reference_tables_match(scientific)
-        summary = manifest.get('review_summary')
-        has_review_summary = (
-            isinstance(summary, dict) and summary.get('schema_version') == 1
-            and summary.get('release_id') == release_id
-        )
+        if args.publish and not args.historical:
+            try:
+                if reviews.send(manifest_bytes, record):
+                    report['review_request'] = 'sent'
+                    note('Slack review request accepted')
+                else:
+                    report['review_request'] = 'skipped_unconfigured'
+                    note(f'Skipping Slack review request: set {reviews.OPERATIONS_URL_ENV} and {reviews.TOKEN_ENV}')
+            except reviews.ReviewRequestError as error:
+                report['review_request'] = 'failed'
+                report['review_request_error'] = str(error)
+                note(f'Slack review request failed: {error}')
         if alerts.send(webhook, notifications.candidate_ready(
                 release_id, uploaded=args.publish, reference_match=reference_match,
-                has_review_summary=has_review_summary)):
+                comparison=notifications.comparison_url(manifest, release_id),
+                review_request=report.get('review_request'))):
             mark_slack_reported()
     except BaseException as error:
         report['status'] = 'failed'

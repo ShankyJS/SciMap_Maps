@@ -120,6 +120,8 @@ jobs:
           PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
           HISTORICAL: ${{ inputs.historical }}
           SCIMAP_ALERT_WEBHOOK_URL: ${{ secrets.SCIMAP_ALERT_WEBHOOK_URL }}
+          SCIMAP_OPERATIONS_URL: ${{ vars.SCIMAP_OPERATIONS_URL }}
+          SCIMAP_REVIEW_API_TOKEN: ${{ secrets.SCIMAP_REVIEW_API_TOKEN }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT: https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com

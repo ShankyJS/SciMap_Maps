@@ -25,9 +25,23 @@ def release_name(release_id):
     return None
 
 
+def preview_url(release_id):
+    safe_id = release_name(release_id)
+    return f'{PREVIEW}?release={safe_id}' if safe_id else ''
+
+
 def preview_link(release_id):
-    release_id = release_name(release_id)
-    return f'<{PREVIEW}?release={release_id}|Open the exact release preview>' if release_id else ''
+    url = preview_url(release_id)
+    return f'<{url}|Open the exact release preview>' if url else ''
+
+
+def comparison_url(manifest, release_id):
+    summary = manifest.get('review_summary')
+    safe_id = release_name(release_id)
+    if (safe_id and isinstance(summary, dict) and summary.get('schema_version') == 1
+            and summary.get('release_id') == release_id):
+        return f'https://scienceimpacts.org/review/{safe_id}'
+    return ''
 
 
 def workflow_link():
@@ -47,18 +61,21 @@ def reference_tables_match(report):
     return bool(tables) and all(table.get(key) == 0 for table in tables.values() for key in changes)
 
 
-def candidate_ready(release_id, *, uploaded, reference_match=False, has_review_summary=False):
+def candidate_ready(release_id, *, uploaded, reference_match=False, comparison='', review_request=None):
     if not uploaded:
         return notice('info', 'NIH and NSF test build finished', [
             '*No action needed.* This was a test build. Open the GitHub run to see the checks.',
         ], release_id)
-    safe_id = release_name(release_id)
-    review_link = (f'<https://scienceimpacts.org/review/{safe_id}|Review differences>'
-                   if has_review_summary and safe_id else '')
+    review_link = f'<{comparison}|Review differences>' if comparison else ''
     selection = 'The public website selection stayed the same.'
+    review_status = ''
+    if review_request == 'sent':
+        review_status = 'Open the separate Slack review card for this release to record your decision.'
+    elif review_request == 'failed':
+        review_status = '*The Slack review request failed.* The candidate was published; check the GitHub run for details.'
     if reference_match:
         return notice('info', 'NIH and NSF tables match the reference', [
-            '*No action needed for this reference match.* If you expected an update, compare the preview with the last approved release.',
+            review_status or '*No action needed for this reference match.* If you expected an update, compare the preview with the last approved release.',
             selection,
             preview_link(release_id),
             review_link,
@@ -67,6 +84,7 @@ def candidate_ready(release_id, *, uploaded, reference_match=False, has_review_s
         '*Review the preview.* Check the data dates, grant totals and map coverage. Check the GitHub run for warnings.',
         preview_link(release_id),
         review_link,
+        review_status,
         f'Once approved, open {workflow_link()} and click *Run workflow*.',
         'Paste the release above, keep `website-release`, fill in `approved_by` and `reason`, and leave `dry_run` checked.',
         selection,
