@@ -47,21 +47,26 @@ def reference_tables_match(report):
     return bool(tables) and all(table.get(key) == 0 for table in tables.values() for key in changes)
 
 
-def candidate_ready(release_id, *, uploaded, reference_match=False):
+def candidate_ready(release_id, *, uploaded, reference_match=False, has_review_summary=False):
     if not uploaded:
         return notice('info', 'NIH and NSF test build finished', [
             '*No action needed.* This was a test build. Open the GitHub run to see the checks.',
         ], release_id)
+    safe_id = release_name(release_id)
+    review_link = (f'<https://scienceimpacts.org/review/{safe_id}|Review differences>'
+                   if has_review_summary and safe_id else '')
     selection = 'The public website selection stayed the same.'
     if reference_match:
         return notice('info', 'NIH and NSF tables match the reference', [
             '*No action needed for this reference match.* If you expected an update, compare the preview with the last approved release.',
             selection,
             preview_link(release_id),
+            review_link,
         ], release_id)
     return notice('info', 'NIH and NSF candidate ready for review', [
         '*Review the preview.* Check the data dates, grant totals and map coverage. Check the GitHub run for warnings.',
         preview_link(release_id),
+        review_link,
         f'Once approved, open {workflow_link()} and click *Run workflow*.',
         'Paste the release above, keep `website-release`, fill in `approved_by` and `reason`, and leave `dry_run` checked.',
         selection,

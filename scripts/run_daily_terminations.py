@@ -273,8 +273,14 @@ def run(args, executor=execute):
                      '--pointer', 'latest-validated', '--apply', '--record', work / 'selection-record.json'], publish=True)
         report['status'] = 'passed'
         reference_match = not (data_warning or warnings) and notifications.reference_tables_match(scientific)
+        summary = manifest.get('review_summary')
+        has_review_summary = (
+            isinstance(summary, dict) and summary.get('schema_version') == 1
+            and summary.get('release_id') == release_id
+        )
         if alerts.send(webhook, notifications.candidate_ready(
-                release_id, uploaded=args.publish, reference_match=reference_match)):
+                release_id, uploaded=args.publish, reference_match=reference_match,
+                has_review_summary=has_review_summary)):
             mark_slack_reported()
     except BaseException as error:
         report['status'] = 'failed'

@@ -19,7 +19,10 @@ Daily release tooling is pinned to `9c138a1c69db053a6492606fb70d1b43191a5cbb`,
 the comparison builder from https://github.com/clvcooke/scimap/pull/57. The
 builder emits a public projection instead of the raw run report. Before
 uploading, the publisher checks `--scientific-report` and rederives the public
-manifest's `review_summary` from that exact report. The workflow still uses
+manifest's `review_summary` from that exact report. When a published
+manifest carries a version 1 `review_summary` for the same release, the
+candidate Slack alert also links to its **Review differences** page,
+`https://scienceimpacts.org/review/<release-id>`. The workflow still uses
 committed `data/` as its schema baseline, not a verified prior upstream capture.
 Source column changes are therefore reported as `not_compared`.
 

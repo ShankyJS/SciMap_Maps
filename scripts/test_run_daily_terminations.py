@@ -9,9 +9,13 @@ from unittest.mock import patch
 import run_daily_terminations as daily
 
 
+RELEASE_ID = '2026-10-26-daily-20261026T131500Z-1234abcd'
+REVIEW_LINK = f'<https://scienceimpacts.org/review/{RELEASE_ID}|Review differences>'
+
+
 class DailyTests(unittest.TestCase):
     def exercise(self, fail=None, publish=True, historical=False, *, reference_match=False,
-                 data_warning=False, coverage_warning=True):
+                 data_warning=False, coverage_warning=True, summary_release=RELEASE_ID):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -20,7 +24,7 @@ class DailyTests(unittest.TestCase):
         for name in ('build_termination_release.py', 'publish_termination_release.py', 'select_termination_release.py'):
             (website / name).touch()
         args = argparse.Namespace(as_of='2026-10-26', scimap=website.parent, output=root / 'run',
-            notify=True, release_id='test', source_snapshot=None, source_baseline=root,
+            notify=True, release_id=RELEASE_ID, source_snapshot=None, source_baseline=root,
             county_commute=root / 'county', district_commute=root / 'district', reference_output=root,
             release_python='python', publish=publish, historical=historical)
         calls = []
@@ -44,12 +48,18 @@ class DailyTests(unittest.TestCase):
                 }))
             if log.stem == 'build':
                 (root / 'run/release').mkdir()
-                (root / 'run/release/manifest.json').write_text(json.dumps({
+                manifest = {
+                    'release_id': RELEASE_ID,
                     'release_validation': {'status': 'passed',
                                            'warnings': ['Guam missing geometry'] if coverage_warning else []},
-                }))
+                }
+                if summary_release is not None:
+                    manifest['review_summary'] = {'schema_version': 1, 'release_id': summary_release}
+                (root / 'run/release/manifest.json').write_text(json.dumps(manifest))
             if log.stem == 'publish':
-                (root / 'run/upload-record.json').write_text('{"status":"published","release_id":"test"}')
+                (root / 'run/upload-record.json').write_text(json.dumps({
+                    'status': 'published', 'release_id': RELEASE_ID,
+                }))
         publish_env = {}
         if publish:
             publish_env = {
@@ -97,6 +107,8 @@ class DailyTests(unittest.TestCase):
         self.assertEqual([credentials for _, credentials in calls], [False, False, False, True, True, True])
         self.assertEqual(report['status'], 'passed')
         self.assertFalse(report['website_selection_changed'])
+        self.assertIn(REVIEW_LINK, self.messages[-1].splitlines())
+        self.assertNotIn('/review/', '\n'.join(self.messages[:-1]))
         by_stage = dict(commands)
         publish = by_stage['publish']
         self.assertTrue(publish[1].endswith('publish_termination_release.py'))
@@ -106,7 +118,7 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(dict(commands)['science'][-6:-2], ['--comparison-mode', 'report', '--validation', 'enforce'])
         retain = by_stage['retain-upload-record']
         self.assertEqual(retain[:12], ['aws', 's3api', 'put-object', '--bucket', 'scimap-private-inputs',
-                                      '--key', 'records/releases/test/upload-record.json', '--body', publish[4],
+                                      '--key', f'records/releases/{RELEASE_ID}/upload-record.json', '--body', publish[4],
                                       '--if-none-match', '*', '--content-md5'])
         latest = by_stage['latest']
         self.assertTrue(latest[1].endswith('select_termination_release.py'))
@@ -123,6 +135,7 @@ class DailyTests(unittest.TestCase):
                 self.assertEqual(report['failed_stage'], stage)
                 self.assertEqual(report['status'], 'failed')
                 self.assertFalse(report['website_selection_changed'])
+                self.assertNotIn('/review/', '\n'.join(self.messages))
 
     def test_historical_publication_skips_pointer(self):
         calls, _, _ = self.exercise(historical=True)
@@ -132,12 +145,21 @@ class DailyTests(unittest.TestCase):
         calls, _, _ = self.exercise(publish=False)
         self.assertEqual(calls[-1][0], 'build')
         self.assertIn('test build finished', self.messages[-1])
+        self.assertNotIn('/review/', '\n'.join(self.messages))
+
+    def test_published_candidate_without_its_own_summary_omits_review_link(self):
+        for summary_release in (None, 'different-release'):
+            with self.subTest(summary_release=summary_release):
+                self.exercise(summary_release=summary_release)
+                self.assertIn('candidate ready for review', self.messages[-1])
+                self.assertNotIn('/review/', '\n'.join(self.messages))
 
     def test_reference_match_still_uploads_and_advances_candidate_preview(self):
         calls, _, _ = self.exercise(reference_match=True, coverage_warning=False)
         self.assertEqual(calls[-1][0], 'latest')
         self.assertEqual(len(self.messages), 1)
         self.assertIn('tables match the reference', self.messages[0])
+        self.assertIn(REVIEW_LINK, self.messages[0].splitlines())
 
     def test_warnings_keep_a_reference_match_in_the_review_path(self):
         self.exercise(reference_match=True, data_warning=True)
