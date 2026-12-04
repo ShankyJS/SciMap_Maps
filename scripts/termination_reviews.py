@@ -65,6 +65,7 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
         raise ReviewRequestError('Invalid operations origin or published manifest data') from None
     request = Request(url, data=json.dumps(body).encode(), method='POST', headers={
         'Authorization': f'Bearer {token}', 'Content-Type': 'application/json', 'Accept': 'application/json',
+        'User-Agent': 'scimap-daily-terminations/1.0 (+https://github.com/scienceimpacts/SciMap_Maps)',
     })
     open_request = opener or build_opener(ProxyHandler({}), RefuseRedirects()).open
     for attempt in range(1, 4):
@@ -74,15 +75,25 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
                     return True
                 raise ReviewRequestError(f'Review service returned HTTP {response.status}')
         except HTTPError as error:
+            raw = b''
             with error:
                 try:
-                    payload = json.loads(error.read(4096))
+                    raw = error.read(4096)
+                    payload = json.loads(raw)
                 except (OSError, ValueError, HTTPException):
                     payload = None
             code = payload.get('error') if isinstance(payload, dict) else None
             detail = f'Review service returned HTTP {error.code}'
             if code in ('invalid_preview_url', 'invalid_comparison_url', 'conflict', 'slack_post_failed'):
                 detail += f' ({code})'
+            elif error.code == 403 and isinstance(payload, dict):
+                cf_code = payload.get('error_code')
+                if payload.get('cloudflare_error') is True and type(cf_code) is int and 1000 <= cf_code <= 1999:
+                    detail += f' (Cloudflare Error {cf_code})'
+            elif error.code == 403:
+                match = re.search(rb'(?:\bError\s+(?:code\s+)?|class="cf-error-code">\s*)(1[0-9]{3})\b', raw, re.I)
+                if match:
+                    detail += f' (Cloudflare Error {match[1].decode("ascii")})'
             retry = error.code == 502 and code == 'slack_post_failed'
         except (OSError, HTTPException):
             detail, retry = 'No response from review service', True

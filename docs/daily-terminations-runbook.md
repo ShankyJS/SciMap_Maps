@@ -159,7 +159,9 @@ manifest hash. Never regenerate or edit the request to work around a conflict.
 Review delivery failure does not undo or fail the candidate publication. The
 final Slack alert and private `daily-report.json` report the failure. For these
 fixed URLs, `invalid_preview_url` or `invalid_comparison_url` indicates the
-corresponding hostname is missing from the Worker allowlist. Enabling cards
+corresponding hostname is missing from the Worker allowlist. The Worker never
+returns 403; `HTTP 403 (Cloudflare Error NNNN)` means Cloudflare refused the
+request before it reached the Worker. Enabling cards
 does not enable Slack Publish or change the public website selection.
 
 ## Promote and roll back
