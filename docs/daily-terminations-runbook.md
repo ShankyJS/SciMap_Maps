@@ -15,11 +15,15 @@ The runtime check requires AWS CLI v2 with `put-object --if-none-match` and
 `list-objects-v2 --no-paginate`. Memory and time for a full scientific run on the hosted runner were
 not measured. The first manual run below is how the team confirms they fit.
 
-Daily release tooling is pinned to `12b1d95a2ea86f390521eebb9d2c0be2faa33423`,
-the diagnostics fix from https://github.com/clvcooke/scimap/pull/55. The
-builder emits a public projection instead of the raw run report. The publisher
-checks `--scientific-report` against the release before uploading. Both the
-publisher and selector read
+Daily release tooling is pinned to `9c138a1c69db053a6492606fb70d1b43191a5cbb`,
+the comparison builder from https://github.com/clvcooke/scimap/pull/57. The
+builder emits a public projection instead of the raw run report. Before
+uploading, the publisher checks `--scientific-report` and rederives the public
+manifest's `review_summary` from that exact report. The workflow still uses
+committed `data/` as its schema baseline, not a verified prior upstream capture.
+Source column changes are therefore reported as `not_compared`.
+
+Both the publisher and selector read
 `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_ENDPOINT` (which the
 orchestrator can derive from `R2_ACCOUNT_ID`). R2 requests use `--region auto`.
 The publisher and private receipt writer use the existing AWS CLI-compatible
@@ -286,7 +290,7 @@ For a frozen snapshot, run locally instead of the workflow:
 python scripts/run_daily_terminations.py \
   --as-of YYYY-MM-DD --historical \
   --source-snapshot /approved/snapshot \
-  --scimap /path/to/scimap-at-12b1d95 \
+  --scimap /path/to/scimap-at-9c138a1 \
   --source-baseline data --reference-output output \
   --county-commute /approved/county_commute_NIH.csv \
   --district-commute /approved/home_119_workTR.csv \

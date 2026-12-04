@@ -53,8 +53,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: clvcooke/scimap
-          # Reviewed public diagnostics projection: https://github.com/clvcooke/scimap/pull/55.
-          ref: 12b1d95a2ea86f390521eebb9d2c0be2faa33423
+          # Reviewed public comparison summary: https://github.com/clvcooke/scimap/pull/57.
+          ref: 9c138a1c69db053a6492606fb70d1b43191a5cbb
           path: website
           persist-credentials: false
       - uses: actions/setup-python@v5

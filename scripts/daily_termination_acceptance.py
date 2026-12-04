@@ -16,7 +16,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / '.github' / 'workflows' / 'daily-terminations.yml'
-WEBSITE_PIN = '12b1d95a2ea86f390521eebb9d2c0be2faa33423'
+WEBSITE_PIN = '9c138a1c69db053a6492606fb70d1b43191a5cbb'
 ENDPOINT = 'https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com'
 
 
