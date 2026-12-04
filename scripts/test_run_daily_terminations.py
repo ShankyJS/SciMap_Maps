@@ -102,6 +102,8 @@ class DailyTests(unittest.TestCase):
         self.assertTrue(publish[1].endswith('publish_termination_release.py'))
         self.assertEqual(publish[3:5], ['--record', publish[4]])
         self.assertTrue(publish[4].endswith('upload-record.json'))
+        self.assertEqual(publish[5:], ['--scientific-report', str(Path(publish[2]).parent / 'analysis/run-report.json')])
+        self.assertEqual(dict(commands)['science'][-6:-2], ['--comparison-mode', 'report', '--validation', 'enforce'])
         retain = by_stage['retain-upload-record']
         self.assertEqual(retain[:12], ['aws', 's3api', 'put-object', '--bucket', 'scimap-private-inputs',
                                       '--key', 'records/releases/test/upload-record.json', '--body', publish[4],
@@ -289,7 +291,7 @@ class DailyTests(unittest.TestCase):
         for path in ('scripts/install_daily_toolchain.sh', 'scripts/daily_termination_acceptance.py'):
             self.assertNotIn('rclone', root.joinpath(path).read_text().lower())
         self.assertNotIn('rclone', text.lower())
-        self.assertIn('ref: 193a2c2eb7b11ac10cc4f51cfe5a6ea173343047', text)
+        self.assertIn('ref: 12b1d95a2ea86f390521eebb9d2c0be2faa33423', text)
         self.assertNotIn('dd191eb', text)
         self.assertIn('R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}', text)
         self.assertIn('R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}', text)
@@ -316,6 +318,18 @@ class DailyTests(unittest.TestCase):
         self.assertIn('fetch_daily_inputs.py', text)
         self.assertIn('install_daily_toolchain.sh', text)
         self.assertIn('install_locked_r_packages.R', text)
+
+    def test_hosted_public_artifact_allowlist_and_private_capture(self):
+        workflow = Path(daily.ROOT, '.github/workflows/daily-terminations.yml').read_text()
+        self.assertEqual(workflow.count('actions/upload-artifact@'), 1)
+        artifact = workflow.split('uses: actions/upload-artifact@', 1)[1].split('\n  report-unalerted-failure:', 1)[0]
+        self.assertEqual([line.strip() for line in artifact.splitlines() if line.strip().startswith('path:')], [
+            'path: ${{ runner.temp }}/termination-${{ github.run_id }}-${{ github.run_attempt }}/release/inputs/scientific-run.json',
+        ])
+        self.assertIn('if: always() && steps.inputs.outcome && steps.inputs.outcome != \'skipped\'', workflow)
+        self.assertIn('run: python3 scripts/retain_daily_diagnostics.py', workflow)
+        for stage in ('inputs', 'candidate'):
+            self.assertIn(f'> "$RUNNER_TEMP/daily-{stage}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.log" 2>&1', workflow)
 
     def test_failed_validation_does_not_publish_or_move_pointers(self):
         calls = []

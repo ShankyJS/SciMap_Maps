@@ -15,12 +15,11 @@ The runtime check requires AWS CLI v2 with `put-object --if-none-match` and
 `list-objects-v2 --no-paginate`. Memory and time for a full scientific run on the hosted runner were
 not measured. The first manual run below is how the team confirms they fit.
 
-Website tooling is pinned to `193a2c2eb7b11ac10cc4f51cfe5a6ea173343047` on
-https://github.com/clvcooke/scimap/pull/49. That commit is the squash of
-https://github.com/clvcooke/scimap/pull/53 onto the previous publisher pin,
-and it incorporates the reviewed AWS CLI selector from
-https://github.com/clvcooke/scimap/pull/52.
-Both the publisher and selector read
+Daily release tooling is pinned to `12b1d95a2ea86f390521eebb9d2c0be2faa33423`,
+the diagnostics fix from https://github.com/clvcooke/scimap/pull/55. The
+builder emits a public projection instead of the raw run report. The publisher
+checks `--scientific-report` against the release before uploading. Both the
+publisher and selector read
 `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_ENDPOINT` (which the
 orchestrator can derive from `R2_ACCOUNT_ID`). R2 requests use `--region auto`.
 The publisher and private receipt writer use the existing AWS CLI-compatible
@@ -119,7 +118,7 @@ A staging publication stores a new immutable release and does not change the web
 
 Use a new release id on every attempt. The orchestrator generates one. Do not rerun an id that already has objects.
 
-The daily workflow saves `upload-record.json` in the run artifact and at
+The daily workflow saves `upload-record.json` privately at
 `s3://scimap-private-inputs/records/releases/<release-id>/upload-record.json`
 for every published release, including historical ones. The receipt must say
 `"status": "published"` and `"transport": "aws-cli"`. `selection-record.json`
@@ -128,15 +127,15 @@ the public manifest and compare its SHA-256 to `manifest_sha256` in the receipt.
 The website selection is unchanged.
 
 If `retain-upload-record` fails, the release may already exist publicly. The
-daily run fails before moving `latest-validated`. Inspect the retained artifact
-and restore private `PutObject` access; don't try to overwrite the immutable release.
+daily run fails before moving `latest-validated`. Check private diagnostics and
+private `PutObject` access; don't try to overwrite the immutable release.
 
 ## Promote and roll back
 
 1. In `scienceimpacts/SciMap_Maps`, go to **Actions → Publish or roll back
    website dataset → Run workflow**. GitHub only offers the button once
    `.github/workflows/select-termination-release.yml` is on the default branch.
-2. Enter the exact `release_id` from the Slack alert or daily run log. Leave
+2. Enter the exact `release_id` from the Slack alert or private `daily-report.json`. Leave
    `pointer` at `website-release` to change what the site displays. Use
    `latest-validated` only to change the daily pointer; it refuses older cutoffs.
 3. Enter the actual `approved_by` and `reason` (both required for website
@@ -238,21 +237,44 @@ python scripts/select_termination_release.py \
 
 `--notify` posts to the Slack webhook. The webhook URL is not printed. A failed alert delivery is a stderr line `Slack alert not delivered: ...` and does not hide the run result.
 
-A missing secret or a failed stage looks like this:
+The public Actions artifact `termination-<run-id>-<attempt>` contains only
+`scientific-run.json`, the allowlisted projection, when a release was built.
+It is not the full report. GitHub's public job log shows resource usage, not
+raw candidate or input-fetch output.
 
-    :rotating_light: *Termination daily run failed at publish*
-    release: `2026-11-20-daily-...` · report: `/…/daily-report.json` · stage: `publish`
-    ```
-    Missing publication credentials: R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY. Native R2 publishing needs R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, and R2_ENDPOINT or R2_ACCOUNT_ID. latest-validated and website-release were not changed.
-    ```
-    Website selection was not changed. Inspect stage logs before retrying with a new release ID.
-    <https://github.com/scienceimpacts/SciMap_Maps/actions/runs/RUN_ID|Open the run and its run-report.json>
+On success or failure, the retention step stores available reports, receipts
+and stage logs byte-for-byte in this private archive:
 
-A scientific schema failure uses the same shape with stage `science` and the text `Scientific run did not pass enforced validation`. The stage log and `analysis/run-report.json` name the check, such as `source_schema:nih_v3_terminations.csv`. No `upload-record.json` or `selection-record.json` is written. Both pointers stay as they were.
+```text
+s3://scimap-private-inputs/records/diagnostics/<owner>/<repo>/<run-id>-<attempt>.tar.gz
+```
 
-A runtime failure before the orchestrator starts posts `:rotating_light: *Daily runtime setup failed — nothing was published*`. An input fetch failure posts `:rotating_light: *Daily input fetch failed — nothing was published*` and includes the fetch error. Neither message means a pointer moved.
+Use the run ID and **attempt** from Actions. As an authorized operator, use
+approved read-only R2 credentials (not the workflow's publisher key) and the
+R2 S3 endpoint to download the exact key into a private directory:
 
-The run is red. The artifact `termination-<run-id>-<attempt>` contains `daily-report.json` and the stage logs when the orchestrator created them. `"website_selection_changed": false` is the local report flag. Confirm the live pointers by reading them, not by assuming the flag.
+```sh
+aws s3api get-object --endpoint-url "$R2_ENDPOINT" --region auto \
+  --bucket scimap-private-inputs \
+  --key "records/diagnostics/scienceimpacts/SciMap_Maps/$RUN_ID-$RUN_ATTEMPT.tar.gz" \
+  diagnostics.tar.gz
+```
+
+The archive contains `daily-report.json`, `analysis/run-report.json`, stage
+logs under `stages/`, and any upload or selection receipts that were created.
+An early input failure may have only `inputs.log`. Match a successful
+release's public `report_sha256` to SHA-256 of `analysis/run-report.json`.
+A scientific schema failure leaves both pointers unchanged; its private logs
+and scientific report identify the failed checks, when available.
+
+Before relying on hosted retention, the records owner must confirm the bucket
+is not publicly routed, the runner can conditionally write to the diagnostics
+prefix, authorized operators have read access, and anonymous/unapproved users
+do not. Local synthetic tests do not confirm live team access or retention
+policy. Agree retention with the records owner. No public fallback is used.
+A retention error fails the job and does not undo any completed publish or
+pointer write; confirm the actual outcome before retrying. A lost runner or
+setup failure before input fetch cannot guarantee an archive.
 
 ## Replay a past week
 
@@ -264,7 +286,7 @@ For a frozen snapshot, run locally instead of the workflow:
 python scripts/run_daily_terminations.py \
   --as-of YYYY-MM-DD --historical \
   --source-snapshot /approved/snapshot \
-  --scimap /path/to/scimap-at-ca167515 \
+  --scimap /path/to/scimap-at-12b1d95 \
   --source-baseline data --reference-output output \
   --county-commute /approved/county_commute_NIH.csv \
   --district-commute /approved/home_119_workTR.csv \
@@ -275,7 +297,12 @@ Add `--publish` only when R2 credentials are intentionally present and a new rel
 
 ## Acceptance checklist
 
-The private bucket and the approved county object are already in place. Do not run the live steps until a repository admin has set the `scimap-candidates` secrets listed above, set `SCIMAP_RUNTIME_READY=true`, and the team has agreed to a staging window. No live pointer change has been run. The hosted-runner memory and time fit has not been measured.
+The private bucket and the approved county object are already in place. Before
+this follow-up's live staging, confirm the private diagnostics access above,
+the existing `scimap-candidates` secrets and `SCIMAP_RUNTIME_READY=true`, and
+agree a staging window. The requesting captain is the sole test approver for
+that staging rollout; production approvers are unchanged. This follow-up did
+not run the live checks.
 
 Dry-run now, from this repository:
 

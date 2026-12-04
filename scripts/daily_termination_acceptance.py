@@ -16,7 +16,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / '.github' / 'workflows' / 'daily-terminations.yml'
-WEBSITE_PIN = '193a2c2eb7b11ac10cc4f51cfe5a6ea173343047'
+WEBSITE_PIN = '12b1d95a2ea86f390521eebb9d2c0be2faa33423'
 ENDPOINT = 'https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com'
 
 
@@ -88,7 +88,7 @@ def tool_check():
 def safety_tests():
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite()
-    for name in ('test_run_daily_terminations', 'test_fetch_daily_inputs', 'test_r2_s3api'):
+    for name in ('test_run_daily_terminations', 'test_retain_daily_diagnostics', 'test_fetch_daily_inputs', 'test_r2_s3api'):
         suite.addTests(loader.loadTestsFromName(name))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     names = []

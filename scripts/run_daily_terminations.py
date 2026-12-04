@@ -111,7 +111,7 @@ def stop_publish_pool(pool_dir):
 
 
 def note(text):
-    """Progress for the job log. Stage files are not uploaded if the runner dies."""
+    """Progress for the local or restricted hosted run log."""
     print(text, file=sys.stderr, flush=True)
 
 
@@ -125,8 +125,7 @@ def mark_slack_reported():
 
 
 def execute(command, log, publish=False):
-    # The child log stays on disk for the artifact. A heartbeat also goes to
-    # stderr, which GitHub streams, so a lost runner still leaves progress.
+    # Stage logs and heartbeat detail are retained together in private records on hosted runs.
     env = child_environment(publish)
     pool_dir = None
     # Keep the publisher and its private receipt on the existing transport.
@@ -259,7 +258,7 @@ def run(args, executor=execute):
             # environment. Defaults keep the scimap-data bucket and
             # terminations/releases prefix.
             step('publish', [args.release_python, scimap / 'scripts/publish_termination_release.py', release,
-                 '--record', upload_record], publish=True)
+                 '--record', upload_record, '--scientific-report', analysis / 'run-report.json'], publish=True)
             receipt = upload_record.read_bytes()
             record = json.loads(receipt)
             if record.get('status') != 'published' or record.get('release_id') != release_id:
