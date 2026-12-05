@@ -27,7 +27,8 @@ POINTERS = ('website-release', 'latest-validated')
 OPERATIONS_URL_ENV = 'SCIMAP_OPERATIONS_URL'
 EXECUTOR_TOKEN_ENV = 'PUBLISH_EXECUTOR_TOKEN'
 # Credentials no child process needs: the AWS CLI and gh only get their own.
-PRIVATE_ENV = ('GH_TOKEN', alerts.WEBHOOK_ENV, EXECUTOR_TOKEN_ENV)
+STAGING_EXECUTOR_TOKEN_ENV = 'STAGING_PUBLISH_EXECUTOR_TOKEN'
+PRIVATE_ENV = ('GH_TOKEN', alerts.WEBHOOK_ENV, EXECUTOR_TOKEN_ENV, STAGING_EXECUTOR_TOKEN_ENV)
 REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,80}')
 MANIFEST_SHA256 = re.compile(r'[0-9a-f]{64}')
 # Written into the public pointer instead of Slack user IDs or free text.
@@ -46,11 +47,12 @@ class MissingObject(RuntimeError):
     pass
 
 
-def aws_s3(operation, bucket, *flags):
-    access, secret, endpoint = (os.environ.get(name, '').strip() for name in (
-        'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_ENDPOINT'))
+def aws_s3(operation, bucket, *flags, credential_prefix='R2_', endpoint=None):
+    access, secret = (os.environ.get(credential_prefix + name, '').strip()
+                      for name in ('ACCESS_KEY_ID', 'SECRET_ACCESS_KEY'))
+    endpoint = os.environ.get('R2_ENDPOINT', '').strip() if endpoint is None else endpoint
     if not all((access, secret, endpoint)):
-        raise RuntimeError('R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and R2_ENDPOINT are required')
+        raise RuntimeError(f'{credential_prefix}ACCESS_KEY_ID, {credential_prefix}SECRET_ACCESS_KEY and an R2 endpoint are required')
     env = {name: value for name, value in os.environ.items()
            if not name.startswith(('AWS_', 'R2_', 'RCLONE_')) and name not in PRIVATE_ENV}
     env.update(AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret, AWS_EC2_METADATA_DISABLED='true',
@@ -66,16 +68,16 @@ def aws_s3(operation, bucket, *flags):
     return result.stdout
 
 
-def receipt_for(release_id, legacy_run_id, scratch):
+def receipt_for(release_id, legacy_run_id, scratch, *, s3=None):
     key = upload_record_key(release_id)
     path = scratch / 'upload-record.json'
     try:
-        aws_s3('get-object', RECORDS_BUCKET, '--key', key, path)
+        (s3 or aws_s3)('get-object', RECORDS_BUCKET, '--key', key, path)
     except MissingObject:
         if not legacy_run_id:
             raise RuntimeError(f'No durable receipt for {release_id}; supply legacy_run_id for a pre-existing release') from None
         env = {name: value for name, value in os.environ.items()
-               if not name.startswith(('AWS_', 'R2_', 'RCLONE_')) and name not in (alerts.WEBHOOK_ENV, EXECUTOR_TOKEN_ENV)}
+               if not name.startswith(('AWS_', 'R2_', 'RCLONE_')) and name not in PRIVATE_ENV[1:]}
         subprocess.run(['gh', 'run', 'download', legacy_run_id, '--repo', os.environ['GITHUB_REPOSITORY'],
                         '--pattern', f'termination-{legacy_run_id}-*', '--dir', str(scratch / 'legacy')],
                        env=env, check=True)
