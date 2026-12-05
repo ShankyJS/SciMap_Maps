@@ -12,13 +12,12 @@ import run_daily_terminations as daily
 
 
 RELEASE_ID = '2026-10-26-daily-20261026T131500Z-1234abcd'
-REVIEW_LINK = f'<https://scienceimpacts.org/review/{RELEASE_ID}|Review differences>'
 
 
 class DailyTests(unittest.TestCase):
     def exercise(self, fail=None, publish=True, historical=False, *, reference_match=False,
                  data_warning=False, coverage_warning=True, summary_release=RELEASE_ID,
-                 review_config=None, review_response=201):
+                 review_config=None, review_response=201, alert_delivered=True):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -80,9 +79,12 @@ class DailyTests(unittest.TestCase):
         publish_env.update(review_config if review_config is not None else {
             'SCIMAP_OPERATIONS_URL': 'https://ops.example.org', 'SCIMAP_REVIEW_API_TOKEN': 'test-review-token',
         })
+        output = root / 'github-output'
+        publish_env.update(GITHUB_OUTPUT=str(output), GITHUB_SERVER_URL='https://github.com',
+                           GITHUB_REPOSITORY='scienceimpacts/SciMap_Maps', GITHUB_RUN_ID='123')
         with (patch.dict(daily.os.environ, publish_env),
               patch.object(daily.alerts, 'webhook_from_env', return_value='test'),
-              patch.object(daily.alerts, 'send') as send,
+              patch.object(daily.alerts, 'send', return_value=alert_delivered) as send,
               patch.object(daily.reviews, 'build_opener') as opener):
             self.requests = []
             response = opener.return_value.open.return_value
@@ -100,12 +102,16 @@ class DailyTests(unittest.TestCase):
             if fail:
                 with self.assertRaises(RuntimeError):
                     daily.run(args, executor)
+            elif review_response != 201:
+                with self.assertRaises(daily.reviews.ReviewRequestError):
+                    daily.run(args, executor)
             else:
                 daily.run(args, executor)
             self.messages = [call.args[1] for call in send.call_args_list if call.args[1]]
             if fail:
                 self.assertIn('Hold publication', self.messages[-1])
                 self.assertNotIn('Institution Example', self.messages[-1])
+        self.slack_output = output.read_text() if output.exists() else ''
         report = json.loads((root / 'run/daily-report.json').read_text())
         if self.requests:
             self.manifest_sha = sha256((root / 'run/release/manifest.json').read_bytes()).hexdigest()
@@ -138,12 +144,10 @@ class DailyTests(unittest.TestCase):
         self.assertEqual([credentials for _, credentials in calls], [False, False, False, True, True, True])
         self.assertEqual(report['status'], 'passed')
         self.assertFalse(report['website_selection_changed'])
-        self.assertIn(REVIEW_LINK, self.messages[-1].splitlines())
-        self.assertNotIn('/review/', '\n'.join(self.messages[:-1]))
         self.assertEqual(report['review_request'], 'sent')
-        self.assertIn('separate Slack review card', self.messages[-1])
-        self.assertIn('click *Run workflow*', self.messages[-1])
-        self.assertIn('Paste the release above, keep `website-release`, fill in `approved_by` and `reason`, and leave `dry_run` checked.', self.messages[-1].splitlines())
+        self.assertEqual(report['stages'][-1], {'stage': 'review-request', 'status': 'passed'})
+        self.assertEqual(self.slack_output, '')
+        self.assertEqual(self.messages, [])
         request, = self.requests
         self.assertEqual(request.full_url, 'https://ops.example.org/v1/reviews')
         self.assertEqual(request.method, 'POST')
@@ -190,10 +194,11 @@ class DailyTests(unittest.TestCase):
                 self.assertEqual(self.requests, [])
 
     def test_historical_publication_skips_pointer(self):
-        calls, _, report = self.exercise(historical=True)
+        calls, _, report = self.exercise(historical=True, coverage_warning=False)
         self.assertEqual(calls[-2:], [('publish', True), ('retain-upload-record', True)])
         self.assertEqual(self.requests, [])
         self.assertNotIn('review_request', report)
+        self.assertEqual(self.messages, [])
 
     def test_local_default_never_publishes(self):
         calls, _, _ = self.exercise(publish=False)
@@ -205,9 +210,8 @@ class DailyTests(unittest.TestCase):
     def test_published_candidate_without_its_own_summary_omits_review_link(self):
         for summary_release in (None, 'different-release'):
             with self.subTest(summary_release=summary_release):
-                self.exercise(summary_release=summary_release)
-                self.assertIn('candidate ready for review', self.messages[-1])
-                self.assertNotIn('/review/', '\n'.join(self.messages))
+                self.exercise(summary_release=summary_release, coverage_warning=False)
+                self.assertEqual(self.messages, [])
                 request, = self.requests
                 self.assertNotIn('comparisonUrl', json.loads(request.data))
 
@@ -215,32 +219,46 @@ class DailyTests(unittest.TestCase):
         for config in ({'SCIMAP_OPERATIONS_URL': 'https://ops.example.org'},
                        {'SCIMAP_REVIEW_API_TOKEN': 'test-review-token'}):
             with self.subTest(config=config):
-                _, _, report = self.exercise(review_config=config)
+                _, _, report = self.exercise(review_config=config, coverage_warning=False)
                 self.assertEqual(self.requests, [])
                 self.assertEqual(report['status'], 'passed')
                 self.assertEqual(report['review_request'], 'skipped_unconfigured')
+                self.assertEqual(report['stages'][-1], {'stage': 'review-request', 'status': 'skipped'})
+                self.assertEqual(self.messages, [])
+                self.assertEqual(self.slack_output, '')
 
-    def test_review_refusal_keeps_the_verified_publish_result(self):
-        _, _, report = self.exercise(review_response=400)
-        self.assertEqual(len(self.requests), 1)
-        self.assertEqual(report['status'], 'passed')
-        self.assertEqual(report['review_request'], 'failed')
-        self.assertIn('HTTP 400 (invalid_comparison_url)', report['review_request_error'])
-        self.assertIn('The candidate was published', self.messages[-1])
+    def test_review_refusal_fails_the_run_without_undoing_publish(self):
+        for delivered in (True, False):
+            with self.subTest(delivered=delivered):
+                _, _, report = self.exercise(review_response=400, coverage_warning=False, alert_delivered=delivered)
+                self.assertEqual(len(self.requests), 1)
+                self.assertEqual(report['status'], 'failed')
+                self.assertEqual(report['failed_stage'], 'review-request')
+                self.assertEqual(report['stages'][-2:], [
+                    {'stage': 'latest', 'status': 'passed', 'log': 'latest.log'},
+                    {'stage': 'review-request', 'status': 'failed'},
+                ])
+                self.assertEqual(report['review_request'], 'failed')
+                self.assertIn('HTTP 400 (invalid_comparison_url)', report['review_request_error'])
+                message, = self.messages
+                self.assertIn('review card could not be posted', message)
+                self.assertIn(RELEASE_ID, message)
+                self.assertIn('The candidate was published', message)
+                self.assertIn('https://github.com/scienceimpacts/SciMap_Maps/actions/runs/123|Open GitHub run', message)
+                self.assertEqual(self.slack_output, 'slack_reported=true\n' if delivered else '')
 
     def test_reference_match_still_uploads_and_advances_candidate_preview(self):
         calls, _, _ = self.exercise(reference_match=True, coverage_warning=False)
         self.assertEqual(calls[-1][0], 'latest')
-        self.assertEqual(len(self.messages), 1)
-        self.assertIn('tables match the reference', self.messages[0])
-        self.assertIn(REVIEW_LINK, self.messages[0].splitlines())
+        self.assertEqual(self.messages, [])
+        self.assertEqual(len(self.requests), 1)
 
-    def test_warnings_keep_a_reference_match_in_the_review_path(self):
-        self.exercise(reference_match=True, data_warning=True)
-        self.assertEqual(len(self.messages), 3)
-        self.assertIn('data checks flagged a warning', self.messages[0])
-        self.assertIn('map coverage needs a check', self.messages[1])
-        self.assertIn('candidate ready for review', self.messages[2])
+    def test_data_and_coverage_warnings_do_not_post_to_slack(self):
+        _, _, report = self.exercise(data_warning=True, coverage_warning=True)
+        self.assertEqual(report['status'], 'passed')
+        self.assertEqual(report['review_request'], 'sent')
+        self.assertEqual(self.messages, [])
+        self.assertEqual(self.slack_output, '')
 
     def test_credentials_only_reach_publishing_children(self):
         with patch.dict(daily.os.environ, {

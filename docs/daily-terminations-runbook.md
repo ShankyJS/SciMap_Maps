@@ -21,7 +21,7 @@ builder emits a public projection instead of the raw run report. Before
 uploading, the publisher checks `--scientific-report` and rederives the public
 manifest's `review_summary` from that exact report. When a published
 manifest carries a version 1 `review_summary` for the same release, the
-candidate Slack alert also links to its **Review differences** page,
+Slack review card also links to its comparison page,
 `https://scienceimpacts.org/review/<release-id>`. The workflow still uses
 committed `data/` as its schema baseline, not a verified prior upstream capture.
 Source column changes are therefore reported as `not_compared`.
@@ -147,7 +147,8 @@ private `PutObject` access; don't try to overwrite the immutable release.
    `/review/<release-id>` when the manifest has a matching `review_summary`.
 2. Once review delivery is authorized, set the repository variable
    `SCIMAP_OPERATIONS_URL` and the `scimap-candidates` environment secret
-   `SCIMAP_REVIEW_API_TOKEN`. If either is unset, the daily run logs a skip.
+   `SCIMAP_REVIEW_API_TOKEN`. If either is unset, the daily run logs a skip
+   and sends no review notification.
 
 Only a non-historical candidate that passed upload verification, private
 receipt retention and `latest-validated` selection triggers a request. The
@@ -156,8 +157,14 @@ service choose all required reviewers. A network error or `502 slack_post_failed
 retries the same request up to twice; the service deduplicates by release ID and
 manifest hash. Never regenerate or edit the request to work around a conflict.
 
-Review delivery failure does not undo or fail the candidate publication. The
-final Slack alert and private `daily-report.json` report the failure. For these
+The card is the only review notification. Data-check and map-coverage
+warnings remain in the run diagnostics and summary; they do not post separate
+Slack alerts. Use the card and comparison page to review the candidate.
+
+If the card cannot be posted, the daily
+run fails at `review-request`, sends a short failure alert with the release ID
+and GitHub run link, and records the error in private `daily-report.json`.
+The candidate upload and `latest-validated` update remain in place. For these
 fixed URLs, `invalid_preview_url` or `invalid_comparison_url` indicates the
 corresponding hostname is missing from the Worker allowlist. The Worker never
 returns 403; `HTTP 403 (Cloudflare Error NNNN)` means Cloudflare refused the
@@ -169,7 +176,7 @@ does not enable Slack Publish or change the public website selection.
 1. In `scienceimpacts/SciMap_Maps`, go to **Actions → Publish or roll back
    website dataset → Run workflow**. GitHub only offers the button once
    `.github/workflows/select-termination-release.yml` is on the default branch.
-2. Enter the exact `release_id` from the Slack alert or private `daily-report.json`. Leave
+2. Enter the exact `release_id` from the Slack review card or private `daily-report.json`. Leave
    `pointer` at `website-release` to change what the site displays. Use
    `latest-validated` only to change the daily pointer; it refuses older cutoffs.
 3. Enter the actual `approved_by` and `reason` (both required for website
@@ -327,7 +334,7 @@ python scripts/run_daily_terminations.py \
   --output /new/replay-directory
 ```
 
-Add `--publish` only when R2 credentials are intentionally present and a new release id should be uploaded. Add `--notify` only when the Slack webhook should receive the result. Repeat with a new output directory.
+Add `--publish` only when R2 credentials are intentionally present and a new release id should be uploaded. Add `--notify` only when the Slack webhook should receive failure alerts and, without `--publish`, the test-build notice; a successful publish posts nothing to the webhook. Repeat with a new output directory.
 
 ## Acceptance checklist
 

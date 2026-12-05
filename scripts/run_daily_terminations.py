@@ -243,16 +243,9 @@ def run(args, executor=execute):
         scientific = json.loads((analysis / 'run-report.json').read_text())
         if scientific.get('status') != 'passed' or scientific.get('validation', {}).get('mode') != 'enforce' or scientific['validation'].get('status') != 'passed':
             raise RuntimeError('Scientific run did not pass enforced validation')
-        data_warning = scientific['validation']['warnings'] or scientific['validation']['errors']
-        if data_warning:
-            alerts.send(webhook, notifications.candidate_warning(release_id, coverage=False))
         step('build', [args.release_python, scimap / 'scripts/build_termination_release.py', '--analysis-dir', analysis,
              '--release-id', release_id, '--output', release])
         manifest_bytes = (release / 'manifest.json').read_bytes()
-        manifest = json.loads(manifest_bytes)
-        warnings = manifest.get('release_validation', {}).get('warnings', [])
-        if warnings:
-            alerts.send(webhook, notifications.candidate_warning(release_id, coverage=True))
         if args.publish:
             upload_record = work / 'upload-record.json'
             # Flags match publish_termination_release.py at the pinned website
@@ -273,25 +266,27 @@ def run(args, executor=execute):
             if not args.historical:
                 step('latest', [args.release_python, scimap / 'scripts/select_termination_release.py', '--upload-record', upload_record,
                      '--pointer', 'latest-validated', '--apply', '--record', work / 'selection-record.json'], publish=True)
-        report['status'] = 'passed'
-        reference_match = not (data_warning or warnings) and notifications.reference_tables_match(scientific)
         if args.publish and not args.historical:
+            stage = 'review-request'
+            review_stage = {'stage': stage, 'status': 'running'}
+            report['stages'].append(review_stage)
             try:
                 if reviews.send(manifest_bytes, record):
+                    review_stage['status'] = 'passed'
                     report['review_request'] = 'sent'
                     note('Slack review request accepted')
                 else:
+                    review_stage['status'] = 'skipped'
                     report['review_request'] = 'skipped_unconfigured'
                     note(f'Skipping Slack review request: set {reviews.OPERATIONS_URL_ENV} and {reviews.TOKEN_ENV}')
             except reviews.ReviewRequestError as error:
                 report['review_request'] = 'failed'
                 report['review_request_error'] = str(error)
                 note(f'Slack review request failed: {error}')
-        if alerts.send(webhook, notifications.candidate_ready(
-                release_id, uploaded=args.publish, reference_match=reference_match,
-                comparison=notifications.comparison_url(manifest, release_id),
-                review_request=report.get('review_request'))):
+                raise
+        if not args.publish and alerts.send(webhook, notifications.test_build_finished(release_id)):
             mark_slack_reported()
+        report['status'] = 'passed'
     except BaseException as error:
         report['status'] = 'failed'
         report['failed_stage'] = stage

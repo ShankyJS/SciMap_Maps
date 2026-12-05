@@ -31,30 +31,13 @@ def notification_cases():
     def error(title):
         return f':rotating_light: *{title}*'
 
-    yield 'Candidate ready', notifications.candidate_ready(RELEASE, uploaded=True), [
-        info('NIH and NSF candidate ready for review'), RELEASE_LINE,
-        '*Review the preview.* Check the data dates, grant totals and map coverage. Check the GitHub run for warnings.',
-        PREVIEW, f'Once approved, open {WORKFLOW} and click *Run workflow*.',
-        'Paste the release above, keep `website-release`, fill in `approved_by` and `reason`, and leave `dry_run` checked.',
-        UNCHANGED,
+    yield 'Review delivery failure', notifications.candidate_failed('review-request', RELEASE), [
+        error('NIH and NSF review card could not be posted'), RELEASE_LINE, 'The candidate was published.',
     ]
-    yield 'Reference tables unchanged', notifications.candidate_ready(RELEASE, uploaded=True, reference_match=True), [
-        info('NIH and NSF tables match the reference'), RELEASE_LINE,
-        '*No action needed for this reference match.* If you expected an update, compare the preview with the last approved release.',
-        UNCHANGED, PREVIEW,
-    ]
-    yield 'Test build', notifications.candidate_ready(RELEASE, uploaded=False), [
+    yield 'Test build', notifications.test_build_finished(RELEASE), [
         info('NIH and NSF test build finished'), RELEASE_LINE,
         '*No action needed.* This was a test build. Open the GitHub run to see the checks.',
     ]
-    for coverage, title in [
-        (False, 'NIH and NSF data checks flagged a warning'),
-        (True, 'NIH and NSF map coverage needs a check'),
-    ]:
-        yield title, notifications.candidate_warning(RELEASE, coverage=coverage), [
-            f':warning: *{title}*', RELEASE_LINE, '*Wait for the run’s final status before reviewing.*',
-            'Open the GitHub run for details and flag anything unexpected to the SciMap operations owner in this channel.',
-        ]
     for stage, explanation in [
         ('setup', 'setting up the run'), ('inputs', 'fetching the files needed for the run'),
         ('capture', 'collecting the NIH and NSF data'), ('science', 'checking the NIH and NSF data'),
@@ -121,16 +104,6 @@ class NotificationTests(unittest.TestCase):
             for name, text, lines in notification_cases():
                 with self.subTest(case=name):
                     self.assertEqual(text, '\n'.join([*lines, RUN]))
-
-    def test_reference_comparison_requires_complete_zero_counts(self):
-        counts = dict(keys_added=0, keys_removed=0, changed_values=0, coordinate_keys_changed=0)
-        self.assertTrue(notifications.reference_tables_match({'comparison': {'files': {'states.csv': counts}}}))
-        for key in counts:
-            with self.subTest(change=key):
-                tables = {'states.csv': counts, 'districts.csv': {**counts, key: 1}}
-                self.assertFalse(notifications.reference_tables_match({'comparison': {'files': tables}}))
-        self.assertFalse(notifications.reference_tables_match({'comparison': {'files': {'states.csv': {}}}}))
-        self.assertFalse(notifications.reference_tables_match({}))
 
     def test_invalid_release_input_is_omitted(self):
         invalid = '<!channel>\nhttps://hooks.slack.com/services/secret'

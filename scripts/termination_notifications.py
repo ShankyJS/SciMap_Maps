@@ -54,52 +54,17 @@ def notice(level, title, lines, release_id=None, **context):
                           [line for line in lines if line], run_label='Open GitHub run')
 
 
-def reference_tables_match(report):
-    """Use the existing comparison to the checked-in tables for Slack copy only."""
-    tables = report.get('comparison', {}).get('files', {})
-    changes = ('keys_added', 'keys_removed', 'changed_values', 'coordinate_keys_changed')
-    return bool(tables) and all(table.get(key) == 0 for table in tables.values() for key in changes)
-
-
-def candidate_ready(release_id, *, uploaded, reference_match=False, comparison='', review_request=None):
-    if not uploaded:
-        return notice('info', 'NIH and NSF test build finished', [
-            '*No action needed.* This was a test build. Open the GitHub run to see the checks.',
-        ], release_id)
-    review_link = f'<{comparison}|Review differences>' if comparison else ''
-    selection = 'The public website selection stayed the same.'
-    review_status = ''
-    if review_request == 'sent':
-        review_status = 'Open the separate Slack review card for this release to record your decision.'
-    elif review_request == 'failed':
-        review_status = '*The Slack review request failed.* The candidate was published; check the GitHub run for details.'
-    if reference_match:
-        return notice('info', 'NIH and NSF tables match the reference', [
-            review_status or '*No action needed for this reference match.* If you expected an update, compare the preview with the last approved release.',
-            selection,
-            preview_link(release_id),
-            review_link,
-        ], release_id)
-    return notice('info', 'NIH and NSF candidate ready for review', [
-        '*Review the preview.* Check the data dates, grant totals and map coverage. Check the GitHub run for warnings.',
-        preview_link(release_id),
-        review_link,
-        review_status,
-        f'Once approved, open {workflow_link()} and click *Run workflow*.',
-        'Paste the release above, keep `website-release`, fill in `approved_by` and `reason`, and leave `dry_run` checked.',
-        selection,
-    ], release_id)
-
-
-def candidate_warning(release_id, *, coverage):
-    title = 'NIH and NSF map coverage needs a check' if coverage else 'NIH and NSF data checks flagged a warning'
-    return notice('warning', title, [
-        '*Wait for the run’s final status before reviewing.*',
-        'Open the GitHub run for details and flag anything unexpected to the SciMap operations owner in this channel.',
+def test_build_finished(release_id):
+    return notice('info', 'NIH and NSF test build finished', [
+        '*No action needed.* This was a test build. Open the GitHub run to see the checks.',
     ], release_id)
 
 
 def candidate_failed(stage, release_id=None):
+    if stage == 'review-request':
+        return notice('error', 'NIH and NSF review card could not be posted', [
+            'The candidate was published.',
+        ], release_id)
     return notice('error', f'NIH and NSF daily run stopped while {DAILY_STAGES[stage]}', [
         f'*Hold publication.* {OPERATIONS} to check the GitHub run before retrying.',
         'The public website selection stayed the same.',
