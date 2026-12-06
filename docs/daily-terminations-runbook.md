@@ -37,8 +37,9 @@ The release builder passes arguments to `terminations.py`, so it uses local
 mode and never invokes that script's legacy no-argument uploader.
 
 This pin is for the daily release scripts, not the deployed website. The
-separate `select-termination-release.yml` keeps its own pin and existing AWS
-CLI transport. Neither workflow deploys website code. Review and test each pin
+separate `select-termination-release.yml` shares one selector pin across
+production, staging and selector CI, using the AWS CLI transport. Neither
+workflow deploys website code. Review and test each pin
 before updating the workflow that uses it.
 
 Uploading an immutable release does not itself move either shared pointer.
@@ -139,7 +140,7 @@ If `retain-upload-record` fails, the release may already exist publicly. The
 daily run fails before moving `latest-validated`. Check private diagnostics and
 private `PutObject` access; don't try to overwrite the immutable release.
 
-To rehearse Slack approval and website selection for an uploaded release, use the separate [isolated staging publication runbook](staging-termination-publish.md).
+To rehearse Slack approval and website selection for an uploaded release, use the same selector workflow with `target=staging`; follow the [isolated staging publication runbook](staging-termination-publish.md).
 
 ## Enable daily Slack review cards
 
@@ -179,9 +180,10 @@ does not enable Slack Publish or change the public website selection.
 1. In `scienceimpacts/SciMap_Maps`, go to **Actions → Publish or roll back
    website dataset → Run workflow**. GitHub only offers the button once
    `.github/workflows/select-termination-release.yml` is on the default branch.
-2. Enter the exact `release_id` from the Slack review card or private `daily-report.json`. Leave
-   `pointer` at `website-release` to change what the site displays. Use
-   `latest-validated` only to change the daily pointer; it refuses older cutoffs.
+2. Leave `target` at `production` (`scimap-candidates`) and enter the exact
+   `release_id` from the Slack review card or private `daily-report.json`. Leave
+   `pointer` at `default` to select `website-release`. Use `latest-validated`
+   only to change the daily pointer; it refuses older cutoffs.
 3. Enter the actual `approved_by` and `reason` (both required for website
    selection, even for a dry run). The pinned selector includes these values
    in the public pointer, so don't enter credentials or private notes.
@@ -222,7 +224,7 @@ or Slack notification failed. Read the public pointer before retrying.
 For production Slack Publish, the scimap-operations service starts this same
 workflow when an authorized publisher clicks **Publish** in Slack after every
 required approval. It sets
-`release_id`, `pointer=website-release`, `dry_run=false`,
+`target=production`, `release_id`, `pointer=website-release`, `dry_run=false`,
 `expected_manifest_sha256` and `publish_request_id`, and nothing else. Leave
 the last two empty for manual runs; a run with only one of them is refused
 before it reads storage. Manual selection and rollback work as described

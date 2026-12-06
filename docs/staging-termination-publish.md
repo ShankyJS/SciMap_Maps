@@ -1,6 +1,6 @@
 # Staging Slack publication (T27 / S03.3–S03.4)
 
-T27 delivers the isolated staging selector and its offline contract checks only. It does not provision staging, add a Slack review sender, or activate production. The checkpoints below track the remaining work before a live rehearsal.
+Staging and production use the same `select-termination-release.yml` workflow, selector, and pinned website code. The allowlisted `target` selects the GitHub environment, credentials, storage, and public pointer. This change does not provision staging, add a Slack review sender, or activate production.
 
 ## Enablement prerequisites
 
@@ -12,13 +12,13 @@ T27 delivers the isolated staging selector and its offline contract checks only.
 
 ## Dispatch and verification
 
-A protected `main` dispatch of `select-staging-termination-release.yml` takes only `release_id`, `expected_manifest_sha256` and `publish_request_id`. A GitHub `Actions: write` token is repository-wide, not workflow-scoped. To give staging only staging dispatch authority, place it behind a separately administered relay that accepts only the staging Worker, validates those three fields and hard-codes the repository, workflow and ref; do not give the staging Worker the underlying repo-wide token. Direct dispatch is not an isolation boundary. The selector reads the inputs from GitHub's event payload without echoing them in the job. GitHub still receives that payload; this does not hide it from platform-level event or API access. Confirm who can see the dispatch metadata before using real rehearsal inputs, and do not proceed if that visibility violates the staging privacy policy.
+The staging relay dispatches `select-termination-release.yml` on upstream `main` with `target=staging`, `release_id`, `expected_manifest_sha256` and `publish_request_id`. Leave production-only inputs at their defaults: staging takes no pointer override, legacy receipt or free-text approval, and a granted Slack request applies the selection rather than doing a dry run. A GitHub `Actions: write` token is repository-wide, not workflow-scoped. Keep it in the separately administered relay, which authenticates the staging Worker, validates the request fields, and fixes the repository, workflow, ref and target. Direct dispatch is not an isolation boundary. The selector reads the inputs from GitHub's event payload without echoing them in the job. GitHub still receives that payload; this does not hide it from platform-level event or API access. Confirm who can see the dispatch metadata before using real rehearsal inputs, and do not proceed if that visibility violates the staging privacy policy.
 
 Run the rehearsal attended, with only one request in flight. Wait for the prior Actions run to finish and verify its result against the staging Worker and pointer before requesting another Publish. GitHub concurrency can replace a pending job before it claims or reports a result, even when it does not cancel an active job. Do not use pending runs as a queue or retry a missing or ambiguous result until it is reconciled.
 
-Unprivileged validation runs the offline selector contract on the Python 3.12 leg against the same pinned website checkout as publication, without staging secrets.
+Unprivileged validation runs offline against the same pinned website checkout as publication on the Python 3.12 leg. It exercises staging A → B → A, refused claims and uncertain writes without credentials or live dispatch.
 
-The selector claims the current approval lease before reading the private receipt. The receipt must match the approved release ID and manifest hash; there is no legacy artifact fallback. The pinned selector verifies the public manifest bytes, archives the prior staging pointer, writes the pointer once, and checks the complete pointer at both authenticated R2 and the public staging endpoint. A mismatch, even for the right release ID with an outdated request reason, reports `unconfirmed`.
+The selector verifies that the private receipt and public manifest match the approved release ID and manifest hash; there is no staging legacy artifact fallback. Just before its first write it claims the approval lease, as in production. Without an exact grant it writes nothing. The pinned selector archives the prior staging pointer, writes the pointer once, and checks the complete pointer at both authenticated R2 and the public staging endpoint. A mismatch, even for the right release ID with an outdated request reason, reports `unconfirmed`.
 
 Result reporting identifies the exact run and attempt. A `selected` report means the selector verified the write; the Worker must independently verify the release ID, hash, public manifest URL and request-specific reason before marking it `published`. An audit upload failure can make the run fail after a verified write. For uncertain outcomes, reconcile the Worker result, any retained private audit, and both pointer views before requesting another Publish.
 

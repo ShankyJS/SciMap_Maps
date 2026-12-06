@@ -30,7 +30,7 @@ class SelectionTests(unittest.TestCase):
         with patch.object(selection, 'aws_s3') as aws:
             self.assertEqual(selection.receipt_for('release-B', '1234', self.root), self.receipt)
             aws.assert_called_once_with('get-object', 'scimap-private-inputs', '--key',
-                                        'records/releases/release-B/upload-record.json', self.receipt)
+                                        'records/releases/release-B/upload-record.json', self.receipt, credential_prefix='R2_', endpoint=None)
             with self.assertRaisesRegex(ValueError, 'does not match'):
                 selection.receipt_for('other', '', self.root)
             with self.assertRaisesRegex(ValueError, 'Invalid release ID'):
@@ -93,18 +93,19 @@ class SelectionTests(unittest.TestCase):
                  'previous': None if latest else {'release_id': 'release-A'},
                  'selection': {'release_id': 'release-B'}}
 
-        def select(flags):
-            self.assertEqual('--apply' in flags, apply)
-            self.assertIn(f'--pointer={self.args.pointer}', flags)
-            self.assertIn(f'--upload-record={self.receipt}', flags)
+        def select(args):
+            self.assertEqual(args.apply, apply)
+            self.assertEqual(args.pointer, 'latest-validated' if latest else 'website-release')
+            self.assertEqual(args.upload_record, self.receipt)
+            self.assertEqual(args.remote, 'r2:scimap-data')
             if apply:
-                self.assertIn(f'--record={record}', flags)
+                self.assertEqual(args.record, record)
                 record.write_text(json.dumps(audit))
             if fail:
                 raise RuntimeError('Public pointer verification failed')
             return audit
 
-        selector = SimpleNamespace(parse_args=lambda flags: flags, select=select)
+        selector = SimpleNamespace(remote=None, fetch=None, select=select)
         with patch.dict(os.environ, {'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '2',
                                      'GITHUB_SERVER_URL': 'https://github.com', 'GITHUB_REPOSITORY': 'owner/repo'}), \
              patch.dict(sys.modules, {'select_termination_release': selector}), patch.object(sys, 'path', sys.path.copy()), \
@@ -115,12 +116,11 @@ class SelectionTests(unittest.TestCase):
                     selection.run(self.args, 'webhook')
             else:
                 selection.run(self.args, 'webhook')
-            self.assertIs(selector.remote, selection.selector_transport)
             if apply:
                 self.assertEqual(json.loads(record.read_text()), audit)
                 aws.assert_called_once_with('put-object', 'scimap-private-inputs', '--key',
                                             'records/selections/website-release/123-2.json', '--body', record,
-                                            '--content-type', 'application/json', '--if-none-match', '*')
+                                            '--content-type', 'application/json', '--if-none-match', '*', credential_prefix='R2_', endpoint=None)
             else:
                 self.assertFalse(record.exists())
                 aws.assert_not_called()
@@ -154,7 +154,8 @@ class SelectionTests(unittest.TestCase):
             selection.selector_transport('copyto', self.receipt, 'r2:scimap-data/terminations/website-release.json',
                                          '--header-upload', 'Cache-Control: no-cache', '--header-upload', 'Content-Type: application/json')
             aws.assert_called_once_with('put-object', 'scimap-data', '--key', 'terminations/website-release.json',
-                                        '--body', self.receipt, '--content-type', 'application/json', '--cache-control', 'no-cache')
+                                        '--body', self.receipt, '--content-type', 'application/json', '--cache-control', 'no-cache',
+                                        credential_prefix='R2_', endpoint=None)
 
 
 MANIFEST = 'a' * 64
@@ -204,7 +205,7 @@ class FakeStore:
         self.events, self.fail_pointer = events, fail_pointer
         self.objects = {('scimap-data', 'terminations/website-release.json'): json.dumps(pointer)}
 
-    def __call__(self, operation, bucket, *flags):
+    def __call__(self, operation, bucket, *flags, **credentials):
         flags = list(map(str, flags))
         if operation == 'list-objects-v2':
             prefix = flags[flags.index('--prefix') + 1]
@@ -225,28 +226,27 @@ class FakeStore:
 
 def synthetic_selector(public_ok=True):
     """Follows the pinned website selector's order: reads, prepared record, audit copy, pointer, readbacks."""
-    module = SimpleNamespace(parse_args=lambda flags: dict(flag.lstrip('-').split('=', 1) if '=' in flag
-                                                            else (flag.lstrip('-'), True) for flag in flags))
+    module = SimpleNamespace(remote=None, fetch=None)
 
     def select(args):
-        receipt = json.loads(Path(args['upload-record']).read_text())
+        receipt = json.loads(args.upload_record.read_text())
         selection = {'release_id': receipt['release_id'], 'manifest_sha256': receipt['manifest_sha256'],
                      'manifest_url': f"https://data.scienceimpacts.org/terminations/releases/{receipt['release_id']}/manifest.json",
-                     'approved_by': args['approved-by'], 'reason': args['reason']}
-        target = f"r2:scimap-data/terminations/{args['pointer']}.json"
-        names = module.remote('lsf', 'r2:scimap-data/terminations/', '--max-depth', '1').splitlines()
-        old = json.loads(module.remote('cat', target)) if f"{args['pointer']}.json" in names else None
-        audit = {'status': 'prepared', 'pointer': args['pointer'], 'previous': old, 'selection': selection}
-        if not args.get('apply'):
+                     'approved_by': args.approved_by, 'reason': args.reason}
+        target = f'{args.remote}/terminations/{args.pointer}.json'
+        names = module.remote('lsf', f'{args.remote}/terminations/', '--max-depth', '1').splitlines()
+        old = json.loads(module.remote('cat', target)) if f'{args.pointer}.json' in names else None
+        audit = {'status': 'prepared', 'pointer': args.pointer, 'previous': old, 'selection': selection}
+        if not args.apply:
             return audit
-        record = Path(args['record'])
+        record = args.record
         with record.open('x') as output:
             json.dump(audit, output)
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 history, pointer = Path(tmp) / 'audit.json', Path(tmp) / 'pointer.json'
                 history.write_text(json.dumps(audit))
-                module.remote('copyto', history, 'r2:scimap-data/terminations/selections/' + 'f' * 32 + '.json')
+                module.remote('copyto', history, f'{args.remote}/terminations/selections/' + 'f' * 32 + '.json')
                 pointer.write_text(json.dumps(selection))
                 audit['status'] = 'write_started'
                 record.write_text(json.dumps(audit))
@@ -522,7 +522,7 @@ class CallbackTransportTests(unittest.TestCase):
             handoff.claim()
         self.assertEqual(RedirectHandler.seen, [(f'/v1/publish-requests/{REQUEST}/execution', f'Bearer {TOKEN}')])
         with self.assertRaisesRegex(selection.CallbackError, 'was not granted'):
-            handoff.transport('copyto', 'pointer.json', 'r2:scimap-data/terminations/website-release.json')
+            handoff.claim()
         self.assertEqual(len(RedirectHandler.seen), 1)
 
     def test_the_token_is_not_in_the_handoff_representation(self):
