@@ -247,9 +247,9 @@ and is not printed.
 
 A failed Slack Publish run is never retried by re-running it: the service
 grants only one run attempt per request. If the run says the result was not
-recorded, or reports `unconfirmed`, read the pointer and the retained
-`selection-record.json`, then reconcile the request in scimap-operations
-before anyone publishes again.
+recorded, or reports `unconfirmed`, read the pointer and, when the run
+retained one, `selection-record.json`, then reconcile the request in
+scimap-operations before anyone publishes again.
 
 ### Manual fallback
 

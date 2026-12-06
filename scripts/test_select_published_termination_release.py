@@ -385,7 +385,8 @@ class SlackPublishRequestTests(unittest.TestCase):
         self.assertEqual(self.public_writes(), [])
         self.assertEqual(len(self.operations.calls), 6)
         self.assertIn('needs attention', message)
-        self.assertIn('Do not publish again', self.output)
+        self.assertIn('Do not publish again; reconcile the request with the Worker and pointer.', self.output)
+        self.assertNotIn('selection-record.json', self.output)
 
     def test_one_claim_per_run_even_with_two_writes(self):
         self.publish()
@@ -418,6 +419,7 @@ class SlackPublishRequestTests(unittest.TestCase):
                 self.assertEqual(len([event for event in self.public_writes() if event[2].endswith('website-release.json')]), 1)
                 self.assertEqual(len(self.outcomes()), 1 if reply == (409, {'error': 'not_executing'}) else 3)
                 self.assertIn('needs attention', message)
+                self.assertIn('reconcile the request with the Worker and pointer and selection-record.json', self.output)
 
     def test_an_unreadable_selection_record_is_reported_as_unconfirmed(self):
         record = self.root / 'selection-record.json'

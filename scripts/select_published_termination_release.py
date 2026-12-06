@@ -6,7 +6,7 @@ scimap-operations service: it selects only the exact approved manifest, asks tha
 service for permission before it reads any private receipt or pointer, and reports the outcome.
 """
 import argparse
-from contextlib import nullcontext, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from dataclasses import dataclass
 from functools import partial
 import json
@@ -99,6 +99,32 @@ class MissingObject(RuntimeError):
     pass
 
 
+class PrivateGuidance(RuntimeError):
+    """A failure message that names only public settings, safe to print for a private target."""
+
+
+@contextmanager
+def private_guidance(target, message):
+    try:
+        yield
+    except Exception as error:
+        if not target.private_audit or isinstance(error, PrivateGuidance):
+            raise
+        raise PrivateGuidance(message) from None
+
+
+def receipt_guidance(target):
+    prefix = target.receipt_credentials
+    return private_guidance(target, f'Could not verify the release; check the authorized durable receipt in '
+                                    f'{target.receipts_bucket}, the public manifest, and {prefix}ACCESS_KEY_ID / '
+                                    f'{prefix}SECRET_ACCESS_KEY')
+
+
+def guarded_prepare(prepare, target, upload):
+    with receipt_guidance(target):
+        return prepare(upload)
+
+
 def aws_s3(operation, bucket, *flags, credential_prefix='R2_', endpoint=None):
     access, secret = (os.environ.get(credential_prefix + name, '').strip()
                       for name in ('ACCESS_KEY_ID', 'SECRET_ACCESS_KEY'))
@@ -150,14 +176,19 @@ def selector_transport(operation, *args, target=PRODUCTION):
     """Translate only the pinned selector's allowed operations for this bucket."""
     remote = f'r2:{target.bucket}/'
     keys = {f'terminations/{pointer}.json' for pointer in target.pointers}
-    storage = partial(aws_s3, credential_prefix=target.credentials, endpoint=target.endpoint)
+
+    def storage(operation, *flags):
+        with private_guidance(target, f'Selection storage {operation} failed; check {target.bucket} access and '
+                                      f'{target.credentials}ACCESS_KEY_ID / {target.credentials}SECRET_ACCESS_KEY'):
+            return aws_s3(operation, target.bucket, *flags, credential_prefix=target.credentials, endpoint=target.endpoint)
+
     if operation == 'lsf' and args == (f'{remote}terminations/', '--max-depth', '1'):
-        listing = json.loads(storage('list-objects-v2', target.bucket, '--prefix', 'terminations/', '--delimiter', '/'))
+        listing = json.loads(storage('list-objects-v2', '--prefix', 'terminations/', '--delimiter', '/'))
         return '\n'.join(item['Key'].removeprefix('terminations/') for item in listing.get('Contents', []) if item['Key'] in keys)
     if operation == 'cat' and len(args) == 1 and args[0].startswith(remote) and args[0][len(remote):] in keys:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'pointer.json'
-            storage('get-object', target.bucket, '--key', args[0][len(remote):], path)
+            storage('get-object', '--key', args[0][len(remote):], path)
             return path.read_text()
     if operation == 'copyto' and len(args) >= 2 and args[1].startswith(remote):
         source, destination, *headers = args
@@ -170,7 +201,7 @@ def selector_transport(operation, *args, target=PRODUCTION):
         else:
             raise ValueError('Unexpected selector write')
         # Never retry a pointer PUT whose result may be uncertain.
-        return storage('put-object', target.bucket, '--key', key, '--body', source, '--content-type', 'application/json', *flags)
+        return storage('put-object', '--key', key, '--body', source, '--content-type', 'application/json', *flags)
     raise ValueError(f'Unexpected selector operation: {operation}')
 
 
@@ -180,10 +211,7 @@ def selector_fetch(fetch, target, release_id, pointer, url):
     match = re.fullmatch(re.escape(f'{PUBLIC_BASE}/{pointer}.json?verify=') + r'([0-9a-f]{32})', url)
     if not match:
         raise ValueError('Unexpected selector readback URL')
-    destination = f'{target.public_base}/{pointer}.json?verify={match[1]}'
-    if destination == url:
-        return fetch(url)
-    request = Request(destination, headers={'Cache-Control': 'no-cache', 'Accept': 'application/json'})
+    request = Request(f'{target.public_base}/{pointer}.json?verify={match[1]}', headers={'Cache-Control': 'no-cache', 'Accept': 'application/json'})
     with build_opener(ProxyHandler({}), RefuseRedirects()).open(request, timeout=30) as response:
         body = response.read(65537)
     if len(body) > 65536:
@@ -373,15 +401,20 @@ def run(args, webhook=None):
         if handoff:
             handoff.claim()
         with tempfile.TemporaryDirectory() as tmp:
-            receipt = receipt_for(args.release_id, args.legacy_run_id, Path(tmp), target)
-            if handoff and json.loads(receipt.read_text()).get('manifest_sha256') != handoff.manifest_sha256:
-                raise ValueError('The release manifest does not match the approved manifest; nothing was written')
+            with receipt_guidance(target):
+                receipt = receipt_for(args.release_id, args.legacy_run_id, Path(tmp), target)
+                if handoff and json.loads(receipt.read_text()).get('manifest_sha256') != handoff.manifest_sha256:
+                    raise ValueError('The release manifest does not match the approved manifest; nothing was written')
             if args.apply:
                 record.parent.mkdir(parents=True, exist_ok=False)
                 key = f"records/selections/{args.pointer}/{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}.json"
             remote, fetch = selector.remote, selector.fetch
             selector.remote = partial(selector_transport, target=target)
-            selector.fetch = partial(selector_fetch, fetch, target, args.release_id, args.pointer)
+            if target.public_base != PUBLIC_BASE:
+                selector.fetch = partial(selector_fetch, fetch, target, args.release_id, args.pointer)
+            if target.private_audit:
+                prepare = selector.prepare
+                selector.prepare = partial(guarded_prepare, prepare, target)
             try:
                 # The pinned CLI enumerates only its original pointers; the validated target supplies the namespace.
                 with open(os.devnull, 'w') as sink, (redirect_stdout(sink) if target.private_audit else nullcontext()):
@@ -393,12 +426,16 @@ def run(args, webhook=None):
                 raise
             finally:
                 selector.remote, selector.fetch = remote, fetch
+                if target.private_audit:
+                    selector.prepare = prepare
                 if args.apply and record.is_file():
                     try:
                         audit = json.loads(record.read_text())
-                        aws_s3('put-object', target.audit_bucket, '--key', key, '--body', record, '--content-type',
-                               'application/json', '--if-none-match', '*', credential_prefix=target.credentials,
-                               endpoint=target.endpoint)
+                        with private_guidance(target, f'Could not retain the private audit in {target.audit_bucket}; '
+                                                      'check the pointer before treating the publish as failed'):
+                            aws_s3('put-object', target.audit_bucket, '--key', key, '--body', record, '--content-type',
+                                   'application/json', '--if-none-match', '*', credential_prefix=target.credentials,
+                                   endpoint=target.endpoint)
                     except Exception:
                         if not failed:
                             raise
@@ -416,8 +453,9 @@ def run(args, webhook=None):
             except Exception as error:  # keep the run's own failure; never retry the selection itself
                 unreported = error
                 detail = str(error) if not target.private_audit or isinstance(error, CallbackError) else type(error).__name__
-                source = 'with the Worker and pointer' if target.private_audit else 'from the selection record'
-                print(f'::error::{detail}. Do not publish again; reconcile the request {source}.', file=sys.stderr)
+                extra = ' and selection-record.json' if record.is_file() and not target.private_audit else ''
+                print(f'::error::{detail}. Do not publish again; reconcile the request with the Worker and pointer{extra}.',
+                      file=sys.stderr)
         sent = not webhook or alerts.send(webhook, notifications.selection_message(
             args.release_id, args.pointer, apply=args.apply, failed=failed or unreported is not None, audit=audit))
         if unreported and not failed:
@@ -427,7 +465,7 @@ def run(args, webhook=None):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--release-id')
     mode.add_argument('--event', type=Path)
@@ -467,11 +505,12 @@ def main():
     target = resolve_target(args.target)
     try:
         run(args, None if target.private_audit else alerts.webhook_from_env())
-    except (Exception, KeyboardInterrupt):
+    except (Exception, KeyboardInterrupt) as error:
         if not target.private_audit:
             raise
         # The runner is public; exception details can contain private receipts or pointer data.
-        raise SystemExit('Private publish failed. Reconcile the request with the Worker and pointer before retrying.') from None
+        detail = str(error) if isinstance(error, (PrivateGuidance, CallbackError)) else 'Private publish failed'
+        raise SystemExit(f'{detail}. Reconcile the request with the Worker and pointer before retrying.') from None
 
 
 if __name__ == '__main__':
