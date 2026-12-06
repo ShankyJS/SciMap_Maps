@@ -20,7 +20,7 @@ Unprivileged validation runs offline against the same pinned website checkout as
 
 After the grant, the selector verifies that the private receipt and public manifest match the approved release ID and manifest hash; there is no staging legacy artifact fallback. Before it reads the private receipt or the staging pointer it claims the approval lease, as in production. Without an exact grant it reads no private storage and writes nothing. The pinned selector archives the prior staging pointer, writes the pointer once, and checks the complete pointer at both authenticated R2 and the public staging endpoint. A mismatch, even for the right release ID with an outdated request reason, reports `unconfirmed`.
 
-Result reporting identifies the exact run and attempt. A `selected` report means the selector verified the write; the Worker must independently verify the release ID, hash, public manifest URL and request-specific reason before marking it `published`. An audit upload failure can make the run fail after a verified write. For uncertain outcomes, reconcile the Worker result, any retained private audit, and both pointer views before requesting another Publish.
+Result reporting identifies the exact run and attempt. A `selected` report means the selector verified the write; the Worker must independently verify the release ID, hash, public manifest URL and request-specific reason before marking it `published`. An audit upload failure can make the run fail after a verified write. If the Worker does not record the result, reconcile that request with the Worker and both pointer views, and with the private audit only when that upload was retained. A refused claim stores no audit.
 
 ## Live rehearsal checkpoints (pending)
 

@@ -375,6 +375,13 @@ def recorded_status(record, audit):
     return (audit or {}).get('status')
 
 
+def reconciliation_suffix(target, record, audit_retained):
+    """Name the artifact an operator can open, and only when this run actually kept it."""
+    if target.private_audit:
+        return ' and the retained private audit' if audit_retained else ''
+    return ' and selection-record.json' if record.is_file() else ''
+
+
 def run(args, webhook=None):
     target = resolve_target(args.target)
     if args.pointer not in target.pointers:
@@ -382,6 +389,7 @@ def run(args, webhook=None):
     if not target.manual and not args.publish_request_id:
         raise ValueError('This selector target requires a Slack publish request')
     failed = False
+    audit_retained = False
     record = Path(args.output) / 'selection-record.json'
     audit = None
     handoff = None
@@ -438,6 +446,7 @@ def run(args, webhook=None):
                             aws_s3('put-object', target.audit_bucket, '--key', key, '--body', record, '--content-type',
                                    'application/json', '--if-none-match', '*', credential_prefix=target.credentials,
                                    endpoint=target.endpoint)
+                        audit_retained = True
                     except Exception:
                         if not failed:
                             raise
@@ -446,6 +455,7 @@ def run(args, webhook=None):
         failed = True
         raise
     finally:
+        args.audit_retained = audit_retained
         unreported = None
         if handoff:
             try:
@@ -455,7 +465,7 @@ def run(args, webhook=None):
             except Exception as error:  # keep the run's own failure; never retry the selection itself
                 unreported = error
                 detail = str(error) if not target.private_audit or isinstance(error, CallbackError) else type(error).__name__
-                extra = ' and selection-record.json' if record.is_file() and not target.private_audit else ''
+                extra = reconciliation_suffix(target, record, audit_retained)
                 print(f'::error::{detail}. Do not publish again; reconcile the request with the Worker and pointer{extra}.',
                       file=sys.stderr)
         sent = not webhook or alerts.send(webhook, notifications.selection_message(
@@ -512,7 +522,8 @@ def main():
             raise
         # The runner is public; exception details can contain private receipts or pointer data.
         detail = str(error) if isinstance(error, (PrivateGuidance, CallbackError)) else 'Private publish failed'
-        raise SystemExit(f'{detail}. Reconcile the request with the Worker and pointer before retrying.') from None
+        extra = ' and the retained private audit' if getattr(args, 'audit_retained', False) else ''
+        raise SystemExit(f'{detail}. Reconcile the request with the Worker and pointer{extra} before retrying.') from None
 
 
 if __name__ == '__main__':

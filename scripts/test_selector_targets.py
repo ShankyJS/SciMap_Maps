@@ -186,7 +186,7 @@ class PinnedSelectorTests(unittest.TestCase):
 
     def exercise(self, release='release-B', *, attempt=1, grant=True, receipt_failure=None, writer_failure=None,
                  stale_readback=None, lost_put_response=False, audit_failure=False,
-                 results=((200, {'state': 'published'}),), error=None):
+                 results=((200, {'state': 'published'}),), error=None, retained_audit=None):
         events = []
         previous = self.store[KEY]
         upload = self.receipts[release]
@@ -293,6 +293,8 @@ class PinnedSelectorTests(unittest.TestCase):
                 exit_message = str(exit_error.exception.code)
                 self.assertRegex(exit_message, error)
                 self.assertIn('Reconcile the request with the Worker and pointer', exit_message)
+                if retained_audit is not None:
+                    (self.assertIn if retained_audit else self.assertNotIn)('retained private audit', exit_message)
             else:
                 staging.main()
         self.assertEqual(self.store['terminations/website-release.json'], self.production)
@@ -353,11 +355,13 @@ class PinnedSelectorTests(unittest.TestCase):
                 self.assertEqual(json.loads(self.store[KEY]), self.initial)
 
     def test_refused_claim_reads_no_private_storage_and_writes_nothing(self):
-        events, stderr = self.exercise(grant=False, results=[(409, {'error': 'private_worker_code'})], error='refused')
+        events, stderr = self.exercise(grant=False, results=[(409, {'error': 'private_worker_code'})], error='refused',
+                                       retained_audit=False)
         self.assertEqual(events, [('callback', 'execution', None), ('callback', 'result', 'failed_before_write')])
         self.assertEqual(json.loads(self.store[KEY]), self.initial)
         self.assertIn('reconcile the request with the Worker and pointer', stderr)
         self.assertNotIn('selection record', stderr)
+        self.assertNotIn('retained private audit', stderr)
 
     def test_lost_pointer_put_response_is_not_retried(self):
         events, _ = self.exercise(lost_put_response=True, error='^Selection storage put-object failed')
@@ -408,5 +412,7 @@ class PinnedSelectorTests(unittest.TestCase):
         self.assertEqual(events[-2:], [('callback', 'result', 'selected')] * 2)
 
     def test_selected_is_not_success_without_worker_confirmation(self):
-        _, stderr = self.exercise(results=[(200, {'state': 'private_worker_state'})], error='^Private publish failed')
+        _, stderr = self.exercise(results=[(200, {'state': 'private_worker_state'})], error='^Private publish failed',
+                                 retained_audit=True)
         self.assertIn('not confirmed by scimap-operations', stderr)
+        self.assertIn('retained private audit', stderr)
