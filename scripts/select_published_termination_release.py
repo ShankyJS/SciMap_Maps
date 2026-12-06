@@ -68,11 +68,11 @@ def aws_s3(operation, bucket, *flags, credential_prefix='R2_', endpoint=None):
     return result.stdout
 
 
-def receipt_for(release_id, legacy_run_id, scratch, *, s3=None):
+def receipt_for(release_id, legacy_run_id, scratch):
     key = upload_record_key(release_id)
     path = scratch / 'upload-record.json'
     try:
-        (s3 or aws_s3)('get-object', RECORDS_BUCKET, '--key', key, path)
+        aws_s3('get-object', RECORDS_BUCKET, '--key', key, path)
     except MissingObject:
         if not legacy_run_id:
             raise RuntimeError(f'No durable receipt for {release_id}; supply legacy_run_id for a pre-existing release') from None
@@ -156,7 +156,8 @@ class CallbackError(RuntimeError):
 class PublishHandoff:
     """One Slack publish request's execution claim and result report to scimap-operations."""
 
-    def __init__(self, request_id, release_id, manifest_sha256, environ=os.environ, opener=None, sleep=time.sleep):
+    def __init__(self, request_id, release_id, manifest_sha256, environ=os.environ, opener=None, sleep=time.sleep,
+                 *, token_env=EXECUTOR_TOKEN_ENV):
         if not REQUEST_ID.fullmatch(request_id):
             raise ValueError('publish_request_id is not a valid publish request ID')
         if not MANIFEST_SHA256.fullmatch(manifest_sha256):
@@ -165,9 +166,9 @@ class PublishHandoff:
         run_id, attempt = environ.get('GITHUB_RUN_ID', ''), environ.get('GITHUB_RUN_ATTEMPT', '')
         if not re.fullmatch(r'[1-9][0-9]{0,19}', run_id) or not re.fullmatch(r'[1-9][0-9]{0,3}', attempt):
             raise ValueError('A publish request needs the GitHub run ID and attempt')
-        token = environ.get(EXECUTOR_TOKEN_ENV, '').strip()
+        token = environ.get(token_env, '').strip()
         if not re.fullmatch(r'[\x21-\x7e]+', token):
-            raise ValueError(f'A publish request needs {EXECUTOR_TOKEN_ENV}')
+            raise ValueError(f'A publish request needs {token_env}')
         self.base = f'{operations_origin(environ.get(OPERATIONS_URL_ENV, "").strip())}/v1/publish-requests/{request_id}'
         self.request_id, self.release_id, self.manifest_sha256 = request_id, release_id, manifest_sha256
         self.identity = {'releaseId': release_id, 'manifestSha256': manifest_sha256, 'runId': run_id, 'runAttempt': attempt}
