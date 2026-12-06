@@ -1,0 +1,11 @@
+name: Checkout pinned staging selector
+description: Check out the shared staging runtime and contract-test pin
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: clvcooke/scimap
+        ref: ca167515757a295df811d8a9df7a40b80a3c1f37
+        path: website
+        persist-credentials: false

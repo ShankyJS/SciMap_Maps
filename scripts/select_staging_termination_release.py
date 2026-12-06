@@ -32,7 +32,11 @@ HEADERS = ('--header-upload', 'Cache-Control: no-cache', '--header-upload', 'Con
 
 
 def staging_s3(operation, *flags):
-    return aws_s3(operation, BUCKET, *flags, credential_prefix='R2_STAGING_', endpoint=R2_ENDPOINT)
+    try:
+        return aws_s3(operation, BUCKET, *flags, credential_prefix='R2_STAGING_', endpoint=R2_ENDPOINT)
+    except (OSError, RuntimeError):
+        raise RuntimeError(f'Staging selection storage {operation} failed; check scimap-staging-selection access and '
+                           'R2_STAGING_ACCESS_KEY_ID / R2_STAGING_SECRET_ACCESS_KEY') from None
 
 
 def staging_transport(operation, *args):
@@ -70,6 +74,13 @@ def staging_fetch(fetch, release_id, url):
     return body
 
 
+def staging_prepare(prepare, upload):
+    try:
+        return prepare(upload)
+    except Exception:
+        raise RuntimeError(RECEIPT_ERROR) from None
+
+
 def run(args):
     handoff = PublishHandoff(args.publish_request_id, args.release_id, args.expected_manifest_sha256, {
         OPERATIONS_URL_ENV: OPERATIONS_ORIGIN,
@@ -86,6 +97,7 @@ def run(args):
         handoff.claim()
         selector.remote = staging_transport
         selector.fetch = partial(staging_fetch, selector.fetch, args.release_id)
+        selector.prepare = partial(staging_prepare, selector.prepare)
         with tempfile.TemporaryDirectory() as tmp:
             receipt = Path(tmp) / 'upload-record.json'
             try:
@@ -104,10 +116,6 @@ def run(args):
                     selector.select(argparse.Namespace(upload_record=receipt, pointer=POINTER, remote=REMOTE,
                                                        apply=True, historical=False, approved_by=SLACK_APPROVED_BY,
                                                        reason=slack_reason(args.publish_request_id), record=record))
-            except Exception:
-                if not record.is_file():
-                    raise RuntimeError(RECEIPT_ERROR) from None
-                raise
             finally:
                 status = recorded_status(record, None)
                 if record.is_file():

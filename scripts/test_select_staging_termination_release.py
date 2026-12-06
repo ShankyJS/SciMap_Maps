@@ -119,9 +119,10 @@ class PinnedSelectorTests(unittest.TestCase):
         self.store = {KEY: json.dumps(self.initial).encode()}
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
-    def exercise(self, release='release-B', *, attempt=1, grant=True, receipt_failure=None, readback_ok=True,
-                 result=(200, {'state': 'published'}), error=None):
+    def exercise(self, release='release-B', *, attempt=1, grant=True, receipt_failure=None, writer_failure=None,
+                 readback_ok=True, authenticated_readback_ok=True, result=(200, {'state': 'published'}), error=None):
         events = []
+        previous = self.store[KEY]
         upload = self.receipts[release]
         digest = upload['manifest_sha256']
         request_id = f'staging-request-{attempt}'
@@ -153,6 +154,9 @@ class PinnedSelectorTests(unittest.TestCase):
             else:
                 self.assertEqual(bucket, SELECTIONS)
                 self.assertEqual((env['AWS_ACCESS_KEY_ID'], env['AWS_SECRET_ACCESS_KEY']), ('writer', 'writer-secret'))
+                if operation == writer_failure:
+                    events.append(('storage failure', operation))
+                    return subprocess.CompletedProcess(command, 254, '', '(AccessDenied) private storage detail')
                 if operation == 'list-objects-v2':
                     self.assertEqual(flags, ['--prefix', KEY])
                     return subprocess.CompletedProcess(command, 0, json.dumps({'Contents': [{'Key': KEY}]}), '')
@@ -161,8 +165,9 @@ class PinnedSelectorTests(unittest.TestCase):
                 if operation == 'get-object':
                     self.assertEqual(flags[:2], ['--key', KEY])
                     self.assertEqual(len(flags), 3)
+                    stale = not authenticated_readback_ok and ('write', key) in events
                     events.append(('read', key))
-                    Path(flags[-1]).write_bytes(self.store[key])
+                    Path(flags[-1]).write_bytes(previous if stale else self.store[key])
                 else:
                     self.assertEqual(operation, 'put-object')
                     self.assertEqual(flags[2], '--body')
@@ -203,7 +208,7 @@ class PinnedSelectorTests(unittest.TestCase):
             if error:
                 with self.assertRaisesRegex(RuntimeError, error) as failure:
                     staging.run(args)
-                if receipt_failure:
+                if receipt_failure or writer_failure:
                     self.assertEqual(traceback.format_exception(failure.exception),
                                      [f'RuntimeError: {failure.exception}\n'])
             else:
@@ -253,6 +258,17 @@ class PinnedSelectorTests(unittest.TestCase):
                                           ('callback', 'result', 'failed_before_write')])
                 self.assertEqual(self.store, {KEY: json.dumps(self.initial).encode()})
 
+    def test_writer_failures_name_selection_storage_not_the_receipt(self):
+        for attempt, operation in enumerate(('list-objects-v2', 'get-object'), 1):
+            with self.subTest(operation=operation):
+                events, _ = self.exercise(attempt=attempt, writer_failure=operation,
+                                          error=f'^Staging selection storage {operation} failed; check '
+                                                'scimap-staging-selection access and R2_STAGING_ACCESS_KEY_ID / '
+                                                'R2_STAGING_SECRET_ACCESS_KEY$')
+                self.assertEqual(events, [('callback', 'execution', None), ('receipt',), ('manifest',),
+                                          ('storage failure', operation), ('callback', 'result', 'failed_before_write')])
+                self.assertEqual(self.store, {KEY: json.dumps(self.initial).encode()})
+
     def test_refused_claim_reads_no_receipt_and_writes_no_audit(self):
         events, stderr = self.exercise(grant=False, result=(409, {'error': 'already_claimed'}), error='refused')
         self.assertEqual(events, [('callback', 'execution', None), ('callback', 'result', 'failed_before_write')])
@@ -265,6 +281,15 @@ class PinnedSelectorTests(unittest.TestCase):
         self.assertEqual(events[-1], ('callback', 'result', 'unconfirmed'))
         record = json.loads(self.store['records/selections/staging-release/9001-1.json'])
         self.assertEqual(record['status'], 'unconfirmed')
+
+    def test_stale_authenticated_readback_reports_unconfirmed_even_with_correct_public_bytes(self):
+        events, _ = self.exercise(authenticated_readback_ok=False, error='Object-store pointer differs after write')
+        self.assertEqual(events.count(('write', KEY)), 1)
+        self.assertIn(('read', KEY), events[events.index(('write', KEY)) + 1:])
+        self.assertEqual(events[-1], ('callback', 'result', 'unconfirmed'))
+        record = json.loads(self.store['records/selections/staging-release/9001-1.json'])
+        self.assertEqual(record['status'], 'unconfirmed')
+        self.assertEqual(json.loads(self.store[KEY])['release_id'], 'release-B')
 
     def test_selected_is_not_success_without_worker_confirmation(self):
         self.exercise(result=(200, {'state': 'unknown'}), error='not confirmed by scimap-operations')

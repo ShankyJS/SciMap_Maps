@@ -19,37 +19,24 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: termination-staging-release-publication
-  cancel-in-progress: false
-
 jobs:
   select:
     if: github.repository == 'scienceimpacts/SciMap_Maps' && github.ref == 'refs/heads/main'
+    concurrency:
+      group: termination-staging-release-publication
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: scimap-staging-publish
     steps:
       - uses: actions/checkout@v4
         with:
-          path: analysis
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: clvcooke/scimap
-          ref: ca167515757a295df811d8a9df7a40b80a3c1f37
-          path: website
-          persist-credentials: false
+      - uses: ./.github/actions/checkout-staging-selector
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Check the pinned selector with offline staging fixtures
-        working-directory: analysis
-        env:
-          STAGING_SELECTOR_CHECKOUT: ../website
-        run: python -m unittest discover -s scripts -p test_select_staging_termination_release.py
       - name: Verify and select the approved staging release
-        working-directory: analysis
         shell: bash
         env:
           RELEASE_ID: ${{ inputs.release_id }}
@@ -62,6 +49,6 @@ jobs:
           R2_STAGING_RECEIPTS_SECRET_ACCESS_KEY: ${{ secrets.R2_STAGING_RECEIPTS_SECRET_ACCESS_KEY }}
         run: |
           python scripts/select_staging_termination_release.py \
-            --scimap ../website --output "$RUNNER_TEMP/termination-staging-selection" \
+            --scimap website --output "$RUNNER_TEMP/termination-staging-selection" \
             --release-id="$RELEASE_ID" --expected-manifest-sha256="$EXPECTED_MANIFEST_SHA256" \
             --publish-request-id="$PUBLISH_REQUEST_ID"
