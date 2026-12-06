@@ -520,12 +520,15 @@ def parse_args(argv=None):
                 value = inputs.get(field, '')
                 if not isinstance(value, str):
                     raise ValueError
-                setattr(args, field, value if field in ('release_id', 'pointer') else value.strip())
+                setattr(args, field, value.strip() if target.manual and field in approval_fields else value)
+            if not target.manual and args.pointer != 'default':
+                raise ValueError
             if args.pointer == 'default':
                 args.pointer = target.pointers[0]
             if not args.release_id:
                 raise ValueError
-            args.apply = inputs.get('dry_run') in ('false', False)
+            dry_run = inputs.get('dry_run')
+            args.apply = dry_run is False or dry_run == 'false'
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             parser.error('A readable workflow dispatch event with valid selector inputs is required')
     else:

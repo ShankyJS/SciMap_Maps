@@ -52,7 +52,8 @@ class TargetBoundaryTests(unittest.TestCase):
     def test_production_dispatch_keeps_dry_run_default_and_explicit_apply(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
         cli = [f'--dispatch-event={event}', '--scimap=website', '--output=out']
-        for inputs, apply in (({}, False), ({'dry_run': 'true'}, False), ({'dry_run': 'false'}, True)):
+        for inputs, apply in (({}, False), ({'dry_run': 'true'}, False),
+                              ({'dry_run': 'false'}, True), ({'dry_run': False}, True)):
             event.write_text(json.dumps({'inputs': {'target': 'production', 'release_id': 'release-A', **inputs}}))
             args = staging.parse_args(cli)
             self.assertEqual(args.target, 'production')
@@ -61,6 +62,18 @@ class TargetBoundaryTests(unittest.TestCase):
             event.write_text(json.dumps({'inputs': inputs}))
             with self.subTest(inputs=inputs), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 staging.parse_args(cli)
+
+    def test_production_dispatch_preserves_pointer_overrides_and_trims_slack_identity(self):
+        event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
+        cli = [f'--dispatch-event={event}', '--scimap=website', '--output=out']
+        for supplied, selected in (('default', 'website-release'), ('website-release', 'website-release'),
+                                   ('latest-validated', 'latest-validated')):
+            event.write_text(json.dumps({'inputs': {'target': 'production', 'release_id': 'release-B',
+                                                    'pointer': supplied, 'publish_request_id': f' {REQUEST} ',
+                                                    'expected_manifest_sha256': f' {MANIFEST} '}}))
+            args = staging.parse_args(cli)
+            self.assertEqual((args.pointer, args.publish_request_id, args.expected_manifest_sha256),
+                             (selected, REQUEST, MANIFEST))
 
     def test_workflow_dispatch_rejects_manual_flags_even_at_their_defaults(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
@@ -153,22 +166,44 @@ class TargetBoundaryTests(unittest.TestCase):
         with patch.dict(os.environ, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}, clear=True), \
              patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'post') as post:
             for target in ('staging', 'production'):
-                for dry_run in ({}, {'dry_run': 'true'}, {'dry_run': True}):
+                for dry_run in ({}, *({'dry_run': value} for value in ('true', True, 0, 0.0, '0', 'false ', None))):
                     event.write_text(json.dumps({'inputs': inputs | {'target': target} | dry_run}))
                     with self.subTest(target=target, dry_run=dry_run), self.assertRaisesRegex(ValueError, 'requires apply'):
                         staging.run(staging.parse_args(cli))
             aws.assert_not_called()
             post.assert_not_called()
 
-    def test_dispatch_cannot_supply_a_pointer_or_bypass_approval(self):
+    def test_staging_dispatch_only_accepts_the_workflow_pointer_default(self):
+        event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
+        cli = dispatch_args(event, 'website', 'out')
+        self.assertEqual(staging.parse_args(cli).pointer, 'staging-release')
+        inputs = json.loads(event.read_text())['inputs']
+        for pointer in ('staging-release', 'website-release', 'latest-validated', '', ' default '):
+            event.write_text(json.dumps({'inputs': inputs | {'pointer': pointer}}))
+            with self.subTest(pointer=pointer), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                staging.parse_args(cli)
+
+    def test_staging_dispatch_does_not_trim_slack_identity(self):
+        event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
+        cli = dispatch_args(event, 'website', 'out')
+        inputs = json.loads(event.read_text())['inputs']
+        with patch.dict(os.environ, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}, clear=True), \
+             patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'post') as post:
+            for field in ('publish_request_id', 'expected_manifest_sha256'):
+                for value in (f' {inputs[field]}', f'{inputs[field]} '):
+                    event.write_text(json.dumps({'inputs': inputs | {field: value}}))
+                    with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, field):
+                        staging.run(staging.parse_args(cli))
+            aws.assert_not_called()
+            post.assert_not_called()
+
+    def test_dispatch_cannot_bypass_approval(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
         mandatory = dispatch_args(event, 'website', 'out')
         with patch.dict(os.environ, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}, clear=True), \
              patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'report'):
             inputs = json.loads(event.read_text())['inputs']
-            for overrides in ({'pointer': 'website-release'}, {'pointer': 'latest-validated'}, {'pointer': ''},
-                              {'legacy_run_id': '1'},
-                              {'publish_request_id': ''}, {'expected_manifest_sha256': ''}):
+            for overrides in ({'legacy_run_id': '1'}, {'publish_request_id': ''}, {'expected_manifest_sha256': ''}):
                 event.write_text(json.dumps({'inputs': inputs | overrides}))
                 with self.subTest(overrides=overrides), self.assertRaises(ValueError):
                     staging.run(staging.parse_args(mandatory))
