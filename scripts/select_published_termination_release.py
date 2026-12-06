@@ -190,9 +190,11 @@ class PublishHandoff:
         for attempt in range(1, CALLBACK_ATTEMPTS + 1):
             try:
                 with self._open(request, timeout=30) as response:
-                    status, raw = response.status, response.read(65537)
+                    status = response.status
+                    raw = response.read(65537) if self._log_request or status == 200 else b''
             except HTTPError as error:
-                status, raw = error.code, (error.read(65537) if error.fp else b'')
+                status = error.code
+                raw = error.read(65537) if self._log_request and error.fp else b''
                 error.close()
             except OSError as error:  # timeouts, refused connections, TLS and DNS failures
                 if attempt == CALLBACK_ATTEMPTS:
@@ -208,8 +210,9 @@ class PublishHandoff:
                 payload = None
             return status, payload if isinstance(payload, dict) else None
 
-    def code(self, status, payload):
-        error = (payload or {}).get('error') if self._log_request else None
+    @staticmethod
+    def code(status, payload):
+        error = (payload or {}).get('error')
         return f'HTTP {status} {error}' if isinstance(error, str) and re.fullmatch(r'[a-z_]{1,64}', error) else f'HTTP {status}'
 
     def claim(self):

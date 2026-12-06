@@ -23,13 +23,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/checkout-staging-selector
+        if: matrix.python == '3.12'
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
       - name: Run scientific validation and alert regression tests
         shell: bash
         env:
-          STAGING_SELECTOR_CHECKOUT: website
+          STAGING_SELECTOR_CHECKOUT: ${{ matrix.python == '3.12' && 'website' || '' }}
         run: |
           set -o pipefail
           mkdir -p test-results

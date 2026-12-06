@@ -11,6 +11,7 @@ import tempfile
 import traceback
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 import select_staging_termination_release as staging
 from test_select_published_termination_release import ENV, FakeOperations, FakeResponse, MANIFEST, REQUEST
@@ -133,7 +134,7 @@ class PinnedSelectorTests(unittest.TestCase):
 
     def exercise(self, release='release-B', *, attempt=1, grant=True, receipt_failure=None, writer_failure=None,
                  readback_ok=True, authenticated_readback_ok=True, audit_failure=False,
-                 result=(200, {'state': 'published'}), error=None):
+                 results=((200, {'state': 'published'}),), error=None):
         events = []
         previous = self.store[KEY]
         upload = self.receipts[release]
@@ -141,7 +142,7 @@ class PinnedSelectorTests(unittest.TestCase):
         request_id = f'staging-request-{attempt}'
         ops = FakeOperations(events, execution=[(200, {
             'authorized': True, 'request': {'id': request_id, 'releaseId': release, 'manifestSha256': digest},
-        }) if grant else (409, {'error': 'private_worker_code'})], result=[result])
+        }) if grant else (409, {'error': 'private_worker_code'})], result=results)
         final_key = f'records/selections/staging-release/9001-{attempt}.json'
 
         def aws(command, *, env, **kwargs):
@@ -217,6 +218,7 @@ class PinnedSelectorTests(unittest.TestCase):
         }, clear=True), patch.dict(sys.modules), patch.object(sys, 'path', sys.path.copy()), \
                 patch('select_published_termination_release.subprocess.run', side_effect=aws), \
                 patch('select_published_termination_release.build_opener') as worker, \
+                patch('select_published_termination_release.CALLBACK_RETRY_SECONDS', 0), \
                 patch('urllib.request.urlopen', side_effect=manifest), patch.object(staging, 'build_opener') as cdn, \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             worker.return_value.open.side_effect = ops
@@ -288,7 +290,7 @@ class PinnedSelectorTests(unittest.TestCase):
                 self.assertEqual(self.store, {KEY: json.dumps(self.initial).encode()})
 
     def test_refused_claim_reads_no_receipt_and_writes_no_audit(self):
-        events, stderr = self.exercise(grant=False, result=(409, {'error': 'private_worker_code'}), error='refused')
+        events, stderr = self.exercise(grant=False, results=[(409, {'error': 'private_worker_code'})], error='refused')
         self.assertEqual(events, [('callback', 'execution', None), ('callback', 'result', 'failed_before_write')])
         self.assertNotIn('selection record', stderr)
         self.assertEqual(self.store, {KEY: json.dumps(self.initial).encode()})
@@ -320,5 +322,17 @@ class PinnedSelectorTests(unittest.TestCase):
         events, _ = self.exercise(audit_failure=True, error='^Could not retain the private staging audit:')
         self.assertEqual(events[-1], ('callback', 'result', 'selected'))
 
+    def test_result_retries_on_503_without_reading_the_stalled_body_or_rewriting(self):
+        class StalledBody(io.BytesIO):
+            def read(self, *args):
+                raise TimeoutError('stalled Worker error body')
+
+        body = StalledBody()
+        unavailable = HTTPError(WORKER, 503, 'Service Unavailable', {}, body)
+        events, _ = self.exercise(results=[unavailable, (200, {'state': 'published'})])
+        self.assertTrue(body.closed)
+        self.assertEqual(events.count(('write', KEY)), 1)
+        self.assertEqual(events[-2:], [('callback', 'result', 'selected')] * 2)
+
     def test_selected_is_not_success_without_worker_confirmation(self):
-        self.exercise(result=(200, {'state': 'private_worker_state'}), error='not confirmed by scimap-operations')
+        self.exercise(results=[(200, {'state': 'private_worker_state'})], error='not confirmed by scimap-operations')
