@@ -232,14 +232,16 @@ above.
 
 With a `publish_request_id`, the run refuses unless it applies
 `website-release` with no `approved_by`, `reason` or `legacy_run_id`, and the
-durable receipt's `manifest_sha256` equals `expected_manifest_sha256`. The
-public pointer records `approved_by: SCIMaP Slack approval` and
-`reason: scimap-operations publish request <id>`, never Slack user IDs or free
-text. Before it reads the receipt or any pointer the run asks
-`<SCIMAP_OPERATIONS_URL>/v1/publish-requests/<id>/execution` for permission.
-That service rechecks the approvals and publisher and grants one run attempt.
-Anything but an exact grant stops the run with nothing read or written. After the
-selector finishes or fails, the run reports `selected`,
+durable receipt's `manifest_sha256` equals `expected_manifest_sha256`. A Slack
+dry run is refused without contacting the Worker. The public pointer records
+`approved_by: SCIMaP Slack approval` and `reason: scimap-operations publish
+request <id>`, never Slack user IDs or free text. After verifying the receipt
+and public manifest and reading the current pointer, the selector asks
+`<SCIMAP_OPERATIONS_URL>/v1/publish-requests/<id>/execution` for permission
+immediately before its first write to `scimap-data`. The service rechecks the
+approvals and publisher and grants one run attempt. Without an exact grant,
+no history or pointer is written to `scimap-data`. After the selector
+finishes or fails, the run reports `selected`,
 `failed_before_write` or `unconfirmed` to `/result`, and the service reads
 the public pointer itself before it records the request as published. The
 token is only sent to that HTTPS origin, never through a redirect or proxy,

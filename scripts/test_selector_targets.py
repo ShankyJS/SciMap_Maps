@@ -62,6 +62,21 @@ class TargetBoundaryTests(unittest.TestCase):
             with self.subTest(inputs=inputs), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 staging.parse_args(cli)
 
+    def test_workflow_dispatch_rejects_manual_flags_even_at_their_defaults(self):
+        event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
+        for target, cli in (
+            ('staging', dispatch_args(event, 'website', 'out')),
+            ('production', [f'--dispatch-event={event}', '--scimap=website', '--output=out']),
+        ):
+            event.write_text(json.dumps({'inputs': {'target': target, 'release_id': 'release-B', 'pointer': 'default',
+                                                      'dry_run': 'false', 'publish_request_id': REQUEST,
+                                                      'expected_manifest_sha256': MANIFEST}}))
+            for flag in ('--release-id=release-B', '--pointer=website-release', '--pointer=latest-validated',
+                         '--approved-by=', '--reason=', '--legacy-run-id=', '--publish-request-id=',
+                         '--expected-manifest-sha256=', '--apply', '--e='):
+                with self.subTest(target=target, flag=flag), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    staging.parse_args([*cli, flag])
+
     def test_staging_runs_only_from_a_dispatch_event(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             staging.parse_args(['--target=staging', '--release-id=release-B', '--scimap=website', '--output=out'])
@@ -106,6 +121,7 @@ class TargetBoundaryTests(unittest.TestCase):
             command, child = aws.call_args.args[0], aws.call_args.kwargs['env']
             self.assertEqual(command[command.index('--endpoint-url') + 1], ENDPOINT)
             self.assertEqual(command[command.index('--bucket') + 1], SELECTIONS)
+            self.assertEqual(command[12:], ['--prefix', KEY])
             self.assertEqual(child['AWS_ACCESS_KEY_ID'], 'staging')
             self.assertEqual(child['AWS_MAX_ATTEMPTS'], '1')
             self.assertFalse(set(env) & child.keys())
@@ -129,6 +145,21 @@ class TargetBoundaryTests(unittest.TestCase):
                                            f'{base}/{pointer}.json?verify={nonce}')
             fetch.assert_not_called()
 
+    def test_slack_dispatch_dry_runs_do_not_contact_the_worker_or_storage(self):
+        event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
+        cli = dispatch_args(event, 'website', 'out')
+        inputs = json.loads(event.read_text())['inputs']
+        del inputs['dry_run']
+        with patch.dict(os.environ, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}, clear=True), \
+             patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'post') as post:
+            for target in ('staging', 'production'):
+                for dry_run in ({}, {'dry_run': 'true'}, {'dry_run': True}):
+                    event.write_text(json.dumps({'inputs': inputs | {'target': target} | dry_run}))
+                    with self.subTest(target=target, dry_run=dry_run), self.assertRaisesRegex(ValueError, 'requires apply'):
+                        staging.run(staging.parse_args(cli))
+            aws.assert_not_called()
+            post.assert_not_called()
+
     def test_dispatch_cannot_supply_a_pointer_or_bypass_approval(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
         mandatory = dispatch_args(event, 'website', 'out')
@@ -136,7 +167,7 @@ class TargetBoundaryTests(unittest.TestCase):
              patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'report'):
             inputs = json.loads(event.read_text())['inputs']
             for overrides in ({'pointer': 'website-release'}, {'pointer': 'latest-validated'}, {'pointer': ''},
-                              {'dry_run': 'true'}, {'dry_run': True}, {'legacy_run_id': '1'},
+                              {'legacy_run_id': '1'},
                               {'publish_request_id': ''}, {'expected_manifest_sha256': ''}):
                 event.write_text(json.dumps({'inputs': inputs | overrides}))
                 with self.subTest(overrides=overrides), self.assertRaises(ValueError):
@@ -235,7 +266,7 @@ class PinnedSelectorTests(unittest.TestCase):
                     events.append(('storage failure', operation))
                     return subprocess.CompletedProcess(command, 254, '', '(AccessDenied) private storage detail')
                 if operation == 'list-objects-v2':
-                    self.assertEqual(flags, ['--prefix', 'terminations/', '--delimiter', '/'])
+                    self.assertEqual(flags, ['--prefix', KEY])
                     return subprocess.CompletedProcess(command, 0, json.dumps({'Contents': [{'Key': KEY}]}), '')
                 self.assertEqual(flags[0], '--key')
                 key = flags[1]
@@ -373,8 +404,8 @@ class PinnedSelectorTests(unittest.TestCase):
     def test_same_release_with_stale_request_reason_is_unconfirmed_at_either_readback(self):
         self.exercise()
         for attempt, (boundary, error) in enumerate((
-            ('authenticated', '^Private publish failed'),
-            ('public', '^Private publish failed'),
+            ('authenticated', '^Authenticated R2 pointer differs after write'),
+            ('public', '^Public pointer verification failed'),
         ), 2):
             with self.subTest(boundary=boundary):
                 events, _ = self.exercise(attempt=attempt, stale_readback=boundary, error=error)
@@ -389,7 +420,7 @@ class PinnedSelectorTests(unittest.TestCase):
     def test_audit_failure_does_not_replace_readback_failure(self):
         self.exercise()
         events, stderr = self.exercise(attempt=2, stale_readback='public', audit_failure=True,
-                                       error='^Private publish failed')
+                                       error='^Public pointer verification failed', retained_audit=False)
         self.assertIn('::warning::Could not retain the selection audit in R2', stderr)
         self.assertEqual(events.count(('write', KEY)), 1)
         self.assertEqual(events[-2:], [('write', 'records/selections/staging-release/9001-2.json'),

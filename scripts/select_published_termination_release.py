@@ -2,8 +2,8 @@
 """Run the pinned website selector with an upload receipt and an AWS CLI transport.
 
 With --publish-request-id the run carries out one Slack publish request from the
-scimap-operations service: it selects only the exact approved manifest, asks that
-service for permission before it reads any private receipt or pointer, and reports the outcome.
+scimap-operations service: it selects only the exact approved manifest, claims
+permission before writing (and before private reads in staging), and reports the outcome.
 """
 import argparse
 from contextlib import contextmanager, nullcontext, redirect_stdout
@@ -53,6 +53,7 @@ class Target:
     private_audit: bool = False
     required_result_state: str = ''
     protected_main: bool = False
+    claim_before_receipt: bool = False
     endpoint: str | None = None
 
 
@@ -64,7 +65,8 @@ TARGETS = {
                       ('staging-release',), 'scimap-staging-selection', 'https://data-staging.scienceimpacts.org/terminations',
                       'scimap-staging-receipts', 'scimap-staging-selection', 'R2_STAGING_', 'R2_STAGING_RECEIPTS_',
                       'STAGING_PUBLISH_EXECUTOR_TOKEN', 'https://scimap-release-approval-staging.scimap.workers.dev',
-                      private_audit=True, required_result_state='published', protected_main=True, endpoint=ENDPOINT),
+                      private_audit=True, required_result_state='published', protected_main=True,
+                      claim_before_receipt=True, endpoint=ENDPOINT),
 }
 PRODUCTION = TARGETS['production']
 # Strip these from AWS subprocesses; only gh keeps GH_TOKEN.
@@ -183,7 +185,8 @@ def selector_transport(operation, *args, target=PRODUCTION):
             return aws_s3(operation, target.bucket, *flags, credential_prefix=target.credentials, endpoint=target.endpoint)
 
     if operation == 'lsf' and args == (f'{remote}terminations/', '--max-depth', '1'):
-        listing = json.loads(storage('list-objects-v2', '--prefix', 'terminations/', '--delimiter', '/'))
+        flags = ('--prefix', next(iter(keys))) if len(keys) == 1 else ('--prefix', 'terminations/', '--delimiter', '/')
+        listing = json.loads(storage('list-objects-v2', *flags))
         return '\n'.join(item['Key'].removeprefix('terminations/') for item in listing.get('Contents', []) if item['Key'] in keys)
     if operation == 'cat' and len(args) == 1 and args[0].startswith(remote) and args[0][len(remote):] in keys:
         with tempfile.TemporaryDirectory() as tmp:
@@ -352,6 +355,8 @@ class PublishHandoff:
 def slack_request(args, target, environ=os.environ):
     """Validate a Slack publish request's run. Returns None for every manual run."""
     if args.publish_request_id:
+        if not args.apply:
+            raise ValueError('A Slack publish request requires apply; dry runs do not contact the Worker')
         return PublishHandoff(args.publish_request_id, args.release_id, args.expected_manifest_sha256, environ, target=target)
     if args.expected_manifest_sha256:
         raise ValueError('expected_manifest_sha256 is only for a Slack publish request; leave it empty for manual runs')
@@ -359,7 +364,7 @@ def slack_request(args, target, environ=os.environ):
 
 
 def refuse_unless_slack_publish(args, target):
-    if args.pointer != target.pointers[0] or not args.apply:
+    if args.pointer != target.pointers[0]:
         raise ValueError(f'A Slack publish request can only apply {target.pointers[0]}')
     if args.legacy_run_id or args.approved_by or args.reason:
         raise ValueError('A Slack publish request takes no legacy_run_id, approved_by or reason')
@@ -405,8 +410,14 @@ def run(args, webhook=None):
         sys.path.insert(0, str(Path(args.scimap).resolve() / 'scripts'))
         import select_termination_release as selector
 
-        if handoff:
+        if handoff and target.claim_before_receipt:
             handoff.claim()
+
+        def transport(operation, *flags):
+            if handoff and not target.claim_before_receipt and operation == 'copyto':
+                handoff.claim()
+            return selector_transport(operation, *flags, target=target)
+
         with tempfile.TemporaryDirectory() as tmp:
             with receipt_guidance(target):
                 receipt = receipt_for(args.release_id, args.legacy_run_id, Path(tmp), target)
@@ -416,7 +427,7 @@ def run(args, webhook=None):
                 record.parent.mkdir(parents=True, exist_ok=False)
                 key = f"records/selections/{args.pointer}/{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}.json"
             remote, fetch = selector.remote, selector.fetch
-            selector.remote = partial(selector_transport, target=target)
+            selector.remote = transport
             if target.public_base != PUBLIC_BASE:
                 selector.fetch = partial(selector_fetch, fetch, target, args.release_id, args.pointer)
             if target.private_audit:
@@ -428,8 +439,15 @@ def run(args, webhook=None):
                     audit = selector.select(argparse.Namespace(
                         upload_record=receipt, pointer=args.pointer, remote=f'r2:{target.bucket}', apply=args.apply,
                         historical=False, approved_by=args.approved_by, reason=args.reason, record=record))
-            except BaseException:
+            except BaseException as error:
                 failed = True
+                if target.private_audit and type(error) is RuntimeError:
+                    message = {
+                        'Object-store pointer differs after write': 'Authenticated R2 pointer differs after write',
+                        'Public pointer verification failed': 'Public pointer verification failed',
+                    }.get(str(error))
+                    if message:
+                        raise PrivateGuidance(message) from None
                 raise
             finally:
                 selector.remote, selector.fetch = remote, fetch
@@ -477,26 +495,28 @@ def run(args, webhook=None):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, argument_default=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--release-id')
     mode.add_argument('--dispatch-event', type=Path)
     for name in ('scimap', 'output'):
         parser.add_argument(f'--{name}', required=True)
-    parser.add_argument('--pointer', choices=PRODUCTION.pointers, default=PRODUCTION.pointers[0])
-    for name in ('approved-by', 'reason', 'legacy-run-id', 'publish-request-id', 'expected-manifest-sha256'):
-        parser.add_argument(f'--{name}', default='', type=str.strip)
+    approval_fields = ('approved_by', 'reason', 'legacy_run_id', 'publish_request_id', 'expected_manifest_sha256')
+    parser.add_argument('--pointer', choices=PRODUCTION.pointers)
+    for field in approval_fields:
+        parser.add_argument(f'--{field.replace("_", "-")}', type=str.strip)
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
-    args.target = 'production'
-    if args.dispatch_event:
+    manual_defaults = dict.fromkeys(approval_fields, '') | {'pointer': PRODUCTION.pointers[0], 'apply': False}
+    if hasattr(args, 'dispatch_event'):
+        if manual_defaults.keys() & vars(args).keys():
+            parser.error('--dispatch-event cannot be combined with manual selector inputs')
         # Read dispatch values from the event, not a command line logged by Actions.
         try:
             inputs = json.loads(args.dispatch_event.read_text())['inputs']
             args.target = inputs['target']
             target = resolve_target(args.target)
-            for field in ('release_id', 'pointer', 'approved_by', 'reason', 'legacy_run_id',
-                          'publish_request_id', 'expected_manifest_sha256'):
+            for field in ('release_id', 'pointer', *approval_fields):
                 value = inputs.get(field, '')
                 if not isinstance(value, str):
                     raise ValueError
@@ -508,6 +528,10 @@ def parse_args(argv=None):
             args.apply = inputs.get('dry_run') in ('false', False)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             parser.error('A readable workflow dispatch event with valid selector inputs is required')
+    else:
+        args.target = 'production'
+        for field, default in manual_defaults.items():
+            vars(args).setdefault(field, default)
     return args
 
 

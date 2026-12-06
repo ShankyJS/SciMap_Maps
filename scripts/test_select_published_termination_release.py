@@ -208,11 +208,14 @@ class FakeStore:
     def __call__(self, operation, bucket, *flags, **credentials):
         flags = list(map(str, flags))
         if operation == 'list-objects-v2':
+            self.events.append(('list', bucket, tuple(flags)))
             prefix = flags[flags.index('--prefix') + 1]
             keys = [key for (name, key) in self.objects if name == bucket and key.startswith(prefix)]
             return json.dumps({'Contents': [{'Key': key} for key in keys]})
         if operation == 'get-object':
-            Path(flags[-1]).write_text(self.objects[(bucket, flags[flags.index('--key') + 1])])
+            key = flags[flags.index('--key') + 1]
+            self.events.append(('read', bucket, key))
+            Path(flags[-1]).write_text(self.objects[(bucket, key)])
             return '{}'
         if operation == 'put-object':
             key = flags[flags.index('--key') + 1]
@@ -292,11 +295,15 @@ class SlackPublishRequestTests(unittest.TestCase):
         def handoff(*positional, **keywords):
             return real_handoff(*positional, **{**keywords, 'opener': operations, 'sleep': lambda seconds: None})
 
+        def receipt_for(*args):
+            self.events.append(('receipt',))
+            return self.receipt
+
         out, err = io.StringIO(), io.StringIO()
         with patch.dict(os.environ, env, clear=True), \
              patch.dict(sys.modules, {'select_termination_release': self.selector}), patch.object(sys, 'path', sys.path.copy()), \
              patch.object(selection, 'PublishHandoff', side_effect=handoff), \
-             patch.object(selection, 'receipt_for', return_value=self.receipt), \
+             patch.object(selection, 'receipt_for', side_effect=receipt_for), \
              patch.object(selection, 'aws_s3', side_effect=self.store), \
              patch.object(selection.alerts, 'send', return_value=True) as send, \
              redirect_stdout(out), redirect_stderr(err):
@@ -318,9 +325,13 @@ class SlackPublishRequestTests(unittest.TestCase):
     def test_claim_precedes_the_first_write_and_the_pointer_names_the_request(self):
         message = self.publish()
         self.assertEqual(self.events, [
+            ('receipt',),
+            ('list', 'scimap-data', ('--prefix', 'terminations/', '--delimiter', '/')),
+            ('read', 'scimap-data', 'terminations/website-release.json'),
             ('callback', 'execution', None),
             ('write', 'scimap-data', 'terminations/selections/' + 'f' * 32 + '.json'),
             ('write', 'scimap-data', 'terminations/website-release.json'),
+            ('read', 'scimap-data', 'terminations/website-release.json'),
             ('write', 'scimap-private-inputs', 'records/selections/website-release/9001-1.json'),
             ('callback', 'result', 'selected'),
         ])
@@ -336,15 +347,19 @@ class SlackPublishRequestTests(unittest.TestCase):
         self.assertIn('Website dataset selection verified', message)
         self.assertIn('scimap-operations recorded published', self.output)
 
-    def test_wrong_manifest_is_refused_after_the_claim_and_before_any_write(self):
+    def test_wrong_receipt_hash_is_refused_before_the_claim_or_any_write(self):
         self.receipt.write_text(json.dumps({'release_id': 'release-B', 'status': 'published', 'manifest_sha256': 'b' * 64}))
         message = self.publish(error='does not match the approved manifest')
         self.assertEqual(self.public_writes(), [])
-        self.assertEqual([call.call for call in self.operations.calls], ['execution', 'result'])
-        self.assertEqual(self.outcomes(), ['failed_before_write'])
+        self.assertEqual(self.events, [('receipt',), ('callback', 'result', 'failed_before_write')])
         self.assertIn('needs attention', message)
 
-    def test_refused_stale_or_unauthorized_claims_write_nothing(self):
+    def test_manifest_verification_failure_does_not_claim_or_write(self):
+        with patch.object(self.selector, 'select', side_effect=ValueError('public manifest did not verify')):
+            self.publish(error='public manifest did not verify')
+        self.assertEqual(self.events, [('receipt',), ('callback', 'result', 'failed_before_write')])
+
+    def test_refused_stale_or_unauthorized_claims_do_not_write_public_objects(self):
         for status, body in [(409, {'error': 'execution_refused'}), (409, {'error': 'already_claimed'}),
                              (409, {'error': 'identity_mismatch'}), (409, {'error': 'not_dispatched'}),
                              (401, {'error': 'unauthorized'}), (404, {'error': 'not_found'}),
@@ -378,13 +393,19 @@ class SlackPublishRequestTests(unittest.TestCase):
         self.assertEqual(len([event for event in self.public_writes() if event[2].endswith('website-release.json')]), 1)
         self.assertEqual(self.outcomes(), ['selected'])
 
-    def test_unreachable_operations_service_writes_nothing(self):
+    def test_unreachable_operations_service_does_not_write_public_objects(self):
         self.operations.replies['execution'] = [OSError('network unreachable')]
         self.operations.replies['result'] = [OSError('network unreachable')]
         message = self.publish(error='no response')
         self.assertEqual(self.public_writes(), [])
         self.assertEqual(len(self.operations.calls), 6)
         self.assertIn('needs attention', message)
+        self.assertIn('Do not publish again; reconcile the request with the Worker and pointer and selection-record.json.', self.output)
+
+    def test_unreported_receipt_failure_does_not_point_to_a_missing_record(self):
+        self.receipt.write_text('{}')
+        self.operations.replies['result'] = [OSError('network unreachable')]
+        self.publish(error='does not match the approved manifest')
         self.assertIn('Do not publish again; reconcile the request with the Worker and pointer.', self.output)
         self.assertNotIn('selection-record.json', self.output)
 
@@ -453,11 +474,14 @@ class SlackPublishRequestTests(unittest.TestCase):
             with self.subTest(pointer=pointer), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 selection.parse_args([*base, f'--pointer={pointer}'])
 
+    def test_legacy_slack_dry_run_has_no_worker_callbacks_or_storage_access(self):
+        args = selection.parse_args(['--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}',
+                                     f'--publish-request-id={REQUEST}', f'--expected-manifest-sha256={MANIFEST}'])
+        self.publish(args, error='requires apply')
+        self.assertEqual(self.events, [])
+
     def test_slack_requests_only_apply_the_website_pointer_without_free_text(self):
-        for extra, args in [('dry run', selection.parse_args([
-                                '--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}',
-                                f'--publish-request-id={REQUEST}', f'--expected-manifest-sha256={MANIFEST}'])),
-                            ('latest', self.args('--pointer=latest-validated')),
+        for extra, args in [('latest', self.args('--pointer=latest-validated')),
                             ('legacy', self.args('--legacy-run-id=1234')),
                             ('approver', self.args('--approved-by=U012345')),
                             ('reason', self.args('--reason=free text'))]:
