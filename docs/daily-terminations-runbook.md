@@ -41,7 +41,7 @@ separate `select-termination-release.yml` keeps its own pin and existing AWS
 CLI transport. Neither workflow deploys website code. Review and test each pin
 before updating the workflow that uses it.
 
-Neither pointer moves unless a later selection command succeeds.
+Uploading an immutable release does not itself move either shared pointer.
 The daily workflow only moves `latest-validated.json` after a non-historical
 publish with a durable `published` receipt. It never writes
 `website-release.json`; use the separate manual workflow below.
@@ -116,13 +116,14 @@ those paths.
 5. Set `publish` true only when an immutable upload is intended. A missing or blank R2 secret fails at the fetch step before capture. The Slack alert directs the SciMap operations owner to the GitHub run. If fetch succeeded, the same credentials are present for publication.
 6. Set `historical` true to keep `latest-validated` where it is. `publish` must also be true if the immutable objects should be stored. Historical never selects a pointer.
 
-The daily and selection workflows share `termination-release-publication`, so
-selection cannot race an active publish. GitHub can replace an older pending
-run with a newer one. Dispatch one selection at a time.
+The daily and production selection workflows share
+`termination-release-publication`, so production selection cannot race an
+active daily publish. GitHub can replace an older pending run with a newer
+one. Dispatch one selection at a time.
 
 ## Staging release only
 
-A staging publication stores a new immutable release and does not change the website. Use a manual run with `publish=true` and `historical=true`. The publisher writes under `s3://scimap-data/terminations/releases/<new-release-id>/` and the public URL `https://data.scienceimpacts.org/terminations/releases/<new-release-id>/`. It refuses a non-empty destination. It does not write `latest-validated.json` or `website-release.json`.
+To upload a new immutable release without selecting it, use a manual run with `publish=true` and `historical=true`. The publisher writes under `s3://scimap-data/terminations/releases/<new-release-id>/` and the public URL `https://data.scienceimpacts.org/terminations/releases/<new-release-id>/`. It refuses a non-empty destination. It does not write `latest-validated.json` or `website-release.json`.
 
 Use a new release id on every attempt. The orchestrator generates one. Do not rerun an id that already has objects.
 
@@ -137,6 +138,8 @@ The website selection is unchanged.
 If `retain-upload-record` fails, the release may already exist publicly. The
 daily run fails before moving `latest-validated`. Check private diagnostics and
 private `PutObject` access; don't try to overwrite the immutable release.
+
+To rehearse Slack approval and website selection for an uploaded release, use the separate [isolated staging publication runbook](staging-termination-publish.md).
 
 ## Enable daily Slack review cards
 
@@ -216,8 +219,9 @@ or Slack notification failed. Read the public pointer before retrying.
 
 ### Slack Publish requests
 
-The scimap-operations service starts this same workflow when an authorized
-publisher clicks **Publish** in Slack after every required approval. It sets
+For production Slack Publish, the scimap-operations service starts this same
+workflow when an authorized publisher clicks **Publish** in Slack after every
+required approval. It sets
 `release_id`, `pointer=website-release`, `dry_run=false`,
 `expected_manifest_sha256` and `publish_request_id`, and nothing else. Leave
 the last two empty for manual runs; a run with only one of them is refused
@@ -339,10 +343,10 @@ Add `--publish` only when R2 credentials are intentionally present and a new rel
 ## Acceptance checklist
 
 The private bucket and the approved county object are already in place. Before
-this follow-up's live staging, confirm the private diagnostics access above,
+the live daily workflow drill, confirm the private diagnostics access above,
 the existing `scimap-candidates` secrets and `SCIMAP_RUNTIME_READY=true`, and
 agree a staging window. The requesting captain is the sole test approver for
-that staging rollout; production approvers are unchanged. This follow-up did
+that drill; production approvers are unchanged. This follow-up did
 not run the live checks.
 
 Dry-run now, from this repository:
@@ -356,7 +360,7 @@ That command does not contact R2. It checks the workflow pin and gates, runs the
 Live steps, in order, when the window is open:
 
 1. Manual run with `publish=false` and the secrets present. This is the memory and time check. Confirm the scientific report passed, no upload or selection record exists, and the job finishes inside 180 minutes without running out of disk or memory.
-2. Manual run with `publish=true`, `historical=true`, and a fresh cutoff. This is the staging release. Confirm `upload-record.json` is `published` with `transport` `aws-cli`, `selection-record.json` is absent, and both public pointers are unchanged.
+2. Follow [Staging release only](#staging-release-only) with a fresh cutoff. Verify the upload receipt, absence of a selection record, and unchanged shared pointers.
 3. Forced schema failure: copy an approved snapshot, delete the `spent_at_disruption` column from `nih_v3_terminations.csv`, and run with `--source-snapshot` pointing at that copy, `--publish`, and `--notify`. The run must fail at `science`, alert as above, and leave both pointers unchanged. Do not repair the snapshot in place. Use a new output directory for the corrected rerun.
 4. For the daily workflow drill, do A-B-A on `latest-validated` only, using releases with the same cutoff or applying the manual checks in an isolated staging deployment. Save A, apply B and check its public `release_id`, then apply A and check it again. The selector refuses older cutoffs; do not work around the guard. `website-release.json` stays unchanged for this daily drill. Test the new website button separately, before the frontend switches to the live pointer, or in a team-approved window.
 5. Team sign-off before anyone sets `SCIMAP_DAILY_ENABLED=true`.

@@ -26,8 +26,9 @@ PUBLIC_BUCKET = 'scimap-data'
 POINTERS = ('website-release', 'latest-validated')
 OPERATIONS_URL_ENV = 'SCIMAP_OPERATIONS_URL'
 EXECUTOR_TOKEN_ENV = 'PUBLISH_EXECUTOR_TOKEN'
-# Credentials no child process needs: the AWS CLI and gh only get their own.
-PRIVATE_ENV = ('GH_TOKEN', alerts.WEBHOOK_ENV, EXECUTOR_TOKEN_ENV)
+STAGING_EXECUTOR_TOKEN_ENV = 'STAGING_PUBLISH_EXECUTOR_TOKEN'
+# Strip these from AWS subprocesses; only gh keeps GH_TOKEN.
+PRIVATE_ENV = ('GH_TOKEN', alerts.WEBHOOK_ENV, EXECUTOR_TOKEN_ENV, STAGING_EXECUTOR_TOKEN_ENV)
 REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,80}')
 MANIFEST_SHA256 = re.compile(r'[0-9a-f]{64}')
 # Written into the public pointer instead of Slack user IDs or free text.
@@ -46,11 +47,13 @@ class MissingObject(RuntimeError):
     pass
 
 
-def aws_s3(operation, bucket, *flags):
-    access, secret, endpoint = (os.environ.get(name, '').strip() for name in (
-        'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_ENDPOINT'))
+def aws_s3(operation, bucket, *flags, credential_prefix='R2_', endpoint=None):
+    access, secret = (os.environ.get(credential_prefix + name, '').strip()
+                      for name in ('ACCESS_KEY_ID', 'SECRET_ACCESS_KEY'))
+    endpoint_name = 'R2_ENDPOINT' if endpoint is None else 'an R2 endpoint'
+    endpoint = os.environ.get('R2_ENDPOINT', '').strip() if endpoint is None else endpoint
     if not all((access, secret, endpoint)):
-        raise RuntimeError('R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and R2_ENDPOINT are required')
+        raise RuntimeError(f'{credential_prefix}ACCESS_KEY_ID, {credential_prefix}SECRET_ACCESS_KEY and {endpoint_name} are required')
     env = {name: value for name, value in os.environ.items()
            if not name.startswith(('AWS_', 'R2_', 'RCLONE_')) and name not in PRIVATE_ENV}
     env.update(AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret, AWS_EC2_METADATA_DISABLED='true',
@@ -75,7 +78,7 @@ def receipt_for(release_id, legacy_run_id, scratch):
         if not legacy_run_id:
             raise RuntimeError(f'No durable receipt for {release_id}; supply legacy_run_id for a pre-existing release') from None
         env = {name: value for name, value in os.environ.items()
-               if not name.startswith(('AWS_', 'R2_', 'RCLONE_')) and name not in (alerts.WEBHOOK_ENV, EXECUTOR_TOKEN_ENV)}
+               if not name.startswith(('AWS_', 'R2_', 'RCLONE_')) and name not in PRIVATE_ENV[1:]}
         subprocess.run(['gh', 'run', 'download', legacy_run_id, '--repo', os.environ['GITHUB_REPOSITORY'],
                         '--pattern', f'termination-{legacy_run_id}-*', '--dir', str(scratch / 'legacy')],
                        env=env, check=True)
@@ -154,7 +157,8 @@ class CallbackError(RuntimeError):
 class PublishHandoff:
     """One Slack publish request's execution claim and result report to scimap-operations."""
 
-    def __init__(self, request_id, release_id, manifest_sha256, environ=os.environ, opener=None, sleep=time.sleep):
+    def __init__(self, request_id, release_id, manifest_sha256, environ=os.environ, opener=None, sleep=time.sleep,
+                 *, token_env=EXECUTOR_TOKEN_ENV, log_request=True):
         if not REQUEST_ID.fullmatch(request_id):
             raise ValueError('publish_request_id is not a valid publish request ID')
         if not MANIFEST_SHA256.fullmatch(manifest_sha256):
@@ -163,19 +167,20 @@ class PublishHandoff:
         run_id, attempt = environ.get('GITHUB_RUN_ID', ''), environ.get('GITHUB_RUN_ATTEMPT', '')
         if not re.fullmatch(r'[1-9][0-9]{0,19}', run_id) or not re.fullmatch(r'[1-9][0-9]{0,3}', attempt):
             raise ValueError('A publish request needs the GitHub run ID and attempt')
-        token = environ.get(EXECUTOR_TOKEN_ENV, '').strip()
+        token = environ.get(token_env, '').strip()
         if not re.fullmatch(r'[\x21-\x7e]+', token):
-            raise ValueError(f'A publish request needs {EXECUTOR_TOKEN_ENV}')
+            raise ValueError(f'A publish request needs {token_env}')
         self.base = f'{operations_origin(environ.get(OPERATIONS_URL_ENV, "").strip())}/v1/publish-requests/{request_id}'
         self.request_id, self.release_id, self.manifest_sha256 = request_id, release_id, manifest_sha256
         self.identity = {'releaseId': release_id, 'manifestSha256': manifest_sha256, 'runId': run_id, 'runAttempt': attempt}
         self._token = token
         self._open = opener or build_opener(ProxyHandler({}), RefuseRedirects()).open
         self._sleep = sleep
+        self._log_request = log_request
         self.claim_state = 'unclaimed'
 
     def __repr__(self):
-        return f'PublishHandoff({self.request_id!r})'
+        return f'PublishHandoff({self.request_id!r})' if self._log_request else 'PublishHandoff()'
 
     def post(self, call, body, retry_statuses=()):
         """POST once, repeating only when no response arrived (or a listed status) for this idempotent call."""
@@ -185,9 +190,11 @@ class PublishHandoff:
         for attempt in range(1, CALLBACK_ATTEMPTS + 1):
             try:
                 with self._open(request, timeout=30) as response:
-                    status, raw = response.status, response.read(65537)
+                    status = response.status
+                    raw = response.read(65537) if self._log_request or status == 200 else b''
             except HTTPError as error:
-                status, raw = error.code, (error.read(65537) if error.fp else b'')
+                status = error.code
+                raw = error.read(65537) if self._log_request and error.fp else b''
                 error.close()
             except OSError as error:  # timeouts, refused connections, TLS and DNS failures
                 if attempt == CALLBACK_ATTEMPTS:
@@ -224,7 +231,10 @@ class PublishHandoff:
                 or payload.get('reason', slack_reason(self.request_id)) != slack_reason(self.request_id)):
             raise CallbackError('scimap-operations returned an unexpected grant; nothing was written')
         self.claim_state = 'granted'
-        print(f'scimap-operations granted publish request {self.request_id} to this run attempt')
+        if self._log_request:
+            print(f'scimap-operations granted publish request {self.request_id} to this run attempt')
+        else:
+            print('scimap-operations granted the publish request')
 
     def transport(self, operation, *args):
         """The selector's transport, with the claim placed immediately before its first write."""
@@ -239,10 +249,14 @@ class PublishHandoff:
         # 503 means the service could not read the public pointer back yet; the same report may be repeated.
         code, payload = self.post('result', {**self.identity, 'outcome': outcome}, retry_statuses=(502, 503, 504))
         if code != 200:
-            raise CallbackError(f'scimap-operations did not record the {outcome} result ({self.code(code, payload)})')
+            kind = outcome if self._log_request else 'publish'
+            raise CallbackError(f'scimap-operations did not record the {kind} result ({self.code(code, payload)})')
         state = (payload or {}).get('state')
         state = state if isinstance(state, str) and re.fullmatch(r'[a-z_]{1,32}', state) else 'unknown'
-        print(f'Reported {outcome} for publish request {self.request_id}; scimap-operations recorded {state}')
+        if self._log_request:
+            print(f'Reported {outcome} for publish request {self.request_id}; scimap-operations recorded {state}')
+        else:
+            print('scimap-operations acknowledged the publish result')
         return state
 
 
