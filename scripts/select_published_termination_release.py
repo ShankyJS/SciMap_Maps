@@ -377,7 +377,6 @@ def recorded_status(record, audit):
 
 def run(args, webhook=None):
     target = resolve_target(args.target)
-    args.pointer = args.pointer or target.pointers[0]
     if args.pointer not in target.pointers:
         raise ValueError('Pointer is not allowed for the selector target')
     if not target.manual and not args.publish_request_id:
@@ -431,6 +430,9 @@ def run(args, webhook=None):
                 if args.apply and record.is_file():
                     try:
                         audit = json.loads(record.read_text())
+                    except (OSError, ValueError):
+                        pass
+                    try:
                         with private_guidance(target, f'Could not retain the private audit in {target.audit_bucket}; '
                                                       'check the pointer before treating the publish as failed'):
                             aws_s3('put-object', target.audit_bucket, '--key', key, '--body', record, '--content-type',
@@ -468,19 +470,19 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--release-id')
-    mode.add_argument('--event', type=Path)
+    mode.add_argument('--dispatch-event', type=Path)
     for name in ('scimap', 'output'):
         parser.add_argument(f'--{name}', required=True)
-    parser.add_argument('--pointer', default='')
+    parser.add_argument('--pointer', choices=PRODUCTION.pointers, default=PRODUCTION.pointers[0])
     for name in ('approved-by', 'reason', 'legacy-run-id', 'publish-request-id', 'expected-manifest-sha256'):
         parser.add_argument(f'--{name}', default='', type=str.strip)
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
     args.target = 'production'
-    if args.event:
+    if args.dispatch_event:
         # Read dispatch values from the event, not a command line logged by Actions.
         try:
-            inputs = json.loads(args.event.read_text())['inputs']
+            inputs = json.loads(args.dispatch_event.read_text())['inputs']
             args.target = inputs['target']
             target = resolve_target(args.target)
             for field in ('release_id', 'pointer', 'approved_by', 'reason', 'legacy_run_id',
@@ -490,10 +492,10 @@ def parse_args(argv=None):
                     raise ValueError
                 setattr(args, field, value if field in ('release_id', 'pointer') else value.strip())
             if args.pointer == 'default':
-                args.pointer = ''
+                args.pointer = target.pointers[0]
             if not args.release_id:
                 raise ValueError
-            args.apply = not target.manual or inputs.get('dry_run') in ('false', False)
+            args.apply = inputs.get('dry_run') in ('false', False)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             parser.error('A readable workflow dispatch event with valid selector inputs is required')
     return args

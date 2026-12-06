@@ -27,8 +27,8 @@ WORKER = 'https://scimap-release-approval-staging.scimap.workers.dev'
 
 def dispatch_args(path, scimap, output, release='release-B', request=REQUEST, digest=MANIFEST):
     path.write_text(json.dumps({'inputs': {'target': 'staging', 'release_id': release, 'publish_request_id': request,
-                                          'expected_manifest_sha256': digest, 'pointer': 'default', 'dry_run': 'true'}}))
-    return [f'--event={path}', f'--scimap={scimap}', f'--output={output}']
+                                          'expected_manifest_sha256': digest, 'pointer': 'default', 'dry_run': 'false'}}))
+    return [f'--dispatch-event={path}', f'--scimap={scimap}', f'--output={output}']
 
 
 class TargetBoundaryTests(unittest.TestCase):
@@ -51,7 +51,7 @@ class TargetBoundaryTests(unittest.TestCase):
 
     def test_production_dispatch_keeps_dry_run_default_and_explicit_apply(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
-        cli = [f'--event={event}', '--scimap=website', '--output=out']
+        cli = [f'--dispatch-event={event}', '--scimap=website', '--output=out']
         for inputs, apply in (({}, False), ({'dry_run': 'true'}, False), ({'dry_run': 'false'}, True)):
             event.write_text(json.dumps({'inputs': {'target': 'production', 'release_id': 'release-A', **inputs}}))
             args = staging.parse_args(cli)
@@ -135,7 +135,8 @@ class TargetBoundaryTests(unittest.TestCase):
         with patch.dict(os.environ, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}, clear=True), \
              patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'report'):
             inputs = json.loads(event.read_text())['inputs']
-            for overrides in ({'pointer': 'website-release'}, {'pointer': 'latest-validated'}, {'legacy_run_id': '1'},
+            for overrides in ({'pointer': 'website-release'}, {'pointer': 'latest-validated'}, {'pointer': ''},
+                              {'dry_run': 'true'}, {'dry_run': True}, {'legacy_run_id': '1'},
                               {'publish_request_id': ''}, {'expected_manifest_sha256': ''}):
                 event.write_text(json.dumps({'inputs': inputs | overrides}))
                 with self.subTest(overrides=overrides), self.assertRaises(ValueError):

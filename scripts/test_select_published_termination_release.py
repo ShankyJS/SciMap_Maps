@@ -430,6 +430,29 @@ class SlackPublishRequestTests(unittest.TestCase):
             record.write_text(text)
             self.assertEqual(selection.recorded_status(record, None), status)
 
+    def test_a_truncated_selection_record_is_still_retained_and_reported_unconfirmed(self):
+        select = self.selector.select
+
+        def interrupted(args):
+            select(args)
+            args.record.write_text('{"status": "write_started"')
+            raise RuntimeError('interrupted after the pointer write')
+
+        self.selector.select = interrupted
+        self.publish(error='interrupted after the pointer write')
+        self.assertIn(('write', 'scimap-private-inputs', 'records/selections/website-release/9001-1.json'), self.events)
+        self.assertEqual(self.store.objects[('scimap-private-inputs', 'records/selections/website-release/9001-1.json')],
+                         '{"status": "write_started"')
+        self.assertEqual(self.outcomes(), ['unconfirmed'])
+
+    def test_manual_cli_pointer_and_abbreviations_match_the_original_interface(self):
+        base = ['--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}']
+        self.assertEqual(selection.parse_args(base).pointer, 'website-release')
+        self.assertEqual(selection.parse_args([*base, f'--e={MANIFEST}']).expected_manifest_sha256, MANIFEST)
+        for pointer in ('', 'staging-release', 'default'):
+            with self.subTest(pointer=pointer), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                selection.parse_args([*base, f'--pointer={pointer}'])
+
     def test_slack_requests_only_apply_the_website_pointer_without_free_text(self):
         for extra, args in [('dry run', selection.parse_args([
                                 '--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}',

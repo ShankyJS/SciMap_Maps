@@ -29,7 +29,7 @@ on:
         description: Reason for this selection (required for website-release)
         type: string
       dry_run:
-        description: Production only — show the proposed selection without writing to R2
+        description: Show the proposed selection without writing to R2 (a Slack publish request must send false)
         type: boolean
         default: true
       legacy_run_id:
@@ -111,7 +111,7 @@ jobs:
           unset R2_SELECTOR_ACCESS R2_SELECTOR_SECRET R2_RECEIPT_ACCESS R2_RECEIPT_SECRET SELECTOR_EXECUTOR_TOKEN
           python scripts/select_published_termination_release.py \
             --scimap ../website --output "$RUNNER_TEMP/termination-selection" \
-            --event "$GITHUB_EVENT_PATH"
+            --dispatch-event "$GITHUB_EVENT_PATH"
       - name: Retain selection audit record, including unconfirmed writes
         if: always() && needs.configure.outputs.public_audit == 'true' && !inputs.dry_run
         uses: actions/upload-artifact@v4
