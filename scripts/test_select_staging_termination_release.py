@@ -133,8 +133,7 @@ class PinnedSelectorTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def exercise(self, release='release-B', *, attempt=1, grant=True, receipt_failure=None, writer_failure=None,
-                 readback_ok=True, authenticated_readback_ok=True, audit_failure=False,
-                 results=((200, {'state': 'published'}),), error=None):
+                 stale_readback=None, audit_failure=False, results=((200, {'state': 'published'}),), error=None):
         events = []
         previous = self.store[KEY]
         upload = self.receipts[release]
@@ -144,6 +143,16 @@ class PinnedSelectorTests(unittest.TestCase):
             'authorized': True, 'request': {'id': request_id, 'releaseId': release, 'manifestSha256': digest},
         }) if grant else (409, {'error': 'private_worker_code'})], result=results)
         final_key = f'records/selections/staging-release/9001-{attempt}.json'
+
+        def read_pointer(boundary):
+            current = self.store[KEY]
+            if boundary == stale_readback:
+                pointer = json.loads(current)
+                prior = json.loads(previous)
+                self.assertEqual(pointer['release_id'], prior['release_id'])
+                self.assertNotEqual(pointer['reason'], prior['reason'])
+                return json.dumps(pointer | {'reason': prior['reason']}).encode()
+            return current
 
         def aws(command, *, env, **kwargs):
             operation, bucket = command[2], command[4]
@@ -180,9 +189,9 @@ class PinnedSelectorTests(unittest.TestCase):
                 if operation == 'get-object':
                     self.assertEqual(flags[:2], ['--key', KEY])
                     self.assertEqual(len(flags), 3)
-                    stale = not authenticated_readback_ok and ('write', key) in events
+                    body = read_pointer('authenticated') if ('write', key) in events else previous
                     events.append(('read', key))
-                    Path(flags[-1]).write_bytes(previous if stale else self.store[key])
+                    Path(flags[-1]).write_bytes(body)
                 else:
                     self.assertEqual(operation, 'put-object')
                     self.assertEqual(flags[2], '--body')
@@ -205,7 +214,7 @@ class PinnedSelectorTests(unittest.TestCase):
         def readback(request, timeout):
             self.assertRegex(request.full_url, re.escape(PUBLIC_URL) + r'\?verify=[0-9a-f]{32}$')
             events.append(('public',))
-            return FakeResponse(200, self.store[KEY] if readback_ok else b'{}')
+            return FakeResponse(200, read_pointer('public'))
 
         stdout, stderr = io.StringIO(), io.StringIO()
         args = staging.parse_args(dispatch_args(self.root / 'event.json', self.checkout, self.root / str(attempt),
@@ -295,27 +304,29 @@ class PinnedSelectorTests(unittest.TestCase):
         self.assertNotIn('selection record', stderr)
         self.assertEqual(self.store, {KEY: json.dumps(self.initial).encode()})
 
-    def test_readback_disagreement_reports_unconfirmed_without_a_second_put(self):
-        events, _ = self.exercise(readback_ok=False, error='Public pointer verification failed')
-        self.assertEqual(events.count(('write', KEY)), 1)
-        self.assertEqual(events[-1], ('callback', 'result', 'unconfirmed'))
-        record = json.loads(self.store['records/selections/staging-release/9001-1.json'])
-        self.assertEqual(record['status'], 'unconfirmed')
-
-    def test_stale_authenticated_readback_reports_unconfirmed_even_with_correct_public_bytes(self):
-        events, _ = self.exercise(authenticated_readback_ok=False, error='Object-store pointer differs after write')
-        self.assertEqual(events.count(('write', KEY)), 1)
-        self.assertIn(('read', KEY), events[events.index(('write', KEY)) + 1:])
-        self.assertEqual(events[-1], ('callback', 'result', 'unconfirmed'))
-        record = json.loads(self.store['records/selections/staging-release/9001-1.json'])
-        self.assertEqual(record['status'], 'unconfirmed')
-        self.assertEqual(json.loads(self.store[KEY])['release_id'], 'release-B')
+    def test_same_release_with_stale_request_reason_is_unconfirmed_at_either_readback(self):
+        self.exercise()
+        for attempt, (boundary, error) in enumerate((
+            ('authenticated', 'Object-store pointer differs after write'),
+            ('public', 'Public pointer verification failed'),
+        ), 2):
+            with self.subTest(boundary=boundary):
+                events, _ = self.exercise(attempt=attempt, stale_readback=boundary, error=error)
+                self.assertEqual(events.count(('write', KEY)), 1)
+                after_put = events[events.index(('write', KEY)) + 1:]
+                key = f'records/selections/staging-release/9001-{attempt}.json'
+                public = [('public',)] if boundary == 'public' else []
+                self.assertEqual(after_put, [('read', KEY), *public, ('write', key),
+                                             ('callback', 'result', 'unconfirmed')])
+                self.assertEqual(json.loads(self.store[key])['status'], 'unconfirmed')
 
     def test_audit_failure_does_not_replace_readback_failure(self):
-        events, stderr = self.exercise(readback_ok=False, audit_failure=True, error='Public pointer verification failed')
+        self.exercise()
+        events, stderr = self.exercise(attempt=2, stale_readback='public', audit_failure=True,
+                                       error='Public pointer verification failed')
         self.assertIn('::warning::Could not retain the private staging audit', stderr)
         self.assertEqual(events.count(('write', KEY)), 1)
-        self.assertEqual(events[-2:], [('write', 'records/selections/staging-release/9001-1.json'),
+        self.assertEqual(events[-2:], [('write', 'records/selections/staging-release/9001-2.json'),
                                        ('callback', 'result', 'unconfirmed')])
 
     def test_audit_failure_alone_fails_but_reports_the_verified_selection(self):
