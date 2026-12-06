@@ -26,8 +26,8 @@ PUBLIC_BUCKET = 'scimap-data'
 POINTERS = ('website-release', 'latest-validated')
 OPERATIONS_URL_ENV = 'SCIMAP_OPERATIONS_URL'
 EXECUTOR_TOKEN_ENV = 'PUBLISH_EXECUTOR_TOKEN'
-# Credentials no child process needs: the AWS CLI and gh only get their own.
 STAGING_EXECUTOR_TOKEN_ENV = 'STAGING_PUBLISH_EXECUTOR_TOKEN'
+# Strip these from AWS subprocesses; only gh keeps GH_TOKEN.
 PRIVATE_ENV = ('GH_TOKEN', alerts.WEBHOOK_ENV, EXECUTOR_TOKEN_ENV, STAGING_EXECUTOR_TOKEN_ENV)
 REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,80}')
 MANIFEST_SHA256 = re.compile(r'[0-9a-f]{64}')

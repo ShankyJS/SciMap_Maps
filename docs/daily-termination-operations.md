@@ -86,10 +86,10 @@ Before setting either readiness/enablement flag:
    unmatched-location and retention rules, and agree the proposed schedule.
 2. Run the first manual hosted workflow with `publish` false. Review scientific and geometry warnings, and confirm memory and time fit.
 3. Demonstrate a builder failure, stage-specific alert and corrected rerun.
-4. Publish a staging candidate and verify its upload/selection records. Latest
-   selection is separate from website approval. Historical replay must skip latest.
-5. Review website selection/rollback operations in the paired website repository;
-   demonstrate A→B→A in staging before production cutover.
+4. Verify an [upload-only release](daily-terminations-runbook.md#staging-release-only).
+   Latest selection is separate from website approval.
+5. Review website selection/rollback operations in the paired website repository,
+   and complete the [isolated Slack publication rehearsal](staging-termination-publish.md#live-rehearsal-checkpoints-pending) before production cutover.
 6. Enable the daily flag only after acceptance and observe successful scheduled runs.
 
 An upload/pointer timeout is uncertain. Inspect saved records and current objects
