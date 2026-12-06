@@ -477,7 +477,7 @@ class SlackPublishRequestTests(unittest.TestCase):
     def test_legacy_slack_dry_run_has_no_worker_callbacks_or_storage_access(self):
         args = selection.parse_args(['--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}',
                                      f'--publish-request-id={REQUEST}', f'--expected-manifest-sha256={MANIFEST}'])
-        self.publish(args, error='requires apply')
+        self.publish(args, error='dry_run=false')
         self.assertEqual(self.events, [])
 
     def test_slack_requests_only_apply_the_website_pointer_without_free_text(self):

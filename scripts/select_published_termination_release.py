@@ -105,6 +105,10 @@ class PrivateGuidance(RuntimeError):
     """A failure message that names only public settings, safe to print for a private target."""
 
 
+class PreflightGuidance(RuntimeError):
+    """A fixed message for a failure before any Worker call. It needs no reconciliation."""
+
+
 @contextmanager
 def private_guidance(target, message):
     try:
@@ -266,7 +270,7 @@ class PublishHandoff:
             raise ValueError('A publish request needs the GitHub run ID and attempt')
         token = environ.get(target.executor_token, '').strip()
         if not re.fullmatch(r'[\x21-\x7e]+', token):
-            raise ValueError(f'A publish request needs {target.executor_token}')
+            raise PreflightGuidance(f'A publish request needs {target.executor_token}')
         origin = operations_origin(target.operations_origin or environ.get(OPERATIONS_URL_ENV, '').strip())
         self.base = f'{origin}/v1/publish-requests/{request_id}'
         self.request_id, self.release_id, self.manifest_sha256 = request_id, release_id, manifest_sha256
@@ -356,7 +360,7 @@ def slack_request(args, target, environ=os.environ):
     """Validate a Slack publish request's run. Returns None for every manual run."""
     if args.publish_request_id:
         if not args.apply:
-            raise ValueError('A Slack publish request requires apply; dry runs do not contact the Worker')
+            raise PreflightGuidance('A Slack publish request requires dry_run=false; a dry run does not contact the Worker')
         return PublishHandoff(args.publish_request_id, args.release_id, args.expected_manifest_sha256, environ, target=target)
     if args.expected_manifest_sha256:
         raise ValueError('expected_manifest_sha256 is only for a Slack publish request; leave it empty for manual runs')
@@ -545,6 +549,8 @@ def main():
     try:
         run(args, None if target.private_audit else alerts.webhook_from_env())
     except (Exception, KeyboardInterrupt) as error:
+        if isinstance(error, PreflightGuidance):
+            raise SystemExit(str(error)) from None
         if not target.private_audit:
             raise
         # The runner is public; exception details can contain private receipts or pointer data.

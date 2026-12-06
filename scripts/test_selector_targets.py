@@ -168,7 +168,8 @@ class TargetBoundaryTests(unittest.TestCase):
             for target in ('staging', 'production'):
                 for dry_run in ({}, *({'dry_run': value} for value in ('true', True, 0, 0.0, '0', 'false ', None))):
                     event.write_text(json.dumps({'inputs': inputs | {'target': target} | dry_run}))
-                    with self.subTest(target=target, dry_run=dry_run), self.assertRaisesRegex(ValueError, 'requires apply'):
+                    with self.subTest(target=target, dry_run=dry_run), self.assertRaisesRegex(
+                            staging.PreflightGuidance, 'dry_run=false'):
                         staging.run(staging.parse_args(cli))
             aws.assert_not_called()
             post.assert_not_called()
@@ -218,8 +219,30 @@ class TargetBoundaryTests(unittest.TestCase):
         args = staging.parse_args(dispatch_args(event, 'website', 'out'))
         for token in ('', 'two words'):
             with self.subTest(token=token), patch.dict(os.environ, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': token}, clear=True):
-                with self.assertRaisesRegex(ValueError, r'needs STAGING_PUBLISH_EXECUTOR_TOKEN$'):
+                with self.assertRaisesRegex(staging.PreflightGuidance, r'needs STAGING_PUBLISH_EXECUTOR_TOKEN$'):
                     staging.run(args)
+
+    def test_preflight_messages_reach_the_job_without_reconciliation(self):
+        event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
+        cli = dispatch_args(event, 'website', 'out')
+        inputs = json.loads(event.read_text())['inputs']
+        cases = (
+            ({'dry_run': 'true'}, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}, 'dry_run=false'),
+            ({'dry_run': 'false'}, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': ''}, 'STAGING_PUBLISH_EXECUTOR_TOKEN'),
+        )
+        for overrides, env, expected in cases:
+            event.write_text(json.dumps({'inputs': inputs | overrides}))
+            with self.subTest(expected=expected), patch.object(sys, 'argv', ['selector', *cli]), \
+                 patch.object(staging.alerts, 'raise_on_sigterm'), patch.dict(os.environ, env, clear=True), \
+                 patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'post') as post:
+                with self.assertRaises(SystemExit) as error:
+                    staging.main()
+                message = str(error.exception)
+                self.assertIn(expected, message)
+                self.assertNotIn('Reconcile', message)
+                self.assertNotIn('Private publish failed', message)
+                aws.assert_not_called()
+                post.assert_not_called()
 
 
 @unittest.skipUnless(os.environ.get('TERMINATION_SELECTOR_CHECKOUT'), 'requires the pinned website checkout')
