@@ -235,10 +235,10 @@ With a `publish_request_id`, the run refuses unless it applies
 durable receipt's `manifest_sha256` equals `expected_manifest_sha256`. The
 public pointer records `approved_by: SCIMaP Slack approval` and
 `reason: scimap-operations publish request <id>`, never Slack user IDs or free
-text. Immediately before its first write the run asks
+text. Before it reads the receipt or any pointer the run asks
 `<SCIMAP_OPERATIONS_URL>/v1/publish-requests/<id>/execution` for permission.
 That service rechecks the approvals and publisher and grants one run attempt.
-Anything but an exact grant stops the run with nothing written. After the
+Anything but an exact grant stops the run with nothing read or written. After the
 selector finishes or fails, the run reports `selected`,
 `failed_before_write` or `unconfirmed` to `/result`, and the service reads
 the public pointer itself before it records the request as published. The

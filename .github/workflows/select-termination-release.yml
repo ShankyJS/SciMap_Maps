@@ -91,7 +91,6 @@ jobs:
         working-directory: analysis
         shell: bash
         env:
-          SELECTOR_TARGET: ${{ inputs.target }}
           SCIMAP_OPERATIONS_URL: ${{ vars.SCIMAP_OPERATIONS_URL }}
           GH_TOKEN: ${{ needs.configure.outputs.public_audit == 'true' && github.token || '' }}
           SCIMAP_ALERT_WEBHOOK_URL: ${{ needs.configure.outputs.public_audit == 'true' && secrets.SCIMAP_ALERT_WEBHOOK_URL || '' }}
@@ -112,7 +111,7 @@ jobs:
           unset R2_SELECTOR_ACCESS R2_SELECTOR_SECRET R2_RECEIPT_ACCESS R2_RECEIPT_SECRET SELECTOR_EXECUTOR_TOKEN
           python scripts/select_published_termination_release.py \
             --scimap ../website --output "$RUNNER_TEMP/termination-selection" \
-            --target "$SELECTOR_TARGET" --event "$GITHUB_EVENT_PATH"
+            --event "$GITHUB_EVENT_PATH"
       - name: Retain selection audit record, including unconfirmed writes
         if: always() && needs.configure.outputs.public_audit == 'true' && !inputs.dry_run
         uses: actions/upload-artifact@v4

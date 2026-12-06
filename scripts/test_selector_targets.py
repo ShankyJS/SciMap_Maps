@@ -53,20 +53,29 @@ class TargetBoundaryTests(unittest.TestCase):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
         cli = [f'--event={event}', '--scimap=website', '--output=out']
         for inputs, apply in (({}, False), ({'dry_run': 'true'}, False), ({'dry_run': 'false'}, True)):
-            event.write_text(json.dumps({'inputs': {'release_id': 'release-A', **inputs}}))
+            event.write_text(json.dumps({'inputs': {'target': 'production', 'release_id': 'release-A', **inputs}}))
             args = staging.parse_args(cli)
             self.assertEqual(args.target, 'production')
             self.assertEqual(args.apply, apply)
+        for inputs in ({'release_id': 'release-A'}, {'target': 'typo', 'release_id': 'release-A'}):
+            event.write_text(json.dumps({'inputs': inputs}))
+            with self.subTest(inputs=inputs), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                staging.parse_args(cli)
+
+    def test_staging_runs_only_from_a_dispatch_event(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            staging.parse_args([*cli, '--target=staging'])
+            staging.parse_args(['--target=staging', '--release-id=release-B', '--scimap=website', '--output=out'])
+        args = staging.parse_args(['--release-id=release-B', '--scimap=website', '--output=out'])
+        self.assertEqual(args.target, 'production')
 
     def test_private_cli_errors_do_not_expose_a_receipt_or_pointer(self):
-        with patch.object(sys, 'argv', ['selector', '--target=staging', '--release-id=release-B', '--scimap=website', '--output=out']), \
+        event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
+        with patch.object(sys, 'argv', ['selector', *dispatch_args(event, 'website', 'out')]), \
              patch.object(staging.alerts, 'raise_on_sigterm'), patch.object(staging, 'run', side_effect=ValueError('private detail')):
             with self.assertRaises(SystemExit) as error:
                 staging.main()
             self.assertNotIn('private detail', str(error.exception))
-            self.assertIn('Reconcile the Worker result', str(error.exception))
+            self.assertIn('Reconcile the request with the Worker and pointer', str(error.exception))
 
     def test_production_and_shared_targets_are_rejected_before_s3(self):
         with patch.object(staging, 'aws_s3') as aws:
@@ -301,7 +310,7 @@ class PinnedSelectorTests(unittest.TestCase):
                 history_key = events[4][1]
                 final_key = f'records/selections/staging-release/9001-{attempt}.json'
                 self.assertRegex(history_key, r'^terminations/selections/[0-9a-f]{32}\.json$')
-                self.assertEqual(events, [('receipt',), ('manifest',), ('read', KEY), ('callback', 'execution', None),
+                self.assertEqual(events, [('callback', 'execution', None), ('receipt',), ('manifest',), ('read', KEY),
                                           ('write', history_key), ('write', KEY), ('read', KEY), ('public',),
                                           ('write', final_key), ('callback', 'result', 'selected')])
                 history = json.loads(self.store[history_key])
@@ -324,7 +333,8 @@ class PinnedSelectorTests(unittest.TestCase):
             with self.subTest(failure=failure):
                 events, _ = self.exercise(attempt=attempt, receipt_failure=failure, error=error)
                 manifest = [('manifest',)] if failure in ('samples', 'manifest bytes') else []
-                self.assertEqual(events, [('receipt',), *manifest, ('callback', 'result', 'failed_before_write')])
+                self.assertEqual(events, [('callback', 'execution', None), ('receipt',), *manifest,
+                                          ('callback', 'result', 'failed_before_write')])
                 self.assertEqual(json.loads(self.store[KEY]), self.initial)
 
     def test_writer_failures_name_selection_storage_not_the_receipt(self):
@@ -332,15 +342,16 @@ class PinnedSelectorTests(unittest.TestCase):
             with self.subTest(operation=operation):
                 events, _ = self.exercise(attempt=attempt, writer_failure=operation,
                                           error=f'^R2 {operation} on scimap-staging-selection failed')
-                self.assertEqual(events, [('receipt',), ('manifest',), ('storage failure', operation),
+                self.assertEqual(events, [('callback', 'execution', None), ('receipt',), ('manifest',), ('storage failure', operation),
                                           ('callback', 'result', 'failed_before_write')])
                 self.assertEqual(json.loads(self.store[KEY]), self.initial)
 
-    def test_refused_claim_writes_no_pointer_or_audit(self):
-        events, _ = self.exercise(grant=False, results=[(409, {'error': 'private_worker_code'})], error='refused')
-        self.assertEqual(events, [('receipt',), ('manifest',), ('read', KEY),
-                                  ('callback', 'execution', None), ('callback', 'result', 'failed_before_write')])
+    def test_refused_claim_reads_no_private_storage_and_writes_nothing(self):
+        events, stderr = self.exercise(grant=False, results=[(409, {'error': 'private_worker_code'})], error='refused')
+        self.assertEqual(events, [('callback', 'execution', None), ('callback', 'result', 'failed_before_write')])
         self.assertEqual(json.loads(self.store[KEY]), self.initial)
+        self.assertIn('reconcile the request with the Worker and pointer', stderr)
+        self.assertNotIn('selection record', stderr)
 
     def test_lost_pointer_put_response_is_not_retried(self):
         events, _ = self.exercise(lost_put_response=True, error='Connection reset')

@@ -336,11 +336,11 @@ class SlackPublishRequestTests(unittest.TestCase):
         self.assertIn('Website dataset selection verified', message)
         self.assertIn('scimap-operations recorded published', self.output)
 
-    def test_wrong_manifest_is_refused_before_any_claim_or_write(self):
+    def test_wrong_manifest_is_refused_after_the_claim_and_before_any_write(self):
         self.receipt.write_text(json.dumps({'release_id': 'release-B', 'status': 'published', 'manifest_sha256': 'b' * 64}))
         message = self.publish(error='does not match the approved manifest')
         self.assertEqual(self.public_writes(), [])
-        self.assertEqual([call.call for call in self.operations.calls], ['result'])
+        self.assertEqual([call.call for call in self.operations.calls], ['execution', 'result'])
         self.assertEqual(self.outcomes(), ['failed_before_write'])
         self.assertIn('needs attention', message)
 

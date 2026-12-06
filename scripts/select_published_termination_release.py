@@ -3,7 +3,7 @@
 
 With --publish-request-id the run carries out one Slack publish request from the
 scimap-operations service: it selects only the exact approved manifest, asks that
-service for permission immediately before its first write, and reports the outcome.
+service for permission before it reads any private receipt or pointer, and reports the outcome.
 """
 import argparse
 from contextlib import nullcontext, redirect_stdout
@@ -146,7 +146,7 @@ def receipt_for(release_id, legacy_run_id, scratch, target=PRODUCTION):
     return path
 
 
-def selector_transport(operation, *args, target=PRODUCTION, claim=None):
+def selector_transport(operation, *args, target=PRODUCTION):
     """Translate only the pinned selector's allowed operations for this bucket."""
     remote = f'r2:{target.bucket}/'
     keys = {f'terminations/{pointer}.json' for pointer in target.pointers}
@@ -169,8 +169,6 @@ def selector_transport(operation, *args, target=PRODUCTION, claim=None):
             flags = ('--cache-control', 'no-cache')
         else:
             raise ValueError('Unexpected selector write')
-        if claim:
-            claim()
         # Never retry a pointer PUT whose result may be uncertain.
         return storage('put-object', target.bucket, '--key', key, '--body', source, '--content-type', 'application/json', *flags)
     raise ValueError(f'Unexpected selector operation: {operation}')
@@ -372,6 +370,8 @@ def run(args, webhook=None):
         sys.path.insert(0, str(Path(args.scimap).resolve() / 'scripts'))
         import select_termination_release as selector
 
+        if handoff:
+            handoff.claim()
         with tempfile.TemporaryDirectory() as tmp:
             receipt = receipt_for(args.release_id, args.legacy_run_id, Path(tmp), target)
             if handoff and json.loads(receipt.read_text()).get('manifest_sha256') != handoff.manifest_sha256:
@@ -380,7 +380,7 @@ def run(args, webhook=None):
                 record.parent.mkdir(parents=True, exist_ok=False)
                 key = f"records/selections/{args.pointer}/{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}.json"
             remote, fetch = selector.remote, selector.fetch
-            selector.remote = partial(selector_transport, target=target, claim=handoff.claim if handoff else None)
+            selector.remote = partial(selector_transport, target=target)
             selector.fetch = partial(selector_fetch, fetch, target, args.release_id, args.pointer)
             try:
                 # The pinned CLI enumerates only its original pointers; the validated target supplies the namespace.
@@ -393,7 +393,7 @@ def run(args, webhook=None):
                 raise
             finally:
                 selector.remote, selector.fetch = remote, fetch
-                if args.apply and record.is_file() and (not handoff or handoff.claim_state == 'granted'):
+                if args.apply and record.is_file():
                     try:
                         audit = json.loads(record.read_text())
                         aws_s3('put-object', target.audit_bucket, '--key', key, '--body', record, '--content-type',
@@ -416,8 +416,8 @@ def run(args, webhook=None):
             except Exception as error:  # keep the run's own failure; never retry the selection itself
                 unreported = error
                 detail = str(error) if not target.private_audit or isinstance(error, CallbackError) else type(error).__name__
-                print(f'::error::{detail}. Do not publish again; reconcile the request from the selection record.',
-                      file=sys.stderr)
+                source = 'with the Worker and pointer' if target.private_audit else 'from the selection record'
+                print(f'::error::{detail}. Do not publish again; reconcile the request {source}.', file=sys.stderr)
         sent = not webhook or alerts.send(webhook, notifications.selection_message(
             args.release_id, args.pointer, apply=args.apply, failed=failed or unreported is not None, audit=audit))
         if unreported and not failed:
@@ -433,21 +433,18 @@ def parse_args(argv=None):
     mode.add_argument('--event', type=Path)
     for name in ('scimap', 'output'):
         parser.add_argument(f'--{name}', required=True)
-    parser.add_argument('--target', choices=TARGETS)
     parser.add_argument('--pointer', default='')
     for name in ('approved-by', 'reason', 'legacy-run-id', 'publish-request-id', 'expected-manifest-sha256'):
         parser.add_argument(f'--{name}', default='', type=str.strip)
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
+    args.target = 'production'
     if args.event:
         # Read dispatch values from the event, not a command line logged by Actions.
         try:
             inputs = json.loads(args.event.read_text())['inputs']
-            name = inputs.get('target', 'production')
-            target = resolve_target(name)
-            if args.target and args.target != name:
-                raise ValueError
-            args.target = name
+            args.target = inputs['target']
+            target = resolve_target(args.target)
             for field in ('release_id', 'pointer', 'approved_by', 'reason', 'legacy_run_id',
                           'publish_request_id', 'expected_manifest_sha256'):
                 value = inputs.get(field, '')
@@ -461,7 +458,6 @@ def parse_args(argv=None):
             args.apply = not target.manual or inputs.get('dry_run') in ('false', False)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             parser.error('A readable workflow dispatch event with valid selector inputs is required')
-    args.target = args.target or 'production'
     return args
 
 
@@ -475,7 +471,7 @@ def main():
         if not target.private_audit:
             raise
         # The runner is public; exception details can contain private receipts or pointer data.
-        raise SystemExit('Private publish failed. Reconcile the Worker result and private R2 audit before retrying.') from None
+        raise SystemExit('Private publish failed. Reconcile the request with the Worker and pointer before retrying.') from None
 
 
 if __name__ == '__main__':
