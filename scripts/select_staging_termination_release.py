@@ -86,7 +86,7 @@ def run(args):
         OPERATIONS_URL_ENV: OPERATIONS_ORIGIN,
         **{name: os.environ.get(name, '') for name in (
             STAGING_EXECUTOR_TOKEN_ENV, 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT')},
-    }, token_env=STAGING_EXECUTOR_TOKEN_ENV)
+    }, token_env=STAGING_EXECUTOR_TOKEN_ENV, log_request=False)
     record = Path(args.output) / 'selection-record.json'
     status = None
     failed = False
@@ -116,12 +116,21 @@ def run(args):
                     selector.select(argparse.Namespace(upload_record=receipt, pointer=POINTER, remote=REMOTE,
                                                        apply=True, historical=False, approved_by=SLACK_APPROVED_BY,
                                                        reason=slack_reason(args.publish_request_id), record=record))
+            except BaseException:
+                failed = True
+                raise
             finally:
                 status = recorded_status(record, None)
                 if record.is_file():
                     run_id, attempt = handoff.identity['runId'], handoff.identity['runAttempt']
-                    staging_s3('put-object', '--key', f'records/selections/{POINTER}/{run_id}-{attempt}.json',
-                               '--body', record, '--content-type', 'application/json', '--if-none-match', '*')
+                    try:
+                        staging_s3('put-object', '--key', f'records/selections/{POINTER}/{run_id}-{attempt}.json',
+                                   '--body', record, '--content-type', 'application/json', '--if-none-match', '*')
+                    except RuntimeError as error:
+                        message = f'Could not retain the private staging audit: {error}'
+                        if not failed:
+                            raise RuntimeError(message) from None
+                        print(f'::warning::{message}', file=sys.stderr)
     except BaseException:
         failed = True
         raise
@@ -129,7 +138,7 @@ def run(args):
         try:
             state = handoff.report(status)
             if not failed and state != 'published':
-                raise RuntimeError(f'Staging publish was not confirmed by scimap-operations ({state})')
+                raise RuntimeError('Staging publish was not confirmed by scimap-operations')
         except Exception as error:
             print(f'::error::{error}. Do not publish again; reconcile the request with the staging Worker and pointer.',
                   file=sys.stderr)
@@ -139,9 +148,18 @@ def run(args):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    for name in ('release-id', 'scimap', 'output', 'publish-request-id', 'expected-manifest-sha256'):
+    parser.add_argument('--event', type=Path, required=True)
+    for name in ('scimap', 'output'):
         parser.add_argument(f'--{name}', required=True)
-    return parser.parse_args(argv)
+    options = parser.parse_args(argv)
+    try:
+        inputs = json.loads(options.event.read_text())['inputs']
+        fields = {name: inputs[name] for name in ('release_id', 'publish_request_id', 'expected_manifest_sha256')}
+    except (OSError, ValueError, KeyError, TypeError):
+        parser.error('A readable workflow dispatch event with staging publish inputs is required')
+    if not all(isinstance(value, str) and value for value in fields.values()):
+        parser.error('Staging publish inputs must be nonempty strings')
+    return argparse.Namespace(scimap=options.scimap, output=options.output, **fields)
 
 
 if __name__ == '__main__':

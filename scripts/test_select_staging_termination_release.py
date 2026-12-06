@@ -25,6 +25,12 @@ PUBLIC_RELEASES = 'https://data.scienceimpacts.org/terminations/releases'
 WORKER = 'https://scimap-release-approval-staging.scimap.workers.dev'
 
 
+def dispatch_args(path, scimap, output, release='release-B', request=REQUEST, digest=MANIFEST):
+    path.write_text(json.dumps({'inputs': {'release_id': release, 'publish_request_id': request,
+                                          'expected_manifest_sha256': digest}}))
+    return [f'--event={path}', f'--scimap={scimap}', f'--output={output}']
+
+
 class StagingBoundaryTests(unittest.TestCase):
     def test_production_and_shared_targets_are_rejected_before_s3(self):
         with patch.object(staging, 'aws_s3') as aws:
@@ -74,18 +80,24 @@ class StagingBoundaryTests(unittest.TestCase):
             fetch.assert_not_called()
 
     def test_dispatch_cannot_supply_a_pointer_or_bypass_approval(self):
-        mandatory = ['--release-id=release-B', '--scimap=website', '--output=out',
-                     f'--publish-request-id={REQUEST}', f'--expected-manifest-sha256={MANIFEST}']
-        with contextlib.redirect_stderr(io.StringIO()):
+        event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
+        mandatory = dispatch_args(event, 'website', 'out')
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
             for extra in ('--pointer=website-release', '--pointer=latest-validated', '--legacy-run-id=1', '--apply'):
                 with self.subTest(extra=extra), self.assertRaises(SystemExit):
                     staging.parse_args([*mandatory, extra])
             with self.assertRaises(SystemExit):
-                staging.parse_args(mandatory[:-1])
+                staging.parse_args(mandatory[1:])
+            event.write_text(json.dumps({'inputs': {'release_id': 'private-release', 'publish_request_id': REQUEST}}))
+            with self.assertRaises(SystemExit):
+                staging.parse_args(mandatory)
+        self.assertNotIn('private-release', stderr.getvalue())
+        self.assertNotIn(REQUEST, stderr.getvalue())
 
     def test_missing_or_invalid_token_names_staging_setting(self):
-        args = staging.parse_args(['--release-id=release-B', '--scimap=website', '--output=out',
-                                   f'--publish-request-id={REQUEST}', f'--expected-manifest-sha256={MANIFEST}'])
+        event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
+        args = staging.parse_args(dispatch_args(event, 'website', 'out'))
         for token in ('', 'two words'):
             with self.subTest(token=token), patch.dict(os.environ, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': token}, clear=True):
                 with self.assertRaisesRegex(ValueError, r'needs STAGING_PUBLISH_EXECUTOR_TOKEN$'):
@@ -120,7 +132,8 @@ class PinnedSelectorTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def exercise(self, release='release-B', *, attempt=1, grant=True, receipt_failure=None, writer_failure=None,
-                 readback_ok=True, authenticated_readback_ok=True, result=(200, {'state': 'published'}), error=None):
+                 readback_ok=True, authenticated_readback_ok=True, audit_failure=False,
+                 result=(200, {'state': 'published'}), error=None):
         events = []
         previous = self.store[KEY]
         upload = self.receipts[release]
@@ -128,7 +141,8 @@ class PinnedSelectorTests(unittest.TestCase):
         request_id = f'staging-request-{attempt}'
         ops = FakeOperations(events, execution=[(200, {
             'authorized': True, 'request': {'id': request_id, 'releaseId': release, 'manifestSha256': digest},
-        }) if grant else (409, {'error': 'already_claimed'})], result=[result])
+        }) if grant else (409, {'error': 'private_worker_code'})], result=[result])
+        final_key = f'records/selections/staging-release/9001-{attempt}.json'
 
         def aws(command, *, env, **kwargs):
             operation, bucket = command[2], command[4]
@@ -176,6 +190,8 @@ class PinnedSelectorTests(unittest.TestCase):
                     if key != KEY:
                         self.assertNotIn(key, self.store)
                     events.append(('write', key))
+                    if audit_failure and key == final_key:
+                        return subprocess.CompletedProcess(command, 254, '', '(AccessDenied) private audit detail')
                     self.store[key] = Path(flags[3]).read_bytes()
             return subprocess.CompletedProcess(command, 0, '{}', '')
 
@@ -191,9 +207,9 @@ class PinnedSelectorTests(unittest.TestCase):
             return FakeResponse(200, self.store[KEY] if readback_ok else b'{}')
 
         stdout, stderr = io.StringIO(), io.StringIO()
-        args = staging.parse_args([f'--release-id={release}', f'--scimap={self.checkout}',
-                                   f'--output={self.root / str(attempt)}', f'--publish-request-id={request_id}',
-                                   f'--expected-manifest-sha256={digest}'])
+        args = staging.parse_args(dispatch_args(self.root / 'event.json', self.checkout, self.root / str(attempt),
+                                               release, request_id, digest))
+        diagnostic = ''
         with patch.dict(os.environ, {**ENV, 'GITHUB_RUN_ATTEMPT': str(attempt),
                 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token', 'R2_ENDPOINT': 'https://not-staging.invalid',
                 'R2_STAGING_ACCESS_KEY_ID': 'writer', 'R2_STAGING_SECRET_ACCESS_KEY': 'writer-secret',
@@ -208,9 +224,9 @@ class PinnedSelectorTests(unittest.TestCase):
             if error:
                 with self.assertRaisesRegex(RuntimeError, error) as failure:
                     staging.run(args)
+                diagnostic = ''.join(traceback.format_exception(failure.exception))
                 if receipt_failure or writer_failure:
-                    self.assertEqual(traceback.format_exception(failure.exception),
-                                     [f'RuntimeError: {failure.exception}\n'])
+                    self.assertEqual(diagnostic, f'RuntimeError: {failure.exception}\n')
             else:
                 staging.run(args)
         identity = {'releaseId': release, 'manifestSha256': digest, 'runId': '9001', 'runAttempt': str(attempt)}
@@ -218,8 +234,10 @@ class PinnedSelectorTests(unittest.TestCase):
             self.assertEqual(call.url, f'{WORKER}/v1/publish-requests/{request_id}/{call.call}')
             self.assertEqual(call.auth, 'Bearer staging-token')
             self.assertEqual({key: value for key, value in call.body.items() if key != 'outcome'}, identity)
-        self.assertNotIn('"previous"', stdout.getvalue())
-        self.assertNotIn('"selection"', stdout.getvalue())
+        public_messages = stdout.getvalue() + stderr.getvalue() + diagnostic
+        for private in (release, digest, request_id, 'private_worker_code', 'private_worker_state',
+                        'private audit detail', '"previous"', '"selection"'):
+            self.assertNotIn(private, public_messages)
         return events, stderr.getvalue()
 
     def test_a_to_b_to_a_archives_both_previous_pointers_and_verifies_readback(self):
@@ -270,7 +288,7 @@ class PinnedSelectorTests(unittest.TestCase):
                 self.assertEqual(self.store, {KEY: json.dumps(self.initial).encode()})
 
     def test_refused_claim_reads_no_receipt_and_writes_no_audit(self):
-        events, stderr = self.exercise(grant=False, result=(409, {'error': 'already_claimed'}), error='refused')
+        events, stderr = self.exercise(grant=False, result=(409, {'error': 'private_worker_code'}), error='refused')
         self.assertEqual(events, [('callback', 'execution', None), ('callback', 'result', 'failed_before_write')])
         self.assertNotIn('selection record', stderr)
         self.assertEqual(self.store, {KEY: json.dumps(self.initial).encode()})
@@ -291,5 +309,16 @@ class PinnedSelectorTests(unittest.TestCase):
         self.assertEqual(record['status'], 'unconfirmed')
         self.assertEqual(json.loads(self.store[KEY])['release_id'], 'release-B')
 
+    def test_audit_failure_does_not_replace_readback_failure(self):
+        events, stderr = self.exercise(readback_ok=False, audit_failure=True, error='Public pointer verification failed')
+        self.assertIn('::warning::Could not retain the private staging audit', stderr)
+        self.assertEqual(events.count(('write', KEY)), 1)
+        self.assertEqual(events[-2:], [('write', 'records/selections/staging-release/9001-1.json'),
+                                       ('callback', 'result', 'unconfirmed')])
+
+    def test_audit_failure_alone_fails_but_reports_the_verified_selection(self):
+        events, _ = self.exercise(audit_failure=True, error='^Could not retain the private staging audit:')
+        self.assertEqual(events[-1], ('callback', 'result', 'selected'))
+
     def test_selected_is_not_success_without_worker_confirmation(self):
-        self.exercise(result=(200, {'state': 'unknown'}), error='not confirmed by scimap-operations')
+        self.exercise(result=(200, {'state': 'private_worker_state'}), error='not confirmed by scimap-operations')

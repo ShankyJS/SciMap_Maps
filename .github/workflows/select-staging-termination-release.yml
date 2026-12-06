@@ -39,9 +39,6 @@ jobs:
       - name: Verify and select the approved staging release
         shell: bash
         env:
-          RELEASE_ID: ${{ inputs.release_id }}
-          EXPECTED_MANIFEST_SHA256: ${{ inputs.expected_manifest_sha256 }}
-          PUBLISH_REQUEST_ID: ${{ inputs.publish_request_id }}
           STAGING_PUBLISH_EXECUTOR_TOKEN: ${{ secrets.STAGING_PUBLISH_EXECUTOR_TOKEN }}
           R2_STAGING_ACCESS_KEY_ID: ${{ secrets.R2_STAGING_ACCESS_KEY_ID }}
           R2_STAGING_SECRET_ACCESS_KEY: ${{ secrets.R2_STAGING_SECRET_ACCESS_KEY }}
@@ -50,5 +47,4 @@ jobs:
         run: |
           python scripts/select_staging_termination_release.py \
             --scimap website --output "$RUNNER_TEMP/termination-staging-selection" \
-            --release-id="$RELEASE_ID" --expected-manifest-sha256="$EXPECTED_MANIFEST_SHA256" \
-            --publish-request-id="$PUBLISH_REQUEST_ID"
+            --event "$GITHUB_EVENT_PATH"

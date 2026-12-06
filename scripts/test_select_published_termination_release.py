@@ -56,6 +56,14 @@ class SelectionTests(unittest.TestCase):
                 selection.receipt_for('release-B', '1234', self.root)
             gh.assert_not_called()
 
+    def test_missing_default_endpoint_names_production_settings(self):
+        with patch.dict(os.environ, {'R2_ACCESS_KEY_ID': 'access', 'R2_SECRET_ACCESS_KEY': 'secret'}, clear=True), \
+             patch.object(selection.subprocess, 'run') as aws:
+            with self.assertRaisesRegex(RuntimeError,
+                                        '^R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and R2_ENDPOINT are required$'):
+                selection.aws_s3('get-object', 'scimap-private-inputs', '--key', 'receipt')
+            aws.assert_not_called()
+
     def test_missing_object_detection_and_no_automatic_put_retries(self):
         with patch.dict(os.environ, {'R2_ACCESS_KEY_ID': 'access', 'R2_SECRET_ACCESS_KEY': 'secret',
                                      'R2_ENDPOINT': 'https://example.invalid', 'GH_TOKEN': 'token',

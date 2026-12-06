@@ -50,9 +50,10 @@ class MissingObject(RuntimeError):
 def aws_s3(operation, bucket, *flags, credential_prefix='R2_', endpoint=None):
     access, secret = (os.environ.get(credential_prefix + name, '').strip()
                       for name in ('ACCESS_KEY_ID', 'SECRET_ACCESS_KEY'))
+    endpoint_name = 'R2_ENDPOINT' if endpoint is None else 'an R2 endpoint'
     endpoint = os.environ.get('R2_ENDPOINT', '').strip() if endpoint is None else endpoint
     if not all((access, secret, endpoint)):
-        raise RuntimeError(f'{credential_prefix}ACCESS_KEY_ID, {credential_prefix}SECRET_ACCESS_KEY and an R2 endpoint are required')
+        raise RuntimeError(f'{credential_prefix}ACCESS_KEY_ID, {credential_prefix}SECRET_ACCESS_KEY and {endpoint_name} are required')
     env = {name: value for name, value in os.environ.items()
            if not name.startswith(('AWS_', 'R2_', 'RCLONE_')) and name not in PRIVATE_ENV}
     env.update(AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret, AWS_EC2_METADATA_DISABLED='true',
@@ -157,7 +158,7 @@ class PublishHandoff:
     """One Slack publish request's execution claim and result report to scimap-operations."""
 
     def __init__(self, request_id, release_id, manifest_sha256, environ=os.environ, opener=None, sleep=time.sleep,
-                 *, token_env=EXECUTOR_TOKEN_ENV):
+                 *, token_env=EXECUTOR_TOKEN_ENV, log_request=True):
         if not REQUEST_ID.fullmatch(request_id):
             raise ValueError('publish_request_id is not a valid publish request ID')
         if not MANIFEST_SHA256.fullmatch(manifest_sha256):
@@ -175,10 +176,11 @@ class PublishHandoff:
         self._token = token
         self._open = opener or build_opener(ProxyHandler({}), RefuseRedirects()).open
         self._sleep = sleep
+        self._log_request = log_request
         self.claim_state = 'unclaimed'
 
     def __repr__(self):
-        return f'PublishHandoff({self.request_id!r})'
+        return f'PublishHandoff({self.request_id!r})' if self._log_request else 'PublishHandoff()'
 
     def post(self, call, body, retry_statuses=()):
         """POST once, repeating only when no response arrived (or a listed status) for this idempotent call."""
@@ -206,9 +208,8 @@ class PublishHandoff:
                 payload = None
             return status, payload if isinstance(payload, dict) else None
 
-    @staticmethod
-    def code(status, payload):
-        error = (payload or {}).get('error')
+    def code(self, status, payload):
+        error = (payload or {}).get('error') if self._log_request else None
         return f'HTTP {status} {error}' if isinstance(error, str) and re.fullmatch(r'[a-z_]{1,64}', error) else f'HTTP {status}'
 
     def claim(self):
@@ -227,7 +228,10 @@ class PublishHandoff:
                 or payload.get('reason', slack_reason(self.request_id)) != slack_reason(self.request_id)):
             raise CallbackError('scimap-operations returned an unexpected grant; nothing was written')
         self.claim_state = 'granted'
-        print(f'scimap-operations granted publish request {self.request_id} to this run attempt')
+        if self._log_request:
+            print(f'scimap-operations granted publish request {self.request_id} to this run attempt')
+        else:
+            print('scimap-operations granted the publish request')
 
     def transport(self, operation, *args):
         """The selector's transport, with the claim placed immediately before its first write."""
@@ -242,10 +246,14 @@ class PublishHandoff:
         # 503 means the service could not read the public pointer back yet; the same report may be repeated.
         code, payload = self.post('result', {**self.identity, 'outcome': outcome}, retry_statuses=(502, 503, 504))
         if code != 200:
-            raise CallbackError(f'scimap-operations did not record the {outcome} result ({self.code(code, payload)})')
+            kind = outcome if self._log_request else 'publish'
+            raise CallbackError(f'scimap-operations did not record the {kind} result ({self.code(code, payload)})')
         state = (payload or {}).get('state')
         state = state if isinstance(state, str) and re.fullmatch(r'[a-z_]{1,32}', state) else 'unknown'
-        print(f'Reported {outcome} for publish request {self.request_id}; scimap-operations recorded {state}')
+        if self._log_request:
+            print(f'Reported {outcome} for publish request {self.request_id}; scimap-operations recorded {state}')
+        else:
+            print('scimap-operations acknowledged the publish result')
         return state
 
 
