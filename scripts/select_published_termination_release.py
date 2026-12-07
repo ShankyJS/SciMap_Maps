@@ -200,9 +200,8 @@ def selector_transport(operation, *args, target=PRODUCTION):
     remote = f'r2:{target.bucket}/'
     keys = {f'terminations/{pointer}.json' for pointer in target.pointers}
 
-    def storage(operation, *flags, bucket=None, credential_prefix=None):
-        bucket = target.bucket if bucket is None else bucket
-        credential_prefix = target.credentials if credential_prefix is None else credential_prefix
+    def storage(operation, *flags, route=None):
+        bucket, credential_prefix = (target.bucket, target.credentials) if route is None else route
         with private_guidance(target, f'Selection storage {operation} failed; check {bucket} access and '
                                       f'{credential_prefix}ACCESS_KEY_ID / {credential_prefix}SECRET_ACCESS_KEY'):
             return aws_s3(operation, bucket, *flags, credential_prefix=credential_prefix, endpoint=target.endpoint)
@@ -219,20 +218,19 @@ def selector_transport(operation, *args, target=PRODUCTION):
     if operation == 'copyto' and len(args) >= 2 and args[1].startswith(remote):
         source, destination, *headers = args
         key = destination[len(remote):]
+        route = None
         if not headers and re.fullmatch(r'terminations/selections/[0-9a-f]{32}\.json', key):
             flags = ('--if-none-match', '*')
             # The staging selection bucket is public for every key, so its history stays in the private receipt bucket.
-            bucket = target.receipts_bucket if target.private_audit else target.bucket
-            credential_prefix = target.receipt_credentials if target.private_audit else target.credentials
+            if target.private_audit:
+                route = (target.receipts_bucket, target.receipt_credentials)
         elif (headers == ['--header-upload', 'Cache-Control: no-cache', '--header-upload', 'Content-Type: application/json']
               and key in keys):
             flags = ('--cache-control', 'no-cache')
-            bucket, credential_prefix = target.bucket, target.credentials
         else:
             raise ValueError('Unexpected selector write')
         # Never retry a pointer PUT whose result may be uncertain.
-        return storage('put-object', '--key', key, '--body', source, '--content-type', 'application/json', *flags,
-                       bucket=bucket, credential_prefix=credential_prefix)
+        return storage('put-object', '--key', key, '--body', source, '--content-type', 'application/json', *flags, route=route)
     raise ValueError(f'Unexpected selector operation: {operation}')
 
 
