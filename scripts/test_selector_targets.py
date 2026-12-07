@@ -16,11 +16,11 @@ import select_published_termination_release as staging
 from test_select_published_termination_release import ENV, FakeOperations, FakeResponse, MANIFEST, REQUEST
 
 
-ENDPOINT = 'https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com'
+ENDPOINT = 'https://06044e3b62abc41231b5a29a84ac7061.r2.cloudflarestorage.com'
 SELECTIONS = 'scimap-staging-selection'
 RECEIPTS = 'scimap-staging-receipts'
 KEY = 'terminations/staging-release.json'
-PUBLIC_URL = 'https://data-staging.scienceimpacts.org/terminations/staging-release.json'
+PUBLIC_URL = 'https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/terminations/staging-release.json'
 PUBLIC_RELEASES = 'https://data.scienceimpacts.org/terminations/releases'
 WORKER = 'https://scimap-release-approval-staging.scimap.workers.dev'
 
@@ -195,6 +195,21 @@ class TargetBoundaryTests(unittest.TestCase):
             self.assertEqual(child['AWS_MAX_ATTEMPTS'], '1')
             self.assertFalse(set(env) & child.keys())
 
+    def test_production_history_uses_selection_storage(self):
+        history = 'terminations/selections/' + ('ab' * 16) + '.json'
+        env = {'R2_ACCESS_KEY_ID': 'production', 'R2_SECRET_ACCESS_KEY': 'production-secret',
+               'R2_ENDPOINT': 'https://production.invalid'}
+        with patch.dict(os.environ, env, clear=True), patch('select_published_termination_release.subprocess.run',
+                return_value=subprocess.CompletedProcess([], 0, '{}', '')) as aws:
+            staging.selector_transport('copyto', 'history.json', f'r2:scimap-data/{history}')
+        self.assertEqual(aws.call_count, 1)
+        command, child = aws.call_args.args[0], aws.call_args.kwargs['env']
+        self.assertEqual(command[2], 'put-object')
+        self.assertEqual(command[command.index('--bucket') + 1], 'scimap-data')
+        self.assertEqual(command[command.index('--key') + 1], history)
+        self.assertEqual(command[command.index('--endpoint-url') + 1], 'https://production.invalid')
+        self.assertEqual((child['AWS_ACCESS_KEY_ID'], child['AWS_SECRET_ACCESS_KEY']), ('production', 'production-secret'))
+
     def test_public_readback_rejects_shared_urls_and_redirects(self):
         fetch = Mock()
         nonce = 'a' * 32
@@ -340,6 +355,7 @@ class PinnedSelectorTests(unittest.TestCase):
             }
         self.initial = {'release_id': 'release-A', 'manifest_sha256': self.receipts['release-A']['manifest_sha256']}
         self.production = b'{"release_id":"production-A"}'
+        self.selection_puts = []
         self.store = {KEY: json.dumps(self.initial).encode(), 'terminations/website-release.json': self.production}
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
@@ -374,9 +390,8 @@ class PinnedSelectorTests(unittest.TestCase):
             self.assertFalse(any(name.startswith(('R2_', 'RCLONE_')) for name in env))
             self.assertTrue({'STAGING_PUBLISH_EXECUTOR_TOKEN', 'PUBLISH_EXECUTOR_TOKEN'}.isdisjoint(env))
             self.assertEqual(env['AWS_MAX_ATTEMPTS'], '1')
-            if bucket == RECEIPTS:
+            if bucket == RECEIPTS and operation == 'get-object':
                 self.assertEqual((env['AWS_ACCESS_KEY_ID'], env['AWS_SECRET_ACCESS_KEY']), ('receipt', 'receipt-secret'))
-                self.assertEqual(operation, 'get-object')
                 self.assertEqual(flags[:-1], ['--key', f'records/releases/{release}/upload-record.json'])
                 events.append(('receipt',))
                 if receipt_failure == 'missing':
@@ -387,6 +402,10 @@ class PinnedSelectorTests(unittest.TestCase):
                 }
                 body = json.dumps(upload | private_fields.get(receipt_failure, {}))
                 Path(flags[-1]).write_text('invalid JSON' if receipt_failure == 'json' else body)
+                return subprocess.CompletedProcess(command, 0, '{}', '')
+            if bucket == RECEIPTS:
+                self.assertEqual(operation, 'put-object')
+                self.assertEqual((env['AWS_ACCESS_KEY_ID'], env['AWS_SECRET_ACCESS_KEY']), ('receipt', 'receipt-secret'))
             else:
                 self.assertEqual(bucket, SELECTIONS)
                 self.assertEqual((env['AWS_ACCESS_KEY_ID'], env['AWS_SECRET_ACCESS_KEY']), ('writer', 'writer-secret'))
@@ -397,27 +416,32 @@ class PinnedSelectorTests(unittest.TestCase):
                     events.append(('list', KEY))
                     self.assertEqual(flags, ['--prefix', KEY])
                     return subprocess.CompletedProcess(command, 0, json.dumps({'Contents': [{'Key': KEY}]}), '')
-                self.assertEqual(flags[0], '--key')
-                key = flags[1]
-                if operation == 'get-object':
-                    self.assertEqual(flags[:2], ['--key', KEY])
-                    self.assertEqual(len(flags), 3)
-                    body = read_pointer('authenticated') if ('write', key) in events else previous
-                    events.append(('read', key))
-                    Path(flags[-1]).write_bytes(body)
+            self.assertEqual(flags[0], '--key')
+            key = flags[1]
+            if bucket == SELECTIONS and operation == 'get-object':
+                self.assertEqual(flags[:2], ['--key', KEY])
+                self.assertEqual(len(flags), 3)
+                body = read_pointer('authenticated') if ('write', key) in events else previous
+                events.append(('read', key))
+                Path(flags[-1]).write_bytes(body)
+            else:
+                self.assertEqual(operation, 'put-object')
+                if bucket == SELECTIONS:
+                    self.assertEqual(key, KEY)
+                    self.selection_puts.append(key)
                 else:
-                    self.assertEqual(operation, 'put-object')
-                    self.assertEqual(flags[2], '--body')
-                    self.assertEqual(flags[4:], ['--content-type', 'application/json', *(
-                        ['--cache-control', 'no-cache'] if key == KEY else ['--if-none-match', '*'])])
-                    if key != KEY:
-                        self.assertNotIn(key, self.store)
-                    events.append(('write', key))
-                    if audit_failure and key == final_key:
-                        return subprocess.CompletedProcess(command, 254, '', '(AccessDenied) private audit detail')
-                    self.store[key] = Path(flags[3]).read_bytes()
-                    if lost_put_response and key == KEY:
-                        return subprocess.CompletedProcess(command, 254, '', 'Connection reset')
+                    self.assertRegex(key, r'^(terminations/selections/[0-9a-f]{32}\.json|records/selections/staging-release/[0-9]+-[0-9]+\.json)$')
+                self.assertEqual(flags[2], '--body')
+                self.assertEqual(flags[4:], ['--content-type', 'application/json', *(
+                    ['--cache-control', 'no-cache'] if key == KEY else ['--if-none-match', '*'])])
+                if key != KEY:
+                    self.assertNotIn(key, self.store)
+                events.append(('write', key))
+                if audit_failure and key == final_key:
+                    return subprocess.CompletedProcess(command, 254, '', '(AccessDenied) private audit detail')
+                self.store[key] = Path(flags[3]).read_bytes()
+                if lost_put_response and key == KEY:
+                    return subprocess.CompletedProcess(command, 254, '', 'Connection reset')
             return subprocess.CompletedProcess(command, 0, '{}', '')
 
         def manifest(request, timeout):
@@ -502,6 +526,7 @@ class PinnedSelectorTests(unittest.TestCase):
                 self.assertEqual(pointer['approved_by'], 'SCIMaP Slack approval')
                 self.assertEqual(pointer['reason'], f'scimap-operations publish request staging-request-{attempt}')
                 previous = pointer
+        self.assertEqual(self.selection_puts, [KEY, KEY])
 
     def test_receipt_failures_and_different_manifest_bytes_never_write(self):
         receipt_error = ('^Could not verify the release; check the authorized durable receipt in scimap-staging-receipts, '
@@ -586,7 +611,7 @@ class PinnedSelectorTests(unittest.TestCase):
         self.assertEqual(events[-2:], [('write', key), ('callback', 'result', 'unconfirmed')])
 
     def test_audit_failure_alone_fails_but_reports_the_verified_selection(self):
-        events, _ = self.exercise(audit_failure=True, error='^Could not retain the private audit in scimap-staging-selection')
+        events, _ = self.exercise(audit_failure=True, error='^Could not retain the private audit in scimap-staging-receipts')
         self.assertEqual(events[-1], ('callback', 'result', 'selected'))
 
     def test_result_retries_on_503_without_reading_the_stalled_body_or_rewriting(self):

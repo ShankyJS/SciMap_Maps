@@ -27,7 +27,8 @@ import termination_notifications as notifications
 RECORDS_BUCKET = 'scimap-private-inputs'
 PUBLIC_BASE = 'https://data.scienceimpacts.org/terminations'
 OPERATIONS_URL_ENV = 'SCIMAP_OPERATIONS_URL'
-ENDPOINT = 'https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com'
+STAGING_ENDPOINT = 'https://06044e3b62abc41231b5a29a84ac7061.r2.cloudflarestorage.com'
+STAGING_PUBLIC_BASE = 'https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/terminations'
 REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,80}')
 MANIFEST_SHA256 = re.compile(r'[0-9a-f]{64}')
 # Written into the public pointer instead of Slack user IDs or free text.
@@ -44,7 +45,6 @@ class Target:
     bucket: str
     public_base: str
     receipts_bucket: str
-    audit_bucket: str
     credentials: str
     receipt_credentials: str
     executor_token: str
@@ -60,13 +60,13 @@ class Target:
 TARGETS = {
     'production': Target('scimap-candidates', 'termination-release-publication',
                          ('website-release', 'latest-validated'), 'scimap-data', PUBLIC_BASE,
-                         RECORDS_BUCKET, RECORDS_BUCKET, 'R2_', 'R2_', 'PUBLISH_EXECUTOR_TOKEN', manual=True),
+                         RECORDS_BUCKET, 'R2_', 'R2_', 'PUBLISH_EXECUTOR_TOKEN', manual=True),
     'staging': Target('scimap-staging-publish', 'termination-staging-release-publication',
-                      ('staging-release',), 'scimap-staging-selection', 'https://data-staging.scienceimpacts.org/terminations',
-                      'scimap-staging-receipts', 'scimap-staging-selection', 'R2_STAGING_', 'R2_STAGING_RECEIPTS_',
+                      ('staging-release',), 'scimap-staging-selection', STAGING_PUBLIC_BASE,
+                      'scimap-staging-receipts', 'R2_STAGING_', 'R2_STAGING_RECEIPTS_',
                       'STAGING_PUBLISH_EXECUTOR_TOKEN', 'https://scimap-release-approval-staging.scimap.workers.dev',
                       private_audit=True, required_result_state='published', protected_main=True,
-                      claim_before_receipt=True, endpoint=ENDPOINT),
+                      claim_before_receipt=True, endpoint=STAGING_ENDPOINT),
 }
 PRODUCTION = TARGETS['production']
 APPROVAL_FIELDS = ('approved_by', 'reason', 'legacy_run_id', 'publish_request_id', 'expected_manifest_sha256')
@@ -200,10 +200,11 @@ def selector_transport(operation, *args, target=PRODUCTION):
     remote = f'r2:{target.bucket}/'
     keys = {f'terminations/{pointer}.json' for pointer in target.pointers}
 
-    def storage(operation, *flags):
-        with private_guidance(target, f'Selection storage {operation} failed; check {target.bucket} access and '
-                                      f'{target.credentials}ACCESS_KEY_ID / {target.credentials}SECRET_ACCESS_KEY'):
-            return aws_s3(operation, target.bucket, *flags, credential_prefix=target.credentials, endpoint=target.endpoint)
+    def storage(operation, *flags, route=None):
+        bucket, credential_prefix = (target.bucket, target.credentials) if route is None else route
+        with private_guidance(target, f'Selection storage {operation} failed; check {bucket} access and '
+                                      f'{credential_prefix}ACCESS_KEY_ID / {credential_prefix}SECRET_ACCESS_KEY'):
+            return aws_s3(operation, bucket, *flags, credential_prefix=credential_prefix, endpoint=target.endpoint)
 
     if operation == 'lsf' and args == (f'{remote}terminations/', '--max-depth', '1'):
         flags = ('--prefix', next(iter(keys))) if len(keys) == 1 else ('--prefix', 'terminations/', '--delimiter', '/')
@@ -217,15 +218,19 @@ def selector_transport(operation, *args, target=PRODUCTION):
     if operation == 'copyto' and len(args) >= 2 and args[1].startswith(remote):
         source, destination, *headers = args
         key = destination[len(remote):]
+        route = None
         if not headers and re.fullmatch(r'terminations/selections/[0-9a-f]{32}\.json', key):
             flags = ('--if-none-match', '*')
+            # The staging selection bucket is public for every key, so its history stays in the private receipt bucket.
+            if target.private_audit:
+                route = (target.receipts_bucket, target.receipt_credentials)
         elif (headers == ['--header-upload', 'Cache-Control: no-cache', '--header-upload', 'Content-Type: application/json']
               and key in keys):
             flags = ('--cache-control', 'no-cache')
         else:
             raise ValueError('Unexpected selector write')
         # Never retry a pointer PUT whose result may be uncertain.
-        return storage('put-object', '--key', key, '--body', source, '--content-type', 'application/json', *flags)
+        return storage('put-object', '--key', key, '--body', source, '--content-type', 'application/json', *flags, route=route)
     raise ValueError(f'Unexpected selector operation: {operation}')
 
 
@@ -493,10 +498,10 @@ def run(args, webhook=None):
                         if not target.private_audit:
                             raise
                     try:
-                        with private_guidance(target, f'Could not retain the private audit in {target.audit_bucket}; '
+                        with private_guidance(target, f'Could not retain the private audit in {target.receipts_bucket}; '
                                                       'check the pointer before treating the publish as failed'):
-                            aws_s3('put-object', target.audit_bucket, '--key', key, '--body', record, '--content-type',
-                                   'application/json', '--if-none-match', '*', credential_prefix=target.credentials,
+                            aws_s3('put-object', target.receipts_bucket, '--key', key, '--body', record, '--content-type',
+                                   'application/json', '--if-none-match', '*', credential_prefix=target.receipt_credentials,
                                    endpoint=target.endpoint)
                         audit_retained = True
                     except Exception:

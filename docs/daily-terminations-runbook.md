@@ -28,9 +28,11 @@ Slack review card also links to its comparison page,
 committed `data/` as its schema baseline, not a verified prior upstream capture.
 Source column changes are therefore reported as `not_compared`.
 
-Both the publisher and selector read
+The daily publisher and production selector read
 `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and `R2_ENDPOINT` (which the
-orchestrator can derive from `R2_ACCOUNT_ID`). R2 requests use `--region auto`.
+orchestrator can derive from `R2_ACCOUNT_ID`). See the
+[staging runbook](staging-termination-publish.md#enablement-prerequisites)
+for the separate staging R2 configuration. R2 requests use `--region auto`.
 The publisher and private receipt writer use the existing AWS CLI-compatible
 transport, with a bounded upload pool for the publisher. Selection of
 `latest-validated` uses the installed AWS CLI and verifies the pointer in R2
