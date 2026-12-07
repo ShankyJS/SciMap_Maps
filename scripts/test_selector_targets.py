@@ -1,5 +1,7 @@
 import contextlib
+from dataclasses import replace
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 import os
@@ -8,9 +10,11 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+from urllib.request import ProxyHandler, build_opener
 
 import select_published_termination_release as staging
 from test_select_published_termination_release import ENV, FakeOperations, FakeResponse, MANIFEST, REQUEST
@@ -221,7 +225,6 @@ class TargetBoundaryTests(unittest.TestCase):
             req = opener.return_value.open.call_args.args[0]
             self.assertEqual(req.full_url, f'{PUBLIC_URL}?verify={nonce}')
             self.assertEqual(req.get_header('Cache-control'), 'no-cache')
-            self.assertEqual(req.get_header('User-agent'), 'scimap-release-selector')
             handler = opener.call_args.args[1]
             self.assertIsNone(handler.redirect_request(None, None, 302, '', {}, base))
             for pointer in ('website-release', 'latest-validated'):
@@ -229,6 +232,37 @@ class TargetBoundaryTests(unittest.TestCase):
                     staging.selector_fetch(fetch, staging.TARGETS['staging'], 'release-B', 'staging-release',
                                            f'{base}/{pointer}.json?verify={nonce}')
             fetch.assert_not_called()
+
+    def test_public_readback_sends_selector_user_agent_on_the_wire(self):
+        body = b'{"release_id":"release-B"}'
+        path = f'/staging-release.json?verify={"a" * 32}'
+
+        class PointerHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.headers.get('User-Agent') != 'scimap-release-selector':
+                    self.send_error(403)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = self.enterContext(HTTPServer(('127.0.0.1', 0), PointerHandler))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        target = replace(staging.TARGETS['staging'], public_base=f'http://127.0.0.1:{server.server_port}/terminations')
+
+        anonymous = build_opener(ProxyHandler({}))
+        anonymous.addheaders.clear()
+        with self.assertRaises(HTTPError) as error:
+            anonymous.open(f'{target.public_base}{path}', timeout=5)
+        with error.exception as response:
+            self.assertEqual(response.code, 403)
+
+        url = f'https://data.scienceimpacts.org/terminations{path}'
+        self.assertEqual(staging.selector_fetch(Mock(), target, 'release-B', 'staging-release', url), body)
 
     def test_slack_dispatch_dry_runs_do_not_contact_the_worker_or_storage(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
