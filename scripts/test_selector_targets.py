@@ -236,10 +236,13 @@ class TargetBoundaryTests(unittest.TestCase):
     def test_public_readback_sends_selector_user_agent_on_the_wire(self):
         body = b'{"release_id":"release-B"}'
         path = f'/staging-release.json?verify={"a" * 32}'
+        user_agents = []
 
         class PointerHandler(BaseHTTPRequestHandler):
             def do_GET(self):
-                if self.headers.get('User-Agent') != 'scimap-release-selector':
+                user_agent = self.headers.get('User-Agent')
+                user_agents.append(user_agent)
+                if user_agent is None:
                     self.send_error(403)
                     return
                 self.send_response(200)
@@ -263,6 +266,7 @@ class TargetBoundaryTests(unittest.TestCase):
 
         url = f'https://data.scienceimpacts.org/terminations{path}'
         self.assertEqual(staging.selector_fetch(Mock(), target, 'release-B', 'staging-release', url), body)
+        self.assertEqual(user_agents, [None, 'scimap-release-selector'])
 
     def test_slack_dispatch_dry_runs_do_not_contact_the_worker_or_storage(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
