@@ -57,7 +57,6 @@ jobs:
       credentials: ${{ steps.target.outputs.credentials }}
       receipt_credentials: ${{ steps.target.outputs.receipt_credentials }}
       executor_token: ${{ steps.target.outputs.executor_token }}
-      endpoint: ${{ steps.target.outputs.endpoint }}
       public_audit: ${{ steps.target.outputs.public_audit }}
       slack_publish: ${{ steps.target.outputs.slack_publish }}
       legacy_receipt: ${{ steps.target.outputs.legacy_receipt }}
@@ -95,7 +94,7 @@ jobs:
           SCIMAP_OPERATIONS_URL: ${{ vars.SCIMAP_OPERATIONS_URL }}
           GH_TOKEN: ${{ needs.configure.outputs.legacy_receipt == 'true' && github.token || '' }}
           SCIMAP_ALERT_WEBHOOK_URL: ${{ needs.configure.outputs.public_audit == 'true' && secrets.SCIMAP_ALERT_WEBHOOK_URL || '' }}
-          R2_ENDPOINT: ${{ needs.configure.outputs.endpoint }}
+          R2_ENDPOINT: https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com
           CREDENTIAL_PREFIX: ${{ needs.configure.outputs.credentials }}
           RECEIPT_PREFIX: ${{ needs.configure.outputs.receipt_credentials }}
           EXECUTOR_TOKEN_ENV: ${{ needs.configure.outputs.executor_token }}

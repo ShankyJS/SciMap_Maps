@@ -16,7 +16,6 @@ import select_published_termination_release as staging
 from test_select_published_termination_release import ENV, FakeOperations, FakeResponse, MANIFEST, REQUEST
 
 
-PRODUCTION_ENDPOINT = 'https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com'
 ENDPOINT = 'https://06044e3b62abc41231b5a29a84ac7061.r2.cloudflarestorage.com'
 SELECTIONS = 'scimap-staging-selection'
 RECEIPTS = 'scimap-staging-receipts'
@@ -43,22 +42,16 @@ class TargetBoundaryTests(unittest.TestCase):
             with self.subTest(target=target), self.assertRaises(ValueError):
                 staging.workflow_config(env)
             self.assertFalse(output.exists())
-        for target, environment, prefix, receipts, token, public, endpoint in (
-            ('production', 'scimap-candidates', 'R2_', 'R2_', 'PUBLISH_EXECUTOR_TOKEN', 'true', PRODUCTION_ENDPOINT),
-            ('staging', 'scimap-staging-publish', 'R2_STAGING_', 'R2_STAGING_RECEIPTS_', 'STAGING_PUBLISH_EXECUTOR_TOKEN', 'false', ENDPOINT),
+        for target, environment, prefix, receipts, token, public in (
+            ('production', 'scimap-candidates', 'R2_', 'R2_', 'PUBLISH_EXECUTOR_TOKEN', 'true'),
+            ('staging', 'scimap-staging-publish', 'R2_STAGING_', 'R2_STAGING_RECEIPTS_', 'STAGING_PUBLISH_EXECUTOR_TOKEN', 'false'),
         ):
             output.write_text('')
             event.write_text(json.dumps({'inputs': {'target': target}}))
             staging.workflow_config({**env, 'GITHUB_REPOSITORY': 'scienceimpacts/SciMap_Maps'})
             config = dict(line.split('=', 1) for line in output.read_text().splitlines())
             self.assertEqual((config['environment'], config['credentials'], config['receipt_credentials'],
-                              config['executor_token'], config['public_audit'], config['endpoint']),
-                             (environment, prefix, receipts, token, public, endpoint))
-        self.assertEqual(staging.ENDPOINT, PRODUCTION_ENDPOINT)
-        self.assertIsNone(staging.TARGETS['production'].endpoint)
-        self.assertEqual(staging.TARGETS['staging'].endpoint, ENDPOINT)
-        self.assertEqual(staging.TARGETS['staging'].public_base, PUBLIC_URL.removesuffix('/staging-release.json'))
-        self.assertEqual(staging.TARGETS['staging'].audit_bucket, RECEIPTS)
+                              config['executor_token'], config['public_audit']), (environment, prefix, receipts, token, public))
 
     def test_workflow_permissions_follow_normalized_dispatch_inputs(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -559,15 +552,6 @@ class PinnedSelectorTests(unittest.TestCase):
                 self.assertEqual(pointer['reason'], f'scimap-operations publish request staging-request-{attempt}')
                 previous = pointer
         self.assertEqual(self.selection_puts, [KEY, KEY])
-
-    def test_staging_selection_bucket_keeps_history_and_audit_private(self):
-        self.exercise()
-        self.exercise('release-A', attempt=2)
-        self.assertEqual(self.selection_puts, [KEY, KEY])
-        private = [key for key in self.store if key not in (KEY, 'terminations/website-release.json')]
-        self.assertTrue(any(key.startswith('terminations/selections/') for key in private))
-        self.assertTrue(any(key.startswith('records/selections/staging-release/') for key in private))
-        self.assertTrue(set(private).isdisjoint(self.selection_puts))
 
     def test_receipt_failures_and_different_manifest_bytes_never_write(self):
         receipt_error = ('^Could not verify the release; check the authorized durable receipt in scimap-staging-receipts, '

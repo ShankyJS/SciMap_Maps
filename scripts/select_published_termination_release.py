@@ -27,7 +27,6 @@ import termination_notifications as notifications
 RECORDS_BUCKET = 'scimap-private-inputs'
 PUBLIC_BASE = 'https://data.scienceimpacts.org/terminations'
 OPERATIONS_URL_ENV = 'SCIMAP_OPERATIONS_URL'
-ENDPOINT = 'https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com'
 STAGING_ENDPOINT = 'https://06044e3b62abc41231b5a29a84ac7061.r2.cloudflarestorage.com'
 STAGING_PUBLIC_BASE = 'https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/terminations'
 REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,80}')
@@ -46,7 +45,6 @@ class Target:
     bucket: str
     public_base: str
     receipts_bucket: str
-    audit_bucket: str
     credentials: str
     receipt_credentials: str
     executor_token: str
@@ -62,10 +60,10 @@ class Target:
 TARGETS = {
     'production': Target('scimap-candidates', 'termination-release-publication',
                          ('website-release', 'latest-validated'), 'scimap-data', PUBLIC_BASE,
-                         RECORDS_BUCKET, RECORDS_BUCKET, 'R2_', 'R2_', 'PUBLISH_EXECUTOR_TOKEN', manual=True),
+                         RECORDS_BUCKET, 'R2_', 'R2_', 'PUBLISH_EXECUTOR_TOKEN', manual=True),
     'staging': Target('scimap-staging-publish', 'termination-staging-release-publication',
                       ('staging-release',), 'scimap-staging-selection', STAGING_PUBLIC_BASE,
-                      'scimap-staging-receipts', 'scimap-staging-receipts', 'R2_STAGING_', 'R2_STAGING_RECEIPTS_',
+                      'scimap-staging-receipts', 'R2_STAGING_', 'R2_STAGING_RECEIPTS_',
                       'STAGING_PUBLISH_EXECUTOR_TOKEN', 'https://scimap-release-approval-staging.scimap.workers.dev',
                       private_audit=True, required_result_state='published', protected_main=True,
                       claim_before_receipt=True, endpoint=STAGING_ENDPOINT),
@@ -105,7 +103,6 @@ def workflow_config(environ=os.environ):
     with open(environ['GITHUB_OUTPUT'], 'a') as out:
         for name in ('environment', 'concurrency', 'credentials', 'receipt_credentials', 'executor_token'):
             print(f'{name}={getattr(target, name)}', file=out)
-        print(f'endpoint={target.endpoint or ENDPOINT}', file=out)
         print(f'public_audit={str(not target.private_audit).lower()}', file=out)
         print(f'slack_publish={str(slack_publish).lower()}', file=out)
         print(f'legacy_receipt={str(legacy_receipt).lower()}', file=out)
@@ -225,7 +222,7 @@ def selector_transport(operation, *args, target=PRODUCTION):
         if not headers and re.fullmatch(r'terminations/selections/[0-9a-f]{32}\.json', key):
             flags = ('--if-none-match', '*')
             # The staging selection bucket is public for every key, so its history stays in the private receipt bucket.
-            bucket = target.audit_bucket if target.private_audit else target.bucket
+            bucket = target.receipts_bucket if target.private_audit else target.bucket
             credential_prefix = target.receipt_credentials if target.private_audit else target.credentials
         elif (headers == ['--header-upload', 'Cache-Control: no-cache', '--header-upload', 'Content-Type: application/json']
               and key in keys):
@@ -503,11 +500,10 @@ def run(args, webhook=None):
                         if not target.private_audit:
                             raise
                     try:
-                        with private_guidance(target, f'Could not retain the private audit in {target.audit_bucket}; '
+                        with private_guidance(target, f'Could not retain the private audit in {target.receipts_bucket}; '
                                                       'check the pointer before treating the publish as failed'):
-                            aws_s3('put-object', target.audit_bucket, '--key', key, '--body', record, '--content-type',
-                                   'application/json', '--if-none-match', '*',
-                                   credential_prefix=target.receipt_credentials if target.private_audit else target.credentials,
+                            aws_s3('put-object', target.receipts_bucket, '--key', key, '--body', record, '--content-type',
+                                   'application/json', '--if-none-match', '*', credential_prefix=target.receipt_credentials,
                                    endpoint=target.endpoint)
                         audit_retained = True
                     except Exception:
