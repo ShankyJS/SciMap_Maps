@@ -1,5 +1,5 @@
-name: Checkout pinned staging selector
-description: Check out the shared staging runtime and contract-test pin
+name: Checkout pinned termination selector
+description: Use the same website selector for publication and offline contract checks
 runs:
   using: composite
   steps:

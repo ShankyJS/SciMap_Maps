@@ -2,10 +2,13 @@
 """Run the pinned website selector with an upload receipt and an AWS CLI transport.
 
 With --publish-request-id the run carries out one Slack publish request from the
-scimap-operations service: it selects only the exact approved manifest, asks that
-service for permission immediately before its first write, and reports the outcome.
+scimap-operations service: it selects only the exact approved manifest, claims
+permission before writing (and before private reads in staging), and reports the outcome.
 """
 import argparse
+from contextlib import ExitStack, contextmanager, redirect_stdout
+from dataclasses import dataclass
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -22,13 +25,9 @@ import alerts
 import termination_notifications as notifications
 
 RECORDS_BUCKET = 'scimap-private-inputs'
-PUBLIC_BUCKET = 'scimap-data'
-POINTERS = ('website-release', 'latest-validated')
+PUBLIC_BASE = 'https://data.scienceimpacts.org/terminations'
 OPERATIONS_URL_ENV = 'SCIMAP_OPERATIONS_URL'
-EXECUTOR_TOKEN_ENV = 'PUBLISH_EXECUTOR_TOKEN'
-STAGING_EXECUTOR_TOKEN_ENV = 'STAGING_PUBLISH_EXECUTOR_TOKEN'
-# Strip these from AWS subprocesses; only gh keeps GH_TOKEN.
-PRIVATE_ENV = ('GH_TOKEN', alerts.WEBHOOK_ENV, EXECUTOR_TOKEN_ENV, STAGING_EXECUTOR_TOKEN_ENV)
+ENDPOINT = 'https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com'
 REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,80}')
 MANIFEST_SHA256 = re.compile(r'[0-9a-f]{64}')
 # Written into the public pointer instead of Slack user IDs or free text.
@@ -37,14 +36,116 @@ CALLBACK_ATTEMPTS = 3
 CALLBACK_RETRY_SECONDS = 5
 
 
-def upload_record_key(release_id):
+@dataclass(frozen=True)
+class Target:
+    environment: str
+    concurrency: str
+    pointers: tuple[str, ...]
+    bucket: str
+    public_base: str
+    receipts_bucket: str
+    audit_bucket: str
+    credentials: str
+    receipt_credentials: str
+    executor_token: str
+    operations_origin: str = ''
+    manual: bool = False
+    private_audit: bool = False
+    required_result_state: str = ''
+    protected_main: bool = False
+    claim_before_receipt: bool = False
+    endpoint: str | None = None
+
+
+TARGETS = {
+    'production': Target('scimap-candidates', 'termination-release-publication',
+                         ('website-release', 'latest-validated'), 'scimap-data', PUBLIC_BASE,
+                         RECORDS_BUCKET, RECORDS_BUCKET, 'R2_', 'R2_', 'PUBLISH_EXECUTOR_TOKEN', manual=True),
+    'staging': Target('scimap-staging-publish', 'termination-staging-release-publication',
+                      ('staging-release',), 'scimap-staging-selection', 'https://data-staging.scienceimpacts.org/terminations',
+                      'scimap-staging-receipts', 'scimap-staging-selection', 'R2_STAGING_', 'R2_STAGING_RECEIPTS_',
+                      'STAGING_PUBLISH_EXECUTOR_TOKEN', 'https://scimap-release-approval-staging.scimap.workers.dev',
+                      private_audit=True, required_result_state='published', protected_main=True,
+                      claim_before_receipt=True, endpoint=ENDPOINT),
+}
+PRODUCTION = TARGETS['production']
+APPROVAL_FIELDS = ('approved_by', 'reason', 'legacy_run_id', 'publish_request_id', 'expected_manifest_sha256')
+# Strip these from AWS subprocesses; only gh keeps GH_TOKEN.
+PRIVATE_ENV = ('GH_TOKEN', alerts.WEBHOOK_ENV, *(target.executor_token for target in TARGETS.values()))
+
+
+def resolve_target(name):
+    if name not in TARGETS:
+        raise ValueError('Unknown selector target; use production or staging')
+    return TARGETS[name]
+
+
+def read_dispatch(path):
+    inputs = json.loads(Path(path).read_text())['inputs']
+    return inputs, resolve_target(inputs['target'])
+
+
+def dispatch_field(inputs, field, target):
+    value = inputs.get(field, '')
+    if not isinstance(value, str):
+        raise ValueError(f'{field} must be a string')
+    return value.strip() if target.manual and field in APPROVAL_FIELDS else value
+
+
+def workflow_config(environ=os.environ):
+    """Resolve the dispatch before the workflow can enter a protected environment."""
+    inputs, target = read_dispatch(environ['GITHUB_EVENT_PATH'])
+    if target.protected_main and (environ['GITHUB_REPOSITORY'], environ['GITHUB_REF']) != (
+            'scienceimpacts/SciMap_Maps', 'refs/heads/main'):
+        raise ValueError('This selector target requires the upstream main branch')
+    slack_publish = bool(dispatch_field(inputs, 'publish_request_id', target))
+    legacy_receipt = target.manual and bool(dispatch_field(inputs, 'legacy_run_id', target)) and not slack_publish
+    with open(environ['GITHUB_OUTPUT'], 'a') as out:
+        for name in ('environment', 'concurrency', 'credentials', 'receipt_credentials', 'executor_token'):
+            print(f'{name}={getattr(target, name)}', file=out)
+        print(f'public_audit={str(not target.private_audit).lower()}', file=out)
+        print(f'slack_publish={str(slack_publish).lower()}', file=out)
+        print(f'legacy_receipt={str(legacy_receipt).lower()}', file=out)
+
+
+def upload_record_key(release_id, *, error_type=ValueError):
     if not re.fullmatch(r'[A-Za-z0-9._-]+', release_id) or release_id in ('.', '..'):
-        raise ValueError('Invalid release ID: use the published release folder name')
+        raise error_type('Invalid release ID: use the published release folder name')
     return f'records/releases/{release_id}/upload-record.json'
 
 
 class MissingObject(RuntimeError):
     pass
+
+
+class PrivateGuidance(RuntimeError):
+    """A failure message that names only public settings, safe to print for a private target."""
+
+
+class PreflightGuidance(RuntimeError):
+    """A fixed message for a failure before any Worker call. It needs no reconciliation."""
+
+
+@contextmanager
+def private_guidance(target, message):
+    try:
+        yield
+    except Exception as error:
+        if not target.private_audit or isinstance(error, PrivateGuidance):
+            raise
+        raise PrivateGuidance(message) from None
+
+
+def receipt_guidance(target):
+    prefix = target.receipt_credentials
+    return private_guidance(target, f'Could not verify the release; check the authorized durable receipt in '
+                                    f'{target.receipts_bucket}, the public manifest, and {prefix}ACCESS_KEY_ID / '
+                                    f'{prefix}SECRET_ACCESS_KEY')
+
+
+def guarded_prepare(prepare, target, upload):
+    with receipt_guidance(target):
+        return prepare(upload)
 
 
 def aws_s3(operation, bucket, *flags, credential_prefix='R2_', endpoint=None):
@@ -69,14 +170,16 @@ def aws_s3(operation, bucket, *flags, credential_prefix='R2_', endpoint=None):
     return result.stdout
 
 
-def receipt_for(release_id, legacy_run_id, scratch):
+def receipt_for(release_id, legacy_run_id, scratch, target=PRODUCTION):
     key = upload_record_key(release_id)
     path = scratch / 'upload-record.json'
     try:
-        aws_s3('get-object', RECORDS_BUCKET, '--key', key, path)
+        aws_s3('get-object', target.receipts_bucket, '--key', key, path, credential_prefix=target.receipt_credentials,
+               endpoint=target.endpoint)
     except MissingObject:
-        if not legacy_run_id:
-            raise RuntimeError(f'No durable receipt for {release_id}; supply legacy_run_id for a pre-existing release') from None
+        if not legacy_run_id or not target.manual:
+            hint = '; supply legacy_run_id for a pre-existing release' if target.manual else ''
+            raise RuntimeError(f'No durable receipt for {release_id}{hint}') from None
         env = {name: value for name, value in os.environ.items()
                if not name.startswith(('AWS_', 'R2_', 'RCLONE_')) and name not in PRIVATE_ENV[1:]}
         subprocess.run(['gh', 'run', 'download', legacy_run_id, '--repo', os.environ['GITHUB_REPOSITORY'],
@@ -92,37 +195,53 @@ def receipt_for(release_id, legacy_run_id, scratch):
     return path
 
 
-def object_key(remote_path):
-    prefix = f'r2:{PUBLIC_BUCKET}/terminations/'
-    if not remote_path.startswith(prefix):
-        raise ValueError('Unexpected selector destination')
-    return remote_path.removeprefix(f'r2:{PUBLIC_BUCKET}/')
+def selector_transport(operation, *args, target=PRODUCTION):
+    """Translate only the pinned selector's allowed operations for this bucket."""
+    remote = f'r2:{target.bucket}/'
+    keys = {f'terminations/{pointer}.json' for pointer in target.pointers}
 
+    def storage(operation, *flags):
+        with private_guidance(target, f'Selection storage {operation} failed; check {target.bucket} access and '
+                                      f'{target.credentials}ACCESS_KEY_ID / {target.credentials}SECRET_ACCESS_KEY'):
+            return aws_s3(operation, target.bucket, *flags, credential_prefix=target.credentials, endpoint=target.endpoint)
 
-def selector_transport(operation, *args):
-    """Translate the pinned selector's transport calls without changing its selection logic."""
-    if operation == 'lsf' and tuple(args[1:]) == ('--max-depth', '1'):
-        prefix = object_key(args[0])
-        listing = json.loads(aws_s3('list-objects-v2', PUBLIC_BUCKET, '--prefix', prefix, '--delimiter', '/'))
-        return '\n'.join(item['Key'].removeprefix(prefix) for item in listing.get('Contents', []))
-    if operation == 'cat' and len(args) == 1:
+    if operation == 'lsf' and args == (f'{remote}terminations/', '--max-depth', '1'):
+        flags = ('--prefix', next(iter(keys))) if len(keys) == 1 else ('--prefix', 'terminations/', '--delimiter', '/')
+        listing = json.loads(storage('list-objects-v2', *flags))
+        return '\n'.join(item['Key'].removeprefix('terminations/') for item in listing.get('Contents', []) if item['Key'] in keys)
+    if operation == 'cat' and len(args) == 1 and args[0].startswith(remote) and args[0][len(remote):] in keys:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'pointer.json'
-            aws_s3('get-object', PUBLIC_BUCKET, '--key', object_key(args[0]), path)
+            storage('get-object', '--key', args[0][len(remote):], path)
             return path.read_text()
-    if operation == 'copyto':
-        source, target, *headers = args
-        key = object_key(target)
+    if operation == 'copyto' and len(args) >= 2 and args[1].startswith(remote):
+        source, destination, *headers = args
+        key = destination[len(remote):]
         if not headers and re.fullmatch(r'terminations/selections/[0-9a-f]{32}\.json', key):
             flags = ('--if-none-match', '*')
         elif (headers == ['--header-upload', 'Cache-Control: no-cache', '--header-upload', 'Content-Type: application/json']
-              and key in {f'terminations/{pointer}.json' for pointer in POINTERS}):
+              and key in keys):
             flags = ('--cache-control', 'no-cache')
         else:
             raise ValueError('Unexpected selector write')
         # Never retry a pointer PUT whose result may be uncertain.
-        return aws_s3('put-object', PUBLIC_BUCKET, '--key', key, '--body', source, '--content-type', 'application/json', *flags)
+        return storage('put-object', '--key', key, '--body', source, '--content-type', 'application/json', *flags)
     raise ValueError(f'Unexpected selector operation: {operation}')
+
+
+def selector_fetch(fetch, target, release_id, pointer, url):
+    if url == f'{PUBLIC_BASE}/releases/{release_id}/manifest.json':
+        return fetch(url)
+    match = re.fullmatch(re.escape(f'{PUBLIC_BASE}/{pointer}.json?verify=') + r'([0-9a-f]{32})', url)
+    if not match:
+        raise ValueError('Unexpected selector readback URL')
+    with private_guidance(target, 'Could not fetch the public pointer after write; check the public readback endpoint'):
+        request = Request(f'{target.public_base}/{pointer}.json?verify={match[1]}', headers={'Cache-Control': 'no-cache', 'Accept': 'application/json'})
+        with build_opener(ProxyHandler({}), RefuseRedirects()).open(request, timeout=30) as response:
+            body = response.read(65537)
+        if len(body) > 65536:
+            raise RuntimeError('Pointer readback exceeds 64 KiB')
+        return body
 
 
 def slack_reason(request_id):
@@ -158,25 +277,27 @@ class PublishHandoff:
     """One Slack publish request's execution claim and result report to scimap-operations."""
 
     def __init__(self, request_id, release_id, manifest_sha256, environ=os.environ, opener=None, sleep=time.sleep,
-                 *, token_env=EXECUTOR_TOKEN_ENV, log_request=True):
+                 *, target=PRODUCTION):
+        error_type = PreflightGuidance if target.private_audit else ValueError
         if not REQUEST_ID.fullmatch(request_id):
-            raise ValueError('publish_request_id is not a valid publish request ID')
+            raise error_type('publish_request_id is not a valid publish request ID')
         if not MANIFEST_SHA256.fullmatch(manifest_sha256):
-            raise ValueError('expected_manifest_sha256 must be 64 lowercase hex characters')
-        upload_record_key(release_id)
+            raise error_type('expected_manifest_sha256 must be 64 lowercase hex characters')
+        upload_record_key(release_id, error_type=error_type)
         run_id, attempt = environ.get('GITHUB_RUN_ID', ''), environ.get('GITHUB_RUN_ATTEMPT', '')
         if not re.fullmatch(r'[1-9][0-9]{0,19}', run_id) or not re.fullmatch(r'[1-9][0-9]{0,3}', attempt):
-            raise ValueError('A publish request needs the GitHub run ID and attempt')
-        token = environ.get(token_env, '').strip()
+            raise error_type('A publish request needs the GitHub run ID and attempt')
+        token = environ.get(target.executor_token, '').strip()
         if not re.fullmatch(r'[\x21-\x7e]+', token):
-            raise ValueError(f'A publish request needs {token_env}')
-        self.base = f'{operations_origin(environ.get(OPERATIONS_URL_ENV, "").strip())}/v1/publish-requests/{request_id}'
+            raise error_type(f'A publish request needs {target.executor_token}')
+        origin = operations_origin(target.operations_origin or environ.get(OPERATIONS_URL_ENV, '').strip())
+        self.base = f'{origin}/v1/publish-requests/{request_id}'
         self.request_id, self.release_id, self.manifest_sha256 = request_id, release_id, manifest_sha256
         self.identity = {'releaseId': release_id, 'manifestSha256': manifest_sha256, 'runId': run_id, 'runAttempt': attempt}
         self._token = token
         self._open = opener or build_opener(ProxyHandler({}), RefuseRedirects()).open
         self._sleep = sleep
-        self._log_request = log_request
+        self._log_request = not target.private_audit
         self.claim_state = 'unclaimed'
 
     def __repr__(self):
@@ -236,12 +357,6 @@ class PublishHandoff:
         else:
             print('scimap-operations granted the publish request')
 
-    def transport(self, operation, *args):
-        """The selector's transport, with the claim placed immediately before its first write."""
-        if operation == 'copyto':
-            self.claim()
-        return selector_transport(operation, *args)
-
     def report(self, status):
         """Report this run's outcome from the selector's own audit status."""
         outcome = {'selected': 'selected', 'write_started': 'unconfirmed', 'unconfirmed': 'unconfirmed'}.get(
@@ -260,20 +375,27 @@ class PublishHandoff:
         return state
 
 
-def slack_request(args, environ=os.environ):
+def slack_request(args, target, environ=os.environ):
     """Validate a Slack publish request's run. Returns None for every manual run."""
     if args.publish_request_id:
-        return PublishHandoff(args.publish_request_id, args.release_id, args.expected_manifest_sha256, environ)
+        if not args.apply:
+            apply_option = 'dry_run=false' if hasattr(args, 'dispatch_event') else '--apply'
+            raise PreflightGuidance(f'A Slack publish request requires {apply_option}; a dry run does not contact the Worker')
+        handoff = PublishHandoff(args.publish_request_id, args.release_id, args.expected_manifest_sha256, environ, target=target)
+        if not target.manual:
+            refuse_unless_slack_publish(args, target)
+        return handoff
     if args.expected_manifest_sha256:
         raise ValueError('expected_manifest_sha256 is only for a Slack publish request; leave it empty for manual runs')
     return None
 
 
-def refuse_unless_slack_publish(args):
-    if args.pointer != 'website-release' or not args.apply:
-        raise ValueError('A Slack publish request can only apply website-release')
+def refuse_unless_slack_publish(args, target):
+    error_type = PreflightGuidance if target.private_audit else ValueError
+    if args.pointer != target.pointers[0]:
+        raise error_type(f'A Slack publish request can only apply {target.pointers[0]}')
     if args.legacy_run_id or args.approved_by or args.reason:
-        raise ValueError('A Slack publish request takes no legacy_run_id, approved_by or reason')
+        raise error_type('A Slack publish request takes no legacy_run_id, approved_by or reason')
 
 
 def recorded_status(record, audit):
@@ -286,55 +408,119 @@ def recorded_status(record, audit):
     return (audit or {}).get('status')
 
 
-def run(args, webhook):
+def reconciliation_suffix(target, record, audit_retained):
+    """Name the retained staging audit or the production record available for artifact upload."""
+    if target.private_audit:
+        return ' and the retained private audit' if audit_retained else ''
+    return ' and selection-record.json' if record.is_file() else ''
+
+
+def run(args, webhook=None):
+    target = resolve_target(args.target)
+    if args.pointer not in target.pointers:
+        error_type = PreflightGuidance if target.private_audit else ValueError
+        raise error_type('Pointer is not allowed for the selector target')
+    if not target.manual and not args.publish_request_id:
+        raise PreflightGuidance('This selector target requires a Slack publish request')
     failed = False
+    audit_retained = False
     record = Path(args.output) / 'selection-record.json'
     audit = None
     handoff = None
     try:
-        handoff = slack_request(args)
+        handoff = slack_request(args, target)
         if handoff:
-            refuse_unless_slack_publish(args)
+            if target.manual:
+                refuse_unless_slack_publish(args, target)
             args.approved_by, args.reason = SLACK_APPROVED_BY, slack_reason(args.publish_request_id)
-        if args.pointer == 'website-release' and not (args.approved_by and args.reason):
-            raise ValueError('website-release requires non-empty approved_by and reason')
+        if args.pointer == target.pointers[0] and not (args.approved_by and args.reason):
+            raise ValueError(f'{args.pointer} requires non-empty approved_by and reason')
         if args.legacy_run_id and not re.fullmatch(r'[1-9][0-9]*', args.legacy_run_id):
             raise ValueError('legacy_run_id must be a numeric GitHub Actions run ID')
         sys.path.insert(0, str(Path(args.scimap).resolve() / 'scripts'))
         import select_termination_release as selector
 
-        selector.remote = handoff.transport if handoff else selector_transport
+        if handoff and target.claim_before_receipt:
+            handoff.claim()
+
+        def transport(operation, *flags):
+            if handoff and not target.claim_before_receipt and operation == 'copyto':
+                handoff.claim()
+            return selector_transport(operation, *flags, target=target)
+
         with tempfile.TemporaryDirectory() as tmp:
-            receipt = receipt_for(args.release_id, args.legacy_run_id, Path(tmp))
-            if handoff and json.loads(receipt.read_text()).get('manifest_sha256') != handoff.manifest_sha256:
-                raise ValueError('The release manifest does not match the approved manifest; nothing was written')
-            flags = [f'--upload-record={receipt}', f'--pointer={args.pointer}',
-                     f'--approved-by={args.approved_by}', f'--reason={args.reason}']
+            with receipt_guidance(target):
+                receipt = receipt_for(args.release_id, args.legacy_run_id, Path(tmp), target)
+                if handoff and json.loads(receipt.read_text()).get('manifest_sha256') != handoff.manifest_sha256:
+                    raise ValueError('The release manifest does not match the approved manifest; nothing was written')
             if args.apply:
                 record.parent.mkdir(parents=True, exist_ok=False)
                 key = f"records/selections/{args.pointer}/{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}.json"
-                flags.extend(['--apply', f'--record={record}'])
+            remote, fetch = selector.remote, selector.fetch
+            selector.remote = transport
+            if target.public_base != PUBLIC_BASE:
+                selector.fetch = partial(selector_fetch, fetch, target, args.release_id, args.pointer)
+            if target.private_audit:
+                prepare = selector.prepare
+                selector.prepare = partial(guarded_prepare, prepare, target)
             try:
-                # Apply includes the pinned selector's full object-store and public readback checks.
-                audit = selector.select(selector.parse_args(flags))
+                # The pinned CLI enumerates only its original pointers; the validated target supplies the namespace.
+                with ExitStack() as output:
+                    if target.private_audit:
+                        sink = output.enter_context(open(os.devnull, 'w'))
+                        output.enter_context(redirect_stdout(sink))
+                    audit = selector.select(argparse.Namespace(
+                        upload_record=receipt, pointer=args.pointer, remote=f'r2:{target.bucket}', apply=args.apply,
+                        historical=False, approved_by=args.approved_by, reason=args.reason, record=record))
+            except BaseException as error:
+                failed = True
+                if target.private_audit and type(error) is RuntimeError:
+                    message = {
+                        'Object-store pointer differs after write': 'Authenticated R2 pointer differs after write',
+                        'Public pointer verification failed': 'Public pointer verification failed',
+                    }.get(str(error))
+                    if message:
+                        raise PrivateGuidance(message) from None
+                raise
             finally:
+                selector.remote, selector.fetch = remote, fetch
+                if target.private_audit:
+                    selector.prepare = prepare
                 if args.apply and record.is_file():
-                    audit = json.loads(record.read_text())
-                    aws_s3('put-object', RECORDS_BUCKET, '--key', key, '--body', record,
-                           '--content-type', 'application/json', '--if-none-match', '*')
+                    try:
+                        audit = json.loads(record.read_text())
+                    except (OSError, ValueError):
+                        if not target.private_audit:
+                            raise
+                    try:
+                        with private_guidance(target, f'Could not retain the private audit in {target.audit_bucket}; '
+                                                      'check the pointer before treating the publish as failed'):
+                            aws_s3('put-object', target.audit_bucket, '--key', key, '--body', record, '--content-type',
+                                   'application/json', '--if-none-match', '*', credential_prefix=target.credentials,
+                                   endpoint=target.endpoint)
+                        audit_retained = True
+                    except Exception:
+                        if not target.private_audit or not failed:
+                            raise
+                        print('::warning::Could not retain the selection audit in R2', file=sys.stderr)
     except BaseException:
         failed = True
         raise
     finally:
+        args.audit_retained = audit_retained
         unreported = None
         if handoff:
             try:
-                handoff.report(recorded_status(record, audit))
+                state = handoff.report(recorded_status(record, audit))
+                if not failed and target.required_result_state and state != target.required_result_state:
+                    raise CallbackError('Publish was not confirmed by scimap-operations')
             except Exception as error:  # keep the run's own failure; never retry the selection itself
                 unreported = error
-                print(f'::error::{error}. Do not publish again; reconcile the request from the selection record.',
+                detail = str(error) if not target.private_audit or isinstance(error, CallbackError) else type(error).__name__
+                extra = reconciliation_suffix(target, record, audit_retained)
+                print(f'::error::{detail}. Do not publish again; reconcile the request with the Worker and pointer{extra}.',
                       file=sys.stderr)
-        sent = alerts.send(webhook, notifications.selection_message(
+        sent = not webhook or alerts.send(webhook, notifications.selection_message(
             args.release_id, args.pointer, apply=args.apply, failed=failed or unreported is not None, audit=audit))
         if unreported and not failed:
             raise RuntimeError('Publish result was not recorded by scimap-operations') from unreported
@@ -343,16 +529,59 @@ def run(args, webhook):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('release-id', 'scimap', 'output'):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    dispatch = any(arg.partition('=')[0] == '--dispatch-event' for arg in argv)
+    parser = argparse.ArgumentParser(description=None if dispatch else __doc__, allow_abbrev=not dispatch)
+    if dispatch:
+        parser.add_argument('--dispatch-event', type=Path, required=True)
+    else:
+        parser.add_argument('--release-id', required=True)
+    for name in ('scimap', 'output'):
         parser.add_argument(f'--{name}', required=True)
-    parser.add_argument('--pointer', choices=POINTERS, default='website-release')
-    for name in ('approved-by', 'reason', 'legacy-run-id', 'publish-request-id', 'expected-manifest-sha256'):
-        parser.add_argument(f'--{name}', default='', type=str.strip)
-    parser.add_argument('--apply', action='store_true')
-    return parser.parse_args(argv)
+    if not dispatch:
+        parser.add_argument('--pointer', choices=PRODUCTION.pointers, default=PRODUCTION.pointers[0])
+        for field in APPROVAL_FIELDS:
+            parser.add_argument(f'--{field.replace("_", "-")}', type=str.strip, default='')
+        parser.add_argument('--apply', action='store_true')
+    args = parser.parse_args(argv)
+    if dispatch:
+        # Read dispatch values from the event, not a command line logged by Actions.
+        try:
+            inputs, target = read_dispatch(args.dispatch_event)
+            args.target = inputs['target']
+            for field in ('release_id', 'pointer', *APPROVAL_FIELDS):
+                setattr(args, field, dispatch_field(inputs, field, target))
+            if not target.manual and args.pointer != 'default':
+                raise ValueError
+            if args.pointer == 'default':
+                args.pointer = target.pointers[0]
+            if not args.release_id:
+                raise ValueError
+            dry_run = inputs.get('dry_run')
+            args.apply = dry_run is False or dry_run == 'false'
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            parser.error('A readable workflow dispatch event with valid selector inputs is required')
+    else:
+        args.target = 'production'
+    return args
+
+
+def main():
+    alerts.raise_on_sigterm()
+    args = parse_args()
+    target = resolve_target(args.target)
+    try:
+        run(args, None if target.private_audit else alerts.webhook_from_env())
+    except (Exception, KeyboardInterrupt) as error:
+        if isinstance(error, PreflightGuidance):
+            raise SystemExit(str(error)) from None
+        if not target.private_audit:
+            raise
+        # The runner is public; exception details can contain private receipts or pointer data.
+        detail = str(error) if isinstance(error, (PrivateGuidance, CallbackError)) else 'Private publish failed'
+        extra = reconciliation_suffix(target, None, getattr(args, 'audit_retained', False))
+        raise SystemExit(f'{detail}. Reconcile the request with the Worker and pointer{extra} before retrying.') from None
 
 
 if __name__ == '__main__':
-    alerts.raise_on_sigterm()
-    run(parse_args(), alerts.webhook_from_env())
+    main()

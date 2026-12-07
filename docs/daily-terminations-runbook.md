@@ -15,6 +15,8 @@ The runtime check requires AWS CLI v2 with `put-object --if-none-match` and
 `list-objects-v2 --no-paginate`. Memory and time for a full scientific run on the hosted runner were
 not measured. The first manual run below is how the team confirms they fit.
 
+## Release tooling pins
+
 Daily release tooling is pinned to `9c138a1c69db053a6492606fb70d1b43191a5cbb`,
 the comparison builder from https://github.com/clvcooke/scimap/pull/57. The
 builder emits a public projection instead of the raw run report. Before
@@ -36,10 +38,11 @@ and at the public URL.
 The release builder passes arguments to `terminations.py`, so it uses local
 mode and never invokes that script's legacy no-argument uploader.
 
-This pin is for the daily release scripts, not the deployed website. The
-separate `select-termination-release.yml` keeps its own pin and existing AWS
-CLI transport. Neither workflow deploys website code. Review and test each pin
-before updating the workflow that uses it.
+This pin is for the daily release scripts, not the deployed website. Both targets
+of the selector workflow use the AWS CLI transport and get their website selector
+from the [shared checkout action](../.github/actions/checkout-termination-selector/action.yml).
+The Python 3.12 validation job uses that same action for offline selector checks.
+Neither workflow deploys website code. Review and test each pin before updating it.
 
 Uploading an immutable release does not itself move either shared pointer.
 The daily workflow only moves `latest-validated.json` after a non-historical
@@ -139,7 +142,7 @@ If `retain-upload-record` fails, the release may already exist publicly. The
 daily run fails before moving `latest-validated`. Check private diagnostics and
 private `PutObject` access; don't try to overwrite the immutable release.
 
-To rehearse Slack approval and website selection for an uploaded release, use the separate [isolated staging publication runbook](staging-termination-publish.md).
+To rehearse Slack approval and website selection for an uploaded release, follow the [isolated staging publication runbook](staging-termination-publish.md).
 
 ## Enable daily Slack review cards
 
@@ -179,9 +182,10 @@ does not enable Slack Publish or change the public website selection.
 1. In `scienceimpacts/SciMap_Maps`, go to **Actions → Publish or roll back
    website dataset → Run workflow**. GitHub only offers the button once
    `.github/workflows/select-termination-release.yml` is on the default branch.
-2. Enter the exact `release_id` from the Slack review card or private `daily-report.json`. Leave
-   `pointer` at `website-release` to change what the site displays. Use
-   `latest-validated` only to change the daily pointer; it refuses older cutoffs.
+2. Leave `target` at `production` (`scimap-candidates`) and enter the exact
+   `release_id` from the Slack review card or private `daily-report.json`. Leave
+   `pointer` at `default` to select `website-release`. Use `latest-validated`
+   only to change the daily pointer; it refuses older cutoffs.
 3. Enter the actual `approved_by` and `reason` (both required for website
    selection, even for a dry run). The pinned selector includes these values
    in the public pointer, so don't enter credentials or private notes.
@@ -196,10 +200,11 @@ does not enable Slack Publish or change the public website selection.
    Rollback is the same button, with the earlier approved release ID.
 
 No artifact is needed for releases with durable receipts. For older releases
-only, enter `legacy_run_id`; it is used if the private receipt is missing. The
-run must still have its original, unexpired artifact. The workflow verifies that
-the receipt is for the exact requested release. These two legacy receipts were
-verified in the following runs:
+only, enter `legacy_run_id` and leave `publish_request_id` empty. Only this
+production route gets `actions: read` to download an artifact if the private
+receipt is missing. The run must still have its original, unexpired artifact.
+The workflow verifies that the receipt is for the exact requested release.
+These two legacy receipts were verified in the following runs:
 
 | Release ID | `legacy_run_id` |
 | --- | --- |
@@ -222,7 +227,7 @@ or Slack notification failed. Read the public pointer before retrying.
 For production Slack Publish, the scimap-operations service starts this same
 workflow when an authorized publisher clicks **Publish** in Slack after every
 required approval. It sets
-`release_id`, `pointer=website-release`, `dry_run=false`,
+`target=production`, `release_id`, `pointer=website-release`, `dry_run=false`,
 `expected_manifest_sha256` and `publish_request_id`, and nothing else. Leave
 the last two empty for manual runs; a run with only one of them is refused
 before it reads storage. Manual selection and rollback work as described
@@ -230,14 +235,17 @@ above.
 
 With a `publish_request_id`, the run refuses unless it applies
 `website-release` with no `approved_by`, `reason` or `legacy_run_id`, and the
-durable receipt's `manifest_sha256` equals `expected_manifest_sha256`. The
+durable receipt's `manifest_sha256` equals `expected_manifest_sha256`. A Slack
+dry run is refused without contacting the Worker or accessing storage. The
 public pointer records `approved_by: SCIMaP Slack approval` and
 `reason: scimap-operations publish request <id>`, never Slack user IDs or free
-text. Immediately before its first write the run asks
-`<SCIMAP_OPERATIONS_URL>/v1/publish-requests/<id>/execution` for permission.
-That service rechecks the approvals and publisher and grants one run attempt.
-Anything but an exact grant stops the run with nothing written. After the
-selector finishes or fails, the run reports `selected`,
+text. After verifying the receipt and public manifest and reading the current
+pointer, the selector asks
+`<SCIMAP_OPERATIONS_URL>/v1/publish-requests/<id>/execution` for permission
+immediately before its first write to `scimap-data`. The service rechecks the
+approvals and publisher and grants one run attempt. Without an exact grant,
+no history or pointer is written to `scimap-data`. After the selector
+finishes or fails, the run reports `selected`,
 `failed_before_write` or `unconfirmed` to `/result`, and the service reads
 the public pointer itself before it records the request as published. The
 token is only sent to that HTTPS origin, never through a redirect or proxy,
@@ -245,9 +253,9 @@ and is not printed.
 
 A failed Slack Publish run is never retried by re-running it: the service
 grants only one run attempt per request. If the run says the result was not
-recorded, or reports `unconfirmed`, read the pointer and the retained
-`selection-record.json`, then reconcile the request in scimap-operations
-before anyone publishes again.
+recorded, or reports `unconfirmed`, read the pointer and, when the run
+retained one, `selection-record.json`, then reconcile the request in
+scimap-operations before anyone publishes again.
 
 ### Manual fallback
 

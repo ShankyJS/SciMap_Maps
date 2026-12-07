@@ -30,7 +30,7 @@ class SelectionTests(unittest.TestCase):
         with patch.object(selection, 'aws_s3') as aws:
             self.assertEqual(selection.receipt_for('release-B', '1234', self.root), self.receipt)
             aws.assert_called_once_with('get-object', 'scimap-private-inputs', '--key',
-                                        'records/releases/release-B/upload-record.json', self.receipt)
+                                        'records/releases/release-B/upload-record.json', self.receipt, credential_prefix='R2_', endpoint=None)
             with self.assertRaisesRegex(ValueError, 'does not match'):
                 selection.receipt_for('other', '', self.root)
             with self.assertRaisesRegex(ValueError, 'Invalid release ID'):
@@ -84,7 +84,7 @@ class SelectionTests(unittest.TestCase):
             self.assertIn('Website selection needs attention', send.call_args.args[1])
             aws.assert_not_called()
 
-    def exercise_selector(self, apply, fail=False, latest=False):
+    def exercise_selector(self, apply, fail=False, latest=False, audit_failure=False):
         if latest:
             self.args.pointer = 'latest-validated'
         self.args.apply = apply
@@ -92,35 +92,46 @@ class SelectionTests(unittest.TestCase):
         audit = {'status': 'unconfirmed' if fail else ('selected' if apply else 'prepared'),
                  'previous': None if latest else {'release_id': 'release-A'},
                  'selection': {'release_id': 'release-B'}}
+        audit_bytes = json.dumps(audit).encode()
+        uploaded = []
 
-        def select(flags):
-            self.assertEqual('--apply' in flags, apply)
-            self.assertIn(f'--pointer={self.args.pointer}', flags)
-            self.assertIn(f'--upload-record={self.receipt}', flags)
+        def upload(_operation, _bucket, *flags, **kwargs):
+            uploaded.append(Path(flags[flags.index('--body') + 1]).read_bytes())
+            if audit_failure:
+                raise RuntimeError('audit upload failed')
+
+        def select(args):
+            self.assertEqual(args.apply, apply)
+            self.assertEqual(args.pointer, 'latest-validated' if latest else 'website-release')
+            self.assertEqual(args.upload_record, self.receipt)
+            self.assertEqual(args.remote, 'r2:scimap-data')
+            print('selection preview')
             if apply:
-                self.assertIn(f'--record={record}', flags)
-                record.write_text(json.dumps(audit))
+                self.assertEqual(args.record, record)
+                record.write_bytes(audit_bytes)
             if fail:
                 raise RuntimeError('Public pointer verification failed')
             return audit
 
-        selector = SimpleNamespace(parse_args=lambda flags: flags, select=select)
+        selector = SimpleNamespace(remote=None, fetch=None, select=select)
         with patch.dict(os.environ, {'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '2',
                                      'GITHUB_SERVER_URL': 'https://github.com', 'GITHUB_REPOSITORY': 'owner/repo'}), \
              patch.dict(sys.modules, {'select_termination_release': selector}), patch.object(sys, 'path', sys.path.copy()), \
              patch.object(selection, 'receipt_for', return_value=self.receipt), \
-             patch.object(selection, 'aws_s3') as aws, patch.object(selection.alerts, 'send') as send:
-            if fail:
-                with self.assertRaisesRegex(RuntimeError, 'verification failed'):
+             patch.object(selection, 'open', create=True, side_effect=PermissionError('output sink is unavailable')), \
+             patch.object(selection, 'aws_s3', side_effect=upload) as aws, patch.object(selection.alerts, 'send') as send, \
+             redirect_stdout(io.StringIO()) as stdout:
+            if fail or audit_failure:
+                with self.assertRaisesRegex(RuntimeError, 'audit upload failed' if audit_failure else 'verification failed'):
                     selection.run(self.args, 'webhook')
             else:
                 selection.run(self.args, 'webhook')
-            self.assertIs(selector.remote, selection.selector_transport)
+            self.assertEqual(stdout.getvalue(), 'selection preview\n')
             if apply:
-                self.assertEqual(json.loads(record.read_text()), audit)
+                self.assertEqual(uploaded, [audit_bytes])
                 aws.assert_called_once_with('put-object', 'scimap-private-inputs', '--key',
                                             'records/selections/website-release/123-2.json', '--body', record,
-                                            '--content-type', 'application/json', '--if-none-match', '*')
+                                            '--content-type', 'application/json', '--if-none-match', '*', credential_prefix='R2_', endpoint=None)
             else:
                 self.assertFalse(record.exists())
                 aws.assert_not_called()
@@ -149,12 +160,16 @@ class SelectionTests(unittest.TestCase):
     def test_readback_failure_fails_run_but_retains_audit(self):
         self.exercise_selector(apply=True, fail=True)
 
+    def test_production_audit_upload_failure_takes_precedence_over_readback_failure(self):
+        self.exercise_selector(apply=True, fail=True, audit_failure=True)
+
     def test_pointer_transport_sets_json_and_no_cache(self):
         with patch.object(selection, 'aws_s3') as aws:
             selection.selector_transport('copyto', self.receipt, 'r2:scimap-data/terminations/website-release.json',
                                          '--header-upload', 'Cache-Control: no-cache', '--header-upload', 'Content-Type: application/json')
             aws.assert_called_once_with('put-object', 'scimap-data', '--key', 'terminations/website-release.json',
-                                        '--body', self.receipt, '--content-type', 'application/json', '--cache-control', 'no-cache')
+                                        '--body', self.receipt, '--content-type', 'application/json', '--cache-control', 'no-cache',
+                                        credential_prefix='R2_', endpoint=None)
 
 
 MANIFEST = 'a' * 64
@@ -204,14 +219,17 @@ class FakeStore:
         self.events, self.fail_pointer = events, fail_pointer
         self.objects = {('scimap-data', 'terminations/website-release.json'): json.dumps(pointer)}
 
-    def __call__(self, operation, bucket, *flags):
+    def __call__(self, operation, bucket, *flags, **credentials):
         flags = list(map(str, flags))
         if operation == 'list-objects-v2':
+            self.events.append(('list', bucket, tuple(flags)))
             prefix = flags[flags.index('--prefix') + 1]
             keys = [key for (name, key) in self.objects if name == bucket and key.startswith(prefix)]
             return json.dumps({'Contents': [{'Key': key} for key in keys]})
         if operation == 'get-object':
-            Path(flags[-1]).write_text(self.objects[(bucket, flags[flags.index('--key') + 1])])
+            key = flags[flags.index('--key') + 1]
+            self.events.append(('read', bucket, key))
+            Path(flags[-1]).write_text(self.objects[(bucket, key)])
             return '{}'
         if operation == 'put-object':
             key = flags[flags.index('--key') + 1]
@@ -225,28 +243,27 @@ class FakeStore:
 
 def synthetic_selector(public_ok=True):
     """Follows the pinned website selector's order: reads, prepared record, audit copy, pointer, readbacks."""
-    module = SimpleNamespace(parse_args=lambda flags: dict(flag.lstrip('-').split('=', 1) if '=' in flag
-                                                            else (flag.lstrip('-'), True) for flag in flags))
+    module = SimpleNamespace(remote=None, fetch=None)
 
     def select(args):
-        receipt = json.loads(Path(args['upload-record']).read_text())
+        receipt = json.loads(args.upload_record.read_text())
         selection = {'release_id': receipt['release_id'], 'manifest_sha256': receipt['manifest_sha256'],
                      'manifest_url': f"https://data.scienceimpacts.org/terminations/releases/{receipt['release_id']}/manifest.json",
-                     'approved_by': args['approved-by'], 'reason': args['reason']}
-        target = f"r2:scimap-data/terminations/{args['pointer']}.json"
-        names = module.remote('lsf', 'r2:scimap-data/terminations/', '--max-depth', '1').splitlines()
-        old = json.loads(module.remote('cat', target)) if f"{args['pointer']}.json" in names else None
-        audit = {'status': 'prepared', 'pointer': args['pointer'], 'previous': old, 'selection': selection}
-        if not args.get('apply'):
+                     'approved_by': args.approved_by, 'reason': args.reason}
+        target = f'{args.remote}/terminations/{args.pointer}.json'
+        names = module.remote('lsf', f'{args.remote}/terminations/', '--max-depth', '1').splitlines()
+        old = json.loads(module.remote('cat', target)) if f'{args.pointer}.json' in names else None
+        audit = {'status': 'prepared', 'pointer': args.pointer, 'previous': old, 'selection': selection}
+        if not args.apply:
             return audit
-        record = Path(args['record'])
+        record = args.record
         with record.open('x') as output:
             json.dump(audit, output)
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 history, pointer = Path(tmp) / 'audit.json', Path(tmp) / 'pointer.json'
                 history.write_text(json.dumps(audit))
-                module.remote('copyto', history, 'r2:scimap-data/terminations/selections/' + 'f' * 32 + '.json')
+                module.remote('copyto', history, f'{args.remote}/terminations/selections/' + 'f' * 32 + '.json')
                 pointer.write_text(json.dumps(selection))
                 audit['status'] = 'write_started'
                 record.write_text(json.dumps(audit))
@@ -292,11 +309,15 @@ class SlackPublishRequestTests(unittest.TestCase):
         def handoff(*positional, **keywords):
             return real_handoff(*positional, **{**keywords, 'opener': operations, 'sleep': lambda seconds: None})
 
+        def receipt_for(*args):
+            self.events.append(('receipt',))
+            return self.receipt
+
         out, err = io.StringIO(), io.StringIO()
         with patch.dict(os.environ, env, clear=True), \
              patch.dict(sys.modules, {'select_termination_release': self.selector}), patch.object(sys, 'path', sys.path.copy()), \
              patch.object(selection, 'PublishHandoff', side_effect=handoff), \
-             patch.object(selection, 'receipt_for', return_value=self.receipt), \
+             patch.object(selection, 'receipt_for', side_effect=receipt_for), \
              patch.object(selection, 'aws_s3', side_effect=self.store), \
              patch.object(selection.alerts, 'send', return_value=True) as send, \
              redirect_stdout(out), redirect_stderr(err):
@@ -318,9 +339,13 @@ class SlackPublishRequestTests(unittest.TestCase):
     def test_claim_precedes_the_first_write_and_the_pointer_names_the_request(self):
         message = self.publish()
         self.assertEqual(self.events, [
+            ('receipt',),
+            ('list', 'scimap-data', ('--prefix', 'terminations/', '--delimiter', '/')),
+            ('read', 'scimap-data', 'terminations/website-release.json'),
             ('callback', 'execution', None),
             ('write', 'scimap-data', 'terminations/selections/' + 'f' * 32 + '.json'),
             ('write', 'scimap-data', 'terminations/website-release.json'),
+            ('read', 'scimap-data', 'terminations/website-release.json'),
             ('write', 'scimap-private-inputs', 'records/selections/website-release/9001-1.json'),
             ('callback', 'result', 'selected'),
         ])
@@ -336,15 +361,19 @@ class SlackPublishRequestTests(unittest.TestCase):
         self.assertIn('Website dataset selection verified', message)
         self.assertIn('scimap-operations recorded published', self.output)
 
-    def test_wrong_manifest_is_refused_before_any_claim_or_write(self):
+    def test_wrong_receipt_hash_is_refused_before_the_claim_or_any_write(self):
         self.receipt.write_text(json.dumps({'release_id': 'release-B', 'status': 'published', 'manifest_sha256': 'b' * 64}))
         message = self.publish(error='does not match the approved manifest')
         self.assertEqual(self.public_writes(), [])
-        self.assertEqual([call.call for call in self.operations.calls], ['result'])
-        self.assertEqual(self.outcomes(), ['failed_before_write'])
+        self.assertEqual(self.events, [('receipt',), ('callback', 'result', 'failed_before_write')])
         self.assertIn('needs attention', message)
 
-    def test_refused_stale_or_unauthorized_claims_write_nothing(self):
+    def test_manifest_verification_failure_does_not_claim_or_write(self):
+        with patch.object(self.selector, 'select', side_effect=ValueError('public manifest did not verify')):
+            self.publish(error='public manifest did not verify')
+        self.assertEqual(self.events, [('receipt',), ('callback', 'result', 'failed_before_write')])
+
+    def test_refused_stale_or_unauthorized_claims_do_not_write_public_objects(self):
         for status, body in [(409, {'error': 'execution_refused'}), (409, {'error': 'already_claimed'}),
                              (409, {'error': 'identity_mismatch'}), (409, {'error': 'not_dispatched'}),
                              (401, {'error': 'unauthorized'}), (404, {'error': 'not_found'}),
@@ -378,14 +407,21 @@ class SlackPublishRequestTests(unittest.TestCase):
         self.assertEqual(len([event for event in self.public_writes() if event[2].endswith('website-release.json')]), 1)
         self.assertEqual(self.outcomes(), ['selected'])
 
-    def test_unreachable_operations_service_writes_nothing(self):
+    def test_unreachable_operations_service_does_not_write_public_objects(self):
         self.operations.replies['execution'] = [OSError('network unreachable')]
         self.operations.replies['result'] = [OSError('network unreachable')]
         message = self.publish(error='no response')
         self.assertEqual(self.public_writes(), [])
         self.assertEqual(len(self.operations.calls), 6)
         self.assertIn('needs attention', message)
-        self.assertIn('Do not publish again', self.output)
+        self.assertIn('Do not publish again; reconcile the request with the Worker and pointer and selection-record.json.', self.output)
+
+    def test_unreported_receipt_failure_does_not_point_to_a_missing_record(self):
+        self.receipt.write_text('{}')
+        self.operations.replies['result'] = [OSError('network unreachable')]
+        self.publish(error='does not match the approved manifest')
+        self.assertIn('Do not publish again; reconcile the request with the Worker and pointer.', self.output)
+        self.assertNotIn('selection-record.json', self.output)
 
     def test_one_claim_per_run_even_with_two_writes(self):
         self.publish()
@@ -418,6 +454,7 @@ class SlackPublishRequestTests(unittest.TestCase):
                 self.assertEqual(len([event for event in self.public_writes() if event[2].endswith('website-release.json')]), 1)
                 self.assertEqual(len(self.outcomes()), 1 if reply == (409, {'error': 'not_executing'}) else 3)
                 self.assertIn('needs attention', message)
+                self.assertIn('reconcile the request with the Worker and pointer and selection-record.json', self.output)
 
     def test_an_unreadable_selection_record_is_reported_as_unconfirmed(self):
         record = self.root / 'selection-record.json'
@@ -428,11 +465,35 @@ class SlackPublishRequestTests(unittest.TestCase):
             record.write_text(text)
             self.assertEqual(selection.recorded_status(record, None), status)
 
+    def test_production_truncated_record_fails_decoding_and_reports_unconfirmed(self):
+        select = self.selector.select
+
+        def interrupted(args):
+            select(args)
+            args.record.write_text('{"status": "write_started"')
+            raise RuntimeError('interrupted after the pointer write')
+
+        self.selector.select = interrupted
+        self.publish(error="Expecting ',' delimiter")
+        self.assertNotIn(('write', 'scimap-private-inputs', 'records/selections/website-release/9001-1.json'), self.events)
+        self.assertEqual(self.outcomes(), ['unconfirmed'])
+
+    def test_manual_cli_pointer_and_abbreviations_match_the_original_interface(self):
+        base = ['--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}']
+        self.assertEqual(selection.parse_args(base).pointer, 'website-release')
+        self.assertEqual(selection.parse_args([*base, f'--e={MANIFEST}']).expected_manifest_sha256, MANIFEST)
+        for pointer in ('', 'staging-release', 'default'):
+            with self.subTest(pointer=pointer), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                selection.parse_args([*base, f'--pointer={pointer}'])
+
+    def test_legacy_slack_dry_run_has_no_worker_callbacks_or_storage_access(self):
+        args = selection.parse_args(['--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}',
+                                     f'--publish-request-id={REQUEST}', f'--expected-manifest-sha256={MANIFEST}'])
+        self.publish(args, error='requires --apply;')
+        self.assertEqual(self.events, [])
+
     def test_slack_requests_only_apply_the_website_pointer_without_free_text(self):
-        for extra, args in [('dry run', selection.parse_args([
-                                '--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}',
-                                f'--publish-request-id={REQUEST}', f'--expected-manifest-sha256={MANIFEST}'])),
-                            ('latest', self.args('--pointer=latest-validated')),
+        for extra, args in [('latest', self.args('--pointer=latest-validated')),
                             ('legacy', self.args('--legacy-run-id=1234')),
                             ('approver', self.args('--approved-by=U012345')),
                             ('reason', self.args('--reason=free text'))]:
@@ -441,10 +502,29 @@ class SlackPublishRequestTests(unittest.TestCase):
                 self.publish(args, error='A Slack publish request')
                 self.assertEqual(self.events, [('callback', 'result', 'failed_before_write')])
 
+    def test_invalid_production_token_raises_value_error_in_both_cli_modes(self):
+        event = self.root / 'event.json'
+        event.write_text(json.dumps({'inputs': {'target': 'production', 'release_id': 'release-B', 'pointer': 'default',
+                                                'publish_request_id': REQUEST, 'expected_manifest_sha256': MANIFEST,
+                                                'dry_run': 'false'}}))
+        modes = (
+            ['--release-id=release-B', f'--publish-request-id={REQUEST}', f'--expected-manifest-sha256={MANIFEST}', '--apply'],
+            ['--dispatch-event', str(event)],
+        )
+        with patch.object(selection.alerts, 'raise_on_sigterm'), patch.object(selection.alerts, 'webhook_from_env', return_value=None), \
+             patch.object(selection.PublishHandoff, 'post') as post, patch.object(selection, 'aws_s3') as aws:
+            for mode in modes:
+                for token in ('', 'a b'):
+                    argv = ['selector', *mode, f'--scimap={self.root}', f'--output={self.root / "audit"}']
+                    with self.subTest(mode=mode[0], token=token), patch.object(sys, 'argv', argv), \
+                         patch.dict(os.environ, {**ENV, 'PUBLISH_EXECUTOR_TOKEN': token}, clear=True):
+                        with self.assertRaisesRegex(ValueError, r'needs PUBLISH_EXECUTOR_TOKEN$'):
+                            selection.main()
+            post.assert_not_called()
+            aws.assert_not_called()
+
     def test_invalid_request_configuration_never_calls_back_or_reads_storage(self):
         cases = {
-            'token': {**ENV, 'PUBLISH_EXECUTOR_TOKEN': ''},
-            'token whitespace': {**ENV, 'PUBLISH_EXECUTOR_TOKEN': 'a b'},
             'run': {**ENV, 'GITHUB_RUN_ATTEMPT': ''},
             'url missing': {**ENV, 'SCIMAP_OPERATIONS_URL': ''},
             'http': {**ENV, 'SCIMAP_OPERATIONS_URL': 'http://ops.example.org'},
@@ -522,7 +602,7 @@ class CallbackTransportTests(unittest.TestCase):
             handoff.claim()
         self.assertEqual(RedirectHandler.seen, [(f'/v1/publish-requests/{REQUEST}/execution', f'Bearer {TOKEN}')])
         with self.assertRaisesRegex(selection.CallbackError, 'was not granted'):
-            handoff.transport('copyto', 'pointer.json', 'r2:scimap-data/terminations/website-release.json')
+            handoff.claim()
         self.assertEqual(len(RedirectHandler.seen), 1)
 
     def test_the_token_is_not_in_the_handoff_representation(self):
