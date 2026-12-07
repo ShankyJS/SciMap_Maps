@@ -221,6 +221,7 @@ class TargetBoundaryTests(unittest.TestCase):
             req = opener.return_value.open.call_args.args[0]
             self.assertEqual(req.full_url, f'{PUBLIC_URL}?verify={nonce}')
             self.assertEqual(req.get_header('Cache-control'), 'no-cache')
+            self.assertEqual(req.get_header('User-agent'), 'scimap-release-selector')
             handler = opener.call_args.args[1]
             self.assertIsNone(handler.redirect_request(None, None, 302, '', {}, base))
             for pointer in ('website-release', 'latest-validated'):
