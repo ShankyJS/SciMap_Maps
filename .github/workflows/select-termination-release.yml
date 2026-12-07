@@ -58,15 +58,14 @@ jobs:
       receipt_credentials: ${{ steps.target.outputs.receipt_credentials }}
       executor_token: ${{ steps.target.outputs.executor_token }}
       public_audit: ${{ steps.target.outputs.public_audit }}
-      legacy_receipt: ${{ inputs.target == 'production' && inputs.legacy_run_id != '' && inputs.publish_request_id == '' }}
+      slack_publish: ${{ steps.target.outputs.slack_publish }}
+      legacy_receipt: ${{ steps.target.outputs.legacy_receipt }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Resolve the allowlisted target without secrets
         id: target
-        env:
-          SELECTOR_TARGET: ${{ inputs.target }}
         run: python3 -c 'from select_published_termination_release import workflow_config; workflow_config()'
         working-directory: scripts
 
@@ -104,7 +103,7 @@ jobs:
           R2_SELECTOR_SECRET: ${{ secrets[format('{0}SECRET_ACCESS_KEY', needs.configure.outputs.credentials)] }}
           R2_RECEIPT_ACCESS: ${{ secrets[format('{0}ACCESS_KEY_ID', needs.configure.outputs.receipt_credentials)] }}
           R2_RECEIPT_SECRET: ${{ secrets[format('{0}SECRET_ACCESS_KEY', needs.configure.outputs.receipt_credentials)] }}
-          SELECTOR_EXECUTOR_TOKEN: ${{ inputs.publish_request_id != '' && secrets[needs.configure.outputs.executor_token] || '' }}
+          SELECTOR_EXECUTOR_TOKEN: ${{ needs.configure.outputs.slack_publish == 'true' && secrets[needs.configure.outputs.executor_token] || '' }}
         run: |
           export "${CREDENTIAL_PREFIX}ACCESS_KEY_ID=$R2_SELECTOR_ACCESS" "${CREDENTIAL_PREFIX}SECRET_ACCESS_KEY=$R2_SELECTOR_SECRET"
           export "${RECEIPT_PREFIX}ACCESS_KEY_ID=$R2_RECEIPT_ACCESS" "${RECEIPT_PREFIX}SECRET_ACCESS_KEY=$R2_RECEIPT_SECRET"

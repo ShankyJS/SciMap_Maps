@@ -69,6 +69,7 @@ TARGETS = {
                       claim_before_receipt=True, endpoint=ENDPOINT),
 }
 PRODUCTION = TARGETS['production']
+APPROVAL_FIELDS = ('approved_by', 'reason', 'legacy_run_id', 'publish_request_id', 'expected_manifest_sha256')
 # Strip these from AWS subprocesses; only gh keeps GH_TOKEN.
 PRIVATE_ENV = ('GH_TOKEN', alerts.WEBHOOK_ENV, *(target.executor_token for target in TARGETS.values()))
 
@@ -79,16 +80,32 @@ def resolve_target(name):
     return TARGETS[name]
 
 
+def read_dispatch(path):
+    inputs = json.loads(Path(path).read_text())['inputs']
+    return inputs, resolve_target(inputs['target'])
+
+
+def dispatch_field(inputs, field, target):
+    value = inputs.get(field, '')
+    if not isinstance(value, str):
+        raise ValueError(f'{field} must be a string')
+    return value.strip() if target.manual and field in APPROVAL_FIELDS else value
+
+
 def workflow_config(environ=os.environ):
     """Resolve the dispatch before the workflow can enter a protected environment."""
-    target = resolve_target(environ['SELECTOR_TARGET'])
+    inputs, target = read_dispatch(environ['GITHUB_EVENT_PATH'])
     if target.protected_main and (environ['GITHUB_REPOSITORY'], environ['GITHUB_REF']) != (
             'scienceimpacts/SciMap_Maps', 'refs/heads/main'):
         raise ValueError('This selector target requires the upstream main branch')
+    slack_publish = bool(dispatch_field(inputs, 'publish_request_id', target))
+    legacy_receipt = target.manual and bool(dispatch_field(inputs, 'legacy_run_id', target)) and not slack_publish
     with open(environ['GITHUB_OUTPUT'], 'a') as out:
         for name in ('environment', 'concurrency', 'credentials', 'receipt_credentials', 'executor_token'):
             print(f'{name}={getattr(target, name)}', file=out)
         print(f'public_audit={str(not target.private_audit).lower()}', file=out)
+        print(f'slack_publish={str(slack_publish).lower()}', file=out)
+        print(f'legacy_receipt={str(legacy_receipt).lower()}', file=out)
 
 
 def upload_record_key(release_id, *, error_type=ValueError):
@@ -521,24 +538,19 @@ def parse_args(argv=None):
         parser.add_argument('--release-id', required=True)
     for name in ('scimap', 'output'):
         parser.add_argument(f'--{name}', required=True)
-    approval_fields = ('approved_by', 'reason', 'legacy_run_id', 'publish_request_id', 'expected_manifest_sha256')
     if not dispatch:
         parser.add_argument('--pointer', choices=PRODUCTION.pointers, default=PRODUCTION.pointers[0])
-        for field in approval_fields:
+        for field in APPROVAL_FIELDS:
             parser.add_argument(f'--{field.replace("_", "-")}', type=str.strip, default='')
         parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
     if dispatch:
         # Read dispatch values from the event, not a command line logged by Actions.
         try:
-            inputs = json.loads(args.dispatch_event.read_text())['inputs']
+            inputs, target = read_dispatch(args.dispatch_event)
             args.target = inputs['target']
-            target = resolve_target(args.target)
-            for field in ('release_id', 'pointer', *approval_fields):
-                value = inputs.get(field, '')
-                if not isinstance(value, str):
-                    raise ValueError
-                setattr(args, field, value.strip() if target.manual and field in approval_fields else value)
+            for field in ('release_id', 'pointer', *APPROVAL_FIELDS):
+                setattr(args, field, dispatch_field(inputs, field, target))
             if not target.manual and args.pointer != 'default':
                 raise ValueError
             if args.pointer == 'default':

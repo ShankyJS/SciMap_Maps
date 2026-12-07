@@ -34,20 +34,47 @@ def dispatch_args(path, scimap, output, release='release-B', request=REQUEST, di
 class TargetBoundaryTests(unittest.TestCase):
     def test_workflow_resolves_environment_and_secrets_before_entering_protected_job(self):
         output = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'outputs'
-        env = {'GITHUB_OUTPUT': str(output), 'GITHUB_REPOSITORY': 'ShankyJS/SciMap_Maps', 'GITHUB_REF': 'refs/heads/main'}
+        event = output.with_name('event.json')
+        env = {'GITHUB_OUTPUT': str(output), 'GITHUB_EVENT_PATH': str(event),
+               'GITHUB_REPOSITORY': 'ShankyJS/SciMap_Maps', 'GITHUB_REF': 'refs/heads/main'}
         for target in ('typo', 'staging'):
+            event.write_text(json.dumps({'inputs': {'target': target}}))
             with self.subTest(target=target), self.assertRaises(ValueError):
-                staging.workflow_config({**env, 'SELECTOR_TARGET': target})
+                staging.workflow_config(env)
             self.assertFalse(output.exists())
         for target, environment, prefix, receipts, token, public in (
             ('production', 'scimap-candidates', 'R2_', 'R2_', 'PUBLISH_EXECUTOR_TOKEN', 'true'),
             ('staging', 'scimap-staging-publish', 'R2_STAGING_', 'R2_STAGING_RECEIPTS_', 'STAGING_PUBLISH_EXECUTOR_TOKEN', 'false'),
         ):
             output.write_text('')
-            staging.workflow_config({**env, 'SELECTOR_TARGET': target, 'GITHUB_REPOSITORY': 'scienceimpacts/SciMap_Maps'})
+            event.write_text(json.dumps({'inputs': {'target': target}}))
+            staging.workflow_config({**env, 'GITHUB_REPOSITORY': 'scienceimpacts/SciMap_Maps'})
             config = dict(line.split('=', 1) for line in output.read_text().splitlines())
             self.assertEqual((config['environment'], config['credentials'], config['receipt_credentials'],
                               config['executor_token'], config['public_audit']), (environment, prefix, receipts, token, public))
+
+    def test_workflow_permissions_follow_normalized_dispatch_inputs(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        event, output = root / 'event.json', root / 'outputs'
+        env = {'GITHUB_OUTPUT': str(output), 'GITHUB_EVENT_PATH': str(event),
+               'GITHUB_REPOSITORY': 'scienceimpacts/SciMap_Maps', 'GITHUB_REF': 'refs/heads/main'}
+        cli = [f'--dispatch-event={event}', '--scimap=website', '--output=out']
+        for target, legacy, request, parsed, route in (
+            ('production', ' 1234 ', ' \t ', ('1234', ''), ('true', 'false')),
+            ('production', ' \t ', '', ('', ''), ('false', 'false')),
+            ('production', '1234', f' {REQUEST} ', ('1234', REQUEST), ('false', 'true')),
+            ('staging', '', REQUEST, ('', REQUEST), ('false', 'true')),
+            ('staging', ' 1234 ', ' \t ', (' 1234 ', ' \t '), ('false', 'true')),
+        ):
+            with self.subTest(target=target, legacy=legacy, request=request):
+                event.write_text(json.dumps({'inputs': {'target': target, 'release_id': 'release-A', 'pointer': 'default',
+                                                        'legacy_run_id': legacy, 'publish_request_id': request}}))
+                output.write_text('')
+                staging.workflow_config(env)
+                config = dict(line.split('=', 1) for line in output.read_text().splitlines())
+                self.assertEqual((config['legacy_receipt'], config['slack_publish']), route)
+                args = staging.parse_args(cli)
+                self.assertEqual((args.legacy_run_id, args.publish_request_id), parsed)
 
     def test_production_dispatch_keeps_dry_run_default_and_explicit_apply(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
