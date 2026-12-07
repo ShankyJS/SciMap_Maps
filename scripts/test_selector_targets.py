@@ -96,14 +96,19 @@ class TargetBoundaryTests(unittest.TestCase):
         args = staging.parse_args(['--release-id=release-B', '--scimap=website', '--output=out'])
         self.assertEqual(args.target, 'production')
 
-    def test_private_cli_errors_do_not_expose_a_receipt_or_pointer(self):
+    def test_unexpected_error_during_staging_handoff_setup_stays_private(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
         with patch.object(sys, 'argv', ['selector', *dispatch_args(event, 'website', 'out')]), \
-             patch.object(staging.alerts, 'raise_on_sigterm'), patch.object(staging, 'run', side_effect=ValueError('private detail')):
+             patch.dict(os.environ, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}, clear=True), \
+             patch.object(staging.alerts, 'raise_on_sigterm'), \
+             patch.object(staging, 'build_opener', side_effect=ValueError('private detail')), \
+             patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'post') as post:
             with self.assertRaises(SystemExit) as error:
                 staging.main()
-            self.assertNotIn('private detail', str(error.exception))
-            self.assertIn('Reconcile the request with the Worker and pointer', str(error.exception))
+            self.assertEqual(str(error.exception),
+                             'Private publish failed. Reconcile the request with the Worker and pointer before retrying.')
+            aws.assert_not_called()
+            post.assert_not_called()
 
     def test_production_and_shared_targets_are_rejected_before_s3(self):
         with patch.object(staging, 'aws_s3') as aws:

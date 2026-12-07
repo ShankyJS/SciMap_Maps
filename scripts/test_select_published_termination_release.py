@@ -98,6 +98,7 @@ class SelectionTests(unittest.TestCase):
             self.assertEqual(args.pointer, 'latest-validated' if latest else 'website-release')
             self.assertEqual(args.upload_record, self.receipt)
             self.assertEqual(args.remote, 'r2:scimap-data')
+            print('selection preview')
             if apply:
                 self.assertEqual(args.record, record)
                 record.write_text(json.dumps(audit))
@@ -110,12 +111,15 @@ class SelectionTests(unittest.TestCase):
                                      'GITHUB_SERVER_URL': 'https://github.com', 'GITHUB_REPOSITORY': 'owner/repo'}), \
              patch.dict(sys.modules, {'select_termination_release': selector}), patch.object(sys, 'path', sys.path.copy()), \
              patch.object(selection, 'receipt_for', return_value=self.receipt), \
-             patch.object(selection, 'aws_s3') as aws, patch.object(selection.alerts, 'send') as send:
+             patch.object(selection, 'open', create=True, side_effect=PermissionError('output sink is unavailable')), \
+             patch.object(selection, 'aws_s3') as aws, patch.object(selection.alerts, 'send') as send, \
+             redirect_stdout(io.StringIO()) as stdout:
             if fail:
                 with self.assertRaisesRegex(RuntimeError, 'verification failed'):
                     selection.run(self.args, 'webhook')
             else:
                 selection.run(self.args, 'webhook')
+            self.assertEqual(stdout.getvalue(), 'selection preview\n')
             if apply:
                 self.assertEqual(json.loads(record.read_text()), audit)
                 aws.assert_called_once_with('put-object', 'scimap-private-inputs', '--key',
@@ -477,7 +481,7 @@ class SlackPublishRequestTests(unittest.TestCase):
     def test_legacy_slack_dry_run_has_no_worker_callbacks_or_storage_access(self):
         args = selection.parse_args(['--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}',
                                      f'--publish-request-id={REQUEST}', f'--expected-manifest-sha256={MANIFEST}'])
-        self.publish(args, error='dry_run=false')
+        self.publish(args, error='requires --apply;')
         self.assertEqual(self.events, [])
 
     def test_slack_requests_only_apply_the_website_pointer_without_free_text(self):

@@ -6,7 +6,7 @@ scimap-operations service: it selects only the exact approved manifest, claims
 permission before writing (and before private reads in staging), and reports the outcome.
 """
 import argparse
-from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from dataclasses import dataclass
 from functools import partial
 import json
@@ -91,9 +91,9 @@ def workflow_config(environ=os.environ):
         print(f'public_audit={str(not target.private_audit).lower()}', file=out)
 
 
-def upload_record_key(release_id):
+def upload_record_key(release_id, *, error_type=ValueError):
     if not re.fullmatch(r'[A-Za-z0-9._-]+', release_id) or release_id in ('.', '..'):
-        raise ValueError('Invalid release ID: use the published release folder name')
+        raise error_type('Invalid release ID: use the published release folder name')
     return f'records/releases/{release_id}/upload-record.json'
 
 
@@ -260,14 +260,15 @@ class PublishHandoff:
 
     def __init__(self, request_id, release_id, manifest_sha256, environ=os.environ, opener=None, sleep=time.sleep,
                  *, target=PRODUCTION):
+        error_type = PreflightGuidance if target.private_audit else ValueError
         if not REQUEST_ID.fullmatch(request_id):
-            raise ValueError('publish_request_id is not a valid publish request ID')
+            raise error_type('publish_request_id is not a valid publish request ID')
         if not MANIFEST_SHA256.fullmatch(manifest_sha256):
-            raise ValueError('expected_manifest_sha256 must be 64 lowercase hex characters')
-        upload_record_key(release_id)
+            raise error_type('expected_manifest_sha256 must be 64 lowercase hex characters')
+        upload_record_key(release_id, error_type=error_type)
         run_id, attempt = environ.get('GITHUB_RUN_ID', ''), environ.get('GITHUB_RUN_ATTEMPT', '')
         if not re.fullmatch(r'[1-9][0-9]{0,19}', run_id) or not re.fullmatch(r'[1-9][0-9]{0,3}', attempt):
-            raise ValueError('A publish request needs the GitHub run ID and attempt')
+            raise error_type('A publish request needs the GitHub run ID and attempt')
         token = environ.get(target.executor_token, '').strip()
         if not re.fullmatch(r'[\x21-\x7e]+', token):
             raise PreflightGuidance(f'A publish request needs {target.executor_token}')
@@ -360,18 +361,23 @@ def slack_request(args, target, environ=os.environ):
     """Validate a Slack publish request's run. Returns None for every manual run."""
     if args.publish_request_id:
         if not args.apply:
-            raise PreflightGuidance('A Slack publish request requires dry_run=false; a dry run does not contact the Worker')
-        return PublishHandoff(args.publish_request_id, args.release_id, args.expected_manifest_sha256, environ, target=target)
+            apply_option = 'dry_run=false' if hasattr(args, 'dispatch_event') else '--apply'
+            raise PreflightGuidance(f'A Slack publish request requires {apply_option}; a dry run does not contact the Worker')
+        handoff = PublishHandoff(args.publish_request_id, args.release_id, args.expected_manifest_sha256, environ, target=target)
+        if not target.manual:
+            refuse_unless_slack_publish(args, target)
+        return handoff
     if args.expected_manifest_sha256:
         raise ValueError('expected_manifest_sha256 is only for a Slack publish request; leave it empty for manual runs')
     return None
 
 
 def refuse_unless_slack_publish(args, target):
+    error_type = PreflightGuidance if target.private_audit else ValueError
     if args.pointer != target.pointers[0]:
-        raise ValueError(f'A Slack publish request can only apply {target.pointers[0]}')
+        raise error_type(f'A Slack publish request can only apply {target.pointers[0]}')
     if args.legacy_run_id or args.approved_by or args.reason:
-        raise ValueError('A Slack publish request takes no legacy_run_id, approved_by or reason')
+        raise error_type('A Slack publish request takes no legacy_run_id, approved_by or reason')
 
 
 def recorded_status(record, audit):
@@ -404,20 +410,15 @@ def run(args, webhook=None):
     audit = None
     handoff = None
     try:
-        try:
-            handoff = slack_request(args, target)
-            if handoff:
+        handoff = slack_request(args, target)
+        if handoff:
+            if target.manual:
                 refuse_unless_slack_publish(args, target)
-                args.approved_by, args.reason = SLACK_APPROVED_BY, slack_reason(args.publish_request_id)
-            if args.pointer == target.pointers[0] and not (args.approved_by and args.reason):
-                raise ValueError(f'{args.pointer} requires non-empty approved_by and reason')
-            if args.legacy_run_id and not re.fullmatch(r'[1-9][0-9]*', args.legacy_run_id):
-                raise ValueError('legacy_run_id must be a numeric GitHub Actions run ID')
-        except ValueError as error:
-            if not target.private_audit:
-                raise
-            handoff = None
-            raise PreflightGuidance(str(error)) from None
+            args.approved_by, args.reason = SLACK_APPROVED_BY, slack_reason(args.publish_request_id)
+        if args.pointer == target.pointers[0] and not (args.approved_by and args.reason):
+            raise ValueError(f'{args.pointer} requires non-empty approved_by and reason')
+        if args.legacy_run_id and not re.fullmatch(r'[1-9][0-9]*', args.legacy_run_id):
+            raise ValueError('legacy_run_id must be a numeric GitHub Actions run ID')
         sys.path.insert(0, str(Path(args.scimap).resolve() / 'scripts'))
         import select_termination_release as selector
 
@@ -446,7 +447,10 @@ def run(args, webhook=None):
                 selector.prepare = partial(guarded_prepare, prepare, target)
             try:
                 # The pinned CLI enumerates only its original pointers; the validated target supplies the namespace.
-                with open(os.devnull, 'w') as sink, (redirect_stdout(sink) if target.private_audit else nullcontext()):
+                with ExitStack() as output:
+                    if target.private_audit:
+                        sink = output.enter_context(open(os.devnull, 'w'))
+                        output.enter_context(redirect_stdout(sink))
                     audit = selector.select(argparse.Namespace(
                         upload_record=receipt, pointer=args.pointer, remote=f'r2:{target.bucket}', apply=args.apply,
                         historical=False, approved_by=args.approved_by, reason=args.reason, record=record))
