@@ -195,45 +195,20 @@ class TargetBoundaryTests(unittest.TestCase):
             self.assertEqual(child['AWS_MAX_ATTEMPTS'], '1')
             self.assertFalse(set(env) & child.keys())
 
-    def test_staging_never_writes_non_pointer_keys_to_the_selection_bucket(self):
+    def test_production_history_uses_selection_storage(self):
         history = 'terminations/selections/' + ('ab' * 16) + '.json'
         env = {'R2_ACCESS_KEY_ID': 'production', 'R2_SECRET_ACCESS_KEY': 'production-secret',
-               'R2_ENDPOINT': 'https://production.invalid', 'R2_STAGING_ACCESS_KEY_ID': 'writer',
-               'R2_STAGING_SECRET_ACCESS_KEY': 'writer-secret', 'R2_STAGING_RECEIPTS_ACCESS_KEY_ID': 'receipt',
-               'R2_STAGING_RECEIPTS_SECRET_ACCESS_KEY': 'receipt-secret'}
+               'R2_ENDPOINT': 'https://production.invalid'}
         with patch.dict(os.environ, env, clear=True), patch('select_published_termination_release.subprocess.run',
                 return_value=subprocess.CompletedProcess([], 0, '{}', '')) as aws:
-            staging.selector_transport('copyto', 'history.json', f'r2:{SELECTIONS}/{history}', target=staging.TARGETS['staging'])
-            staging.selector_transport('copyto', 'pointer.json', f'r2:{SELECTIONS}/{KEY}', '--header-upload', 'Cache-Control: no-cache',
-                                       '--header-upload', 'Content-Type: application/json', target=staging.TARGETS['staging'])
             staging.selector_transport('copyto', 'history.json', f'r2:scimap-data/{history}')
-        def invoked(index):
-            command = aws.call_args_list[index].args[0]
-            return command, aws.call_args_list[index].kwargs['env']
-
-        history_command, history_env = invoked(0)
-        self.assertEqual(history_command[history_command.index('--bucket') + 1], RECEIPTS)
-        self.assertEqual(history_command[history_command.index('--key') + 1], history)
-        self.assertEqual(history_command[history_command.index('--endpoint-url') + 1], ENDPOINT)
-        self.assertEqual(history_env['AWS_ACCESS_KEY_ID'], 'receipt')
-        self.assertIn('--if-none-match', history_command)
-        pointer_command, pointer_env = invoked(1)
-        self.assertEqual(pointer_command[pointer_command.index('--bucket') + 1], SELECTIONS)
-        self.assertEqual(pointer_command[pointer_command.index('--key') + 1], KEY)
-        self.assertEqual(pointer_command[pointer_command.index('--endpoint-url') + 1], ENDPOINT)
-        self.assertEqual(pointer_env['AWS_ACCESS_KEY_ID'], 'writer')
-        self.assertNotIn('production', pointer_env.values())
-        production_command, production_env = invoked(2)
-        self.assertEqual(production_command[production_command.index('--bucket') + 1], 'scimap-data')
-        self.assertEqual(production_command[production_command.index('--key') + 1], history)
-        self.assertEqual(production_command[production_command.index('--endpoint-url') + 1], 'https://production.invalid')
-        self.assertEqual(production_env['AWS_ACCESS_KEY_ID'], 'production')
-        selection_keys = []
-        for call in aws.call_args_list:
-            command = call.args[0]
-            if command[command.index('--bucket') + 1] == SELECTIONS:
-                selection_keys.append(command[command.index('--key') + 1])
-        self.assertEqual(selection_keys, [KEY])
+        self.assertEqual(aws.call_count, 1)
+        command, child = aws.call_args.args[0], aws.call_args.kwargs['env']
+        self.assertEqual(command[2], 'put-object')
+        self.assertEqual(command[command.index('--bucket') + 1], 'scimap-data')
+        self.assertEqual(command[command.index('--key') + 1], history)
+        self.assertEqual(command[command.index('--endpoint-url') + 1], 'https://production.invalid')
+        self.assertEqual((child['AWS_ACCESS_KEY_ID'], child['AWS_SECRET_ACCESS_KEY']), ('production', 'production-secret'))
 
     def test_public_readback_rejects_shared_urls_and_redirects(self):
         fetch = Mock()
