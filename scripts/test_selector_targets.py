@@ -237,12 +237,15 @@ class TargetBoundaryTests(unittest.TestCase):
         body = b'{"release_id":"release-B"}'
         path = f'/staging-release.json?verify={"a" * 32}'
         user_agents = []
+        default_opener = build_opener(ProxyHandler({}))
+        default_agent = dict(default_opener.addheaders)['User-agent']
 
         class PointerHandler(BaseHTTPRequestHandler):
             def do_GET(self):
                 user_agent = self.headers.get('User-Agent')
                 user_agents.append(user_agent)
-                if user_agent is None:
+                # Staging returned 403 for the workflow's Python-urllib/3.12 default and 200 for the selector agent.
+                if user_agent == default_agent:
                     self.send_error(403)
                     return
                 self.send_response(200)
@@ -253,20 +256,20 @@ class TargetBoundaryTests(unittest.TestCase):
                 pass
 
         server = self.enterContext(HTTPServer(('127.0.0.1', 0), PointerHandler))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
         self.addCleanup(server.shutdown)
         target = replace(staging.TARGETS['staging'], public_base=f'http://127.0.0.1:{server.server_port}/terminations')
 
-        anonymous = build_opener(ProxyHandler({}))
-        anonymous.addheaders.clear()
         with self.assertRaises(HTTPError) as error:
-            anonymous.open(f'{target.public_base}{path}', timeout=5)
+            default_opener.open(f'{target.public_base}{path}', timeout=5)
         with error.exception as response:
             self.assertEqual(response.code, 403)
 
         url = f'https://data.scienceimpacts.org/terminations{path}'
         self.assertEqual(staging.selector_fetch(Mock(), target, 'release-B', 'staging-release', url), body)
-        self.assertEqual(user_agents, [None, 'scimap-release-selector'])
+        self.assertEqual(user_agents, [default_agent, 'scimap-release-selector'])
 
     def test_slack_dispatch_dry_runs_do_not_contact_the_worker_or_storage(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
