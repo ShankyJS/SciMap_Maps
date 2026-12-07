@@ -107,6 +107,13 @@ class TargetBoundaryTests(unittest.TestCase):
                     with self.subTest(target=target, option=option), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                         staging.parse_args([*option, *args])
 
+    def test_dispatch_help_lists_only_dispatch_options(self):
+        with contextlib.redirect_stdout(io.StringIO()) as stdout, self.assertRaises(SystemExit) as error:
+            staging.parse_args(['--dispatch-event', 'event.json', '--help'])
+        self.assertEqual(error.exception.code, 0)
+        self.assertEqual(set(re.findall(r'--[a-z][a-z-]*', stdout.getvalue())),
+                         {'--help', '--dispatch-event', '--scimap', '--output'})
+
     def test_staging_runs_only_from_a_dispatch_event(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             staging.parse_args(['--target=staging', '--release-id=release-B', '--scimap=website', '--output=out'])
@@ -311,7 +318,7 @@ class PinnedSelectorTests(unittest.TestCase):
 
     def exercise(self, release='release-B', *, attempt=1, grant=True, receipt_failure=None, writer_failure=None,
                  stale_readback=None, public_reply=None, lost_put_response=False, audit_failure=False,
-                 results=((200, {'state': 'published'}),), error=None, retained_audit=None):
+                 truncate_audit=False, results=((200, {'state': 'published'}),), error=None, retained_audit=None):
         events = []
         previous = self.store[KEY]
         upload = self.receipts[release]
@@ -399,9 +406,17 @@ class PinnedSelectorTests(unittest.TestCase):
                 raise public_reply
             return FakeResponse(200, read_pointer('public') if public_reply is None else public_reply)
 
+        output = self.root / str(attempt)
+        write_text = Path.write_text
+
+        def write_record(path, data, *args, **kwargs):
+            if truncate_audit and path == output / 'selection-record.json' and json.loads(data)['status'] == 'selected':
+                write_text(path, '{"status": "selected"')
+                raise OSError('interrupted final audit write')
+            return write_text(path, data, *args, **kwargs)
+
         stdout, stderr = io.StringIO(), io.StringIO()
-        argv = ['selector', *dispatch_args(self.root / 'event.json', self.checkout, self.root / str(attempt),
-                                           release, request_id, digest)]
+        argv = ['selector', *dispatch_args(self.root / 'event.json', self.checkout, output, release, request_id, digest)]
         exit_message = ''
         with patch.object(sys, 'argv', argv), patch.object(staging.alerts, 'raise_on_sigterm'), patch.dict(os.environ, {**ENV, 'GITHUB_RUN_ATTEMPT': str(attempt),
                 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token', 'R2_ENDPOINT': 'https://not-staging.invalid',
@@ -411,7 +426,7 @@ class PinnedSelectorTests(unittest.TestCase):
                 patch('select_published_termination_release.subprocess.run', side_effect=aws), \
                 patch.object(staging, 'build_opener') as opener, \
                 patch.object(staging, 'CALLBACK_RETRY_SECONDS', 0), \
-                patch('urllib.request.urlopen', side_effect=manifest), \
+                patch('urllib.request.urlopen', side_effect=manifest), patch.object(Path, 'write_text', write_record), \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             opener.return_value.open.side_effect = lambda req, timeout: (
                 ops(req, timeout) if req.full_url.startswith(WORKER) else readback(req, timeout))
@@ -536,6 +551,12 @@ class PinnedSelectorTests(unittest.TestCase):
         self.assertEqual(events.count(('write', KEY)), 1)
         self.assertEqual(events[-2:], [('write', 'records/selections/staging-release/9001-2.json'),
                                        ('callback', 'result', 'unconfirmed')])
+
+    def test_staging_truncated_record_is_retained_and_reported_unconfirmed(self):
+        events, _ = self.exercise(truncate_audit=True, error='^Private publish failed', retained_audit=True)
+        key = 'records/selections/staging-release/9001-1.json'
+        self.assertEqual(self.store[key], b'{"status": "selected"')
+        self.assertEqual(events[-2:], [('write', key), ('callback', 'result', 'unconfirmed')])
 
     def test_audit_failure_alone_fails_but_reports_the_verified_selection(self):
         events, _ = self.exercise(audit_failure=True, error='^Could not retain the private audit in scimap-staging-selection')

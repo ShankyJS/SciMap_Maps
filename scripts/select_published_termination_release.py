@@ -473,7 +473,8 @@ def run(args, webhook=None):
                     try:
                         audit = json.loads(record.read_text())
                     except (OSError, ValueError):
-                        pass
+                        if not target.private_audit:
+                            raise
                     try:
                         with private_guidance(target, f'Could not retain the private audit in {target.audit_bucket}; '
                                                       'check the pointer before treating the publish as failed'):
@@ -482,7 +483,7 @@ def run(args, webhook=None):
                                    endpoint=target.endpoint)
                         audit_retained = True
                     except Exception:
-                        if not failed:
+                        if not target.private_audit or not failed:
                             raise
                         print('::warning::Could not retain the selection audit in R2', file=sys.stderr)
     except BaseException:
@@ -513,23 +514,21 @@ def run(args, webhook=None):
 def parse_args(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     dispatch = any(arg.partition('=')[0] == '--dispatch-event' for arg in argv)
-    parser = argparse.ArgumentParser(description=__doc__, argument_default=argparse.SUPPRESS, allow_abbrev=not dispatch)
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument('--release-id')
+    parser = argparse.ArgumentParser(description=None if dispatch else __doc__, allow_abbrev=not dispatch)
     if dispatch:
-        mode.add_argument('--dispatch-event', type=Path)
+        parser.add_argument('--dispatch-event', type=Path, required=True)
+    else:
+        parser.add_argument('--release-id', required=True)
     for name in ('scimap', 'output'):
         parser.add_argument(f'--{name}', required=True)
     approval_fields = ('approved_by', 'reason', 'legacy_run_id', 'publish_request_id', 'expected_manifest_sha256')
-    parser.add_argument('--pointer', choices=PRODUCTION.pointers)
-    for field in approval_fields:
-        parser.add_argument(f'--{field.replace("_", "-")}', type=str.strip)
-    parser.add_argument('--apply', action='store_true')
+    if not dispatch:
+        parser.add_argument('--pointer', choices=PRODUCTION.pointers, default=PRODUCTION.pointers[0])
+        for field in approval_fields:
+            parser.add_argument(f'--{field.replace("_", "-")}', type=str.strip, default='')
+        parser.add_argument('--apply', action='store_true')
     args = parser.parse_args(argv)
-    manual_defaults = dict.fromkeys(approval_fields, '') | {'pointer': PRODUCTION.pointers[0], 'apply': False}
-    if hasattr(args, 'dispatch_event'):
-        if manual_defaults.keys() & vars(args).keys():
-            parser.error('--dispatch-event cannot be combined with manual selector inputs')
+    if dispatch:
         # Read dispatch values from the event, not a command line logged by Actions.
         try:
             inputs = json.loads(args.dispatch_event.read_text())['inputs']
@@ -552,8 +551,6 @@ def parse_args(argv=None):
             parser.error('A readable workflow dispatch event with valid selector inputs is required')
     else:
         args.target = 'production'
-        for field, default in manual_defaults.items():
-            vars(args).setdefault(field, default)
     return args
 
 

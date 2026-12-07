@@ -84,7 +84,7 @@ class SelectionTests(unittest.TestCase):
             self.assertIn('Website selection needs attention', send.call_args.args[1])
             aws.assert_not_called()
 
-    def exercise_selector(self, apply, fail=False, latest=False):
+    def exercise_selector(self, apply, fail=False, latest=False, audit_failure=False):
         if latest:
             self.args.pointer = 'latest-validated'
         self.args.apply = apply
@@ -97,6 +97,8 @@ class SelectionTests(unittest.TestCase):
 
         def upload(_operation, _bucket, *flags, **kwargs):
             uploaded.append(Path(flags[flags.index('--body') + 1]).read_bytes())
+            if audit_failure:
+                raise RuntimeError('audit upload failed')
 
         def select(args):
             self.assertEqual(args.apply, apply)
@@ -119,8 +121,8 @@ class SelectionTests(unittest.TestCase):
              patch.object(selection, 'open', create=True, side_effect=PermissionError('output sink is unavailable')), \
              patch.object(selection, 'aws_s3', side_effect=upload) as aws, patch.object(selection.alerts, 'send') as send, \
              redirect_stdout(io.StringIO()) as stdout:
-            if fail:
-                with self.assertRaisesRegex(RuntimeError, 'verification failed'):
+            if fail or audit_failure:
+                with self.assertRaisesRegex(RuntimeError, 'audit upload failed' if audit_failure else 'verification failed'):
                     selection.run(self.args, 'webhook')
             else:
                 selection.run(self.args, 'webhook')
@@ -157,6 +159,9 @@ class SelectionTests(unittest.TestCase):
 
     def test_readback_failure_fails_run_but_retains_audit(self):
         self.exercise_selector(apply=True, fail=True)
+
+    def test_production_audit_upload_failure_takes_precedence_over_readback_failure(self):
+        self.exercise_selector(apply=True, fail=True, audit_failure=True)
 
     def test_pointer_transport_sets_json_and_no_cache(self):
         with patch.object(selection, 'aws_s3') as aws:
@@ -460,7 +465,7 @@ class SlackPublishRequestTests(unittest.TestCase):
             record.write_text(text)
             self.assertEqual(selection.recorded_status(record, None), status)
 
-    def test_a_truncated_selection_record_is_still_retained_and_reported_unconfirmed(self):
+    def test_production_truncated_record_fails_decoding_and_reports_unconfirmed(self):
         select = self.selector.select
 
         def interrupted(args):
@@ -469,10 +474,8 @@ class SlackPublishRequestTests(unittest.TestCase):
             raise RuntimeError('interrupted after the pointer write')
 
         self.selector.select = interrupted
-        self.publish(error='interrupted after the pointer write')
-        self.assertIn(('write', 'scimap-private-inputs', 'records/selections/website-release/9001-1.json'), self.events)
-        self.assertEqual(self.store.objects[('scimap-private-inputs', 'records/selections/website-release/9001-1.json')],
-                         '{"status": "write_started"')
+        self.publish(error="Expecting ',' delimiter")
+        self.assertNotIn(('write', 'scimap-private-inputs', 'records/selections/website-release/9001-1.json'), self.events)
         self.assertEqual(self.outcomes(), ['unconfirmed'])
 
     def test_manual_cli_pointer_and_abbreviations_match_the_original_interface(self):

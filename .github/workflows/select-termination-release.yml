@@ -44,7 +44,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 jobs:
   configure:
@@ -59,6 +58,7 @@ jobs:
       receipt_credentials: ${{ steps.target.outputs.receipt_credentials }}
       executor_token: ${{ steps.target.outputs.executor_token }}
       public_audit: ${{ steps.target.outputs.public_audit }}
+      legacy_receipt: ${{ inputs.target == 'production' && inputs.legacy_run_id != '' && inputs.publish_request_id == '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,13 +72,14 @@ jobs:
 
   select:
     needs: configure
+    if: needs.configure.outputs.legacy_receipt == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: ${{ needs.configure.outputs.environment }}
-    concurrency:
+    environment: &selector-environment ${{ needs.configure.outputs.environment }}
+    concurrency: &selector-concurrency
       group: ${{ needs.configure.outputs.concurrency }}
       cancel-in-progress: false
-    steps:
+    steps: &selector-steps
       - uses: actions/checkout@v4
         with:
           path: analysis
@@ -92,7 +93,7 @@ jobs:
         shell: bash
         env:
           SCIMAP_OPERATIONS_URL: ${{ vars.SCIMAP_OPERATIONS_URL }}
-          GH_TOKEN: ${{ needs.configure.outputs.public_audit == 'true' && github.token || '' }}
+          GH_TOKEN: ${{ needs.configure.outputs.legacy_receipt == 'true' && github.token || '' }}
           SCIMAP_ALERT_WEBHOOK_URL: ${{ needs.configure.outputs.public_audit == 'true' && secrets.SCIMAP_ALERT_WEBHOOK_URL || '' }}
           R2_ENDPOINT: https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com
           CREDENTIAL_PREFIX: ${{ needs.configure.outputs.credentials }}
@@ -119,3 +120,15 @@ jobs:
           name: termination-selection-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/termination-selection/selection-record.json
           if-no-files-found: ignore
+
+  select-legacy:
+    needs: configure
+    if: needs.configure.outputs.legacy_receipt == 'true'
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: *selector-environment
+    concurrency: *selector-concurrency
+    steps: *selector-steps
