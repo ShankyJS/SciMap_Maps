@@ -92,6 +92,11 @@ class SelectionTests(unittest.TestCase):
         audit = {'status': 'unconfirmed' if fail else ('selected' if apply else 'prepared'),
                  'previous': None if latest else {'release_id': 'release-A'},
                  'selection': {'release_id': 'release-B'}}
+        audit_bytes = json.dumps(audit).encode()
+        uploaded = []
+
+        def upload(_operation, _bucket, *flags, **kwargs):
+            uploaded.append(Path(flags[flags.index('--body') + 1]).read_bytes())
 
         def select(args):
             self.assertEqual(args.apply, apply)
@@ -101,7 +106,7 @@ class SelectionTests(unittest.TestCase):
             print('selection preview')
             if apply:
                 self.assertEqual(args.record, record)
-                record.write_text(json.dumps(audit))
+                record.write_bytes(audit_bytes)
             if fail:
                 raise RuntimeError('Public pointer verification failed')
             return audit
@@ -112,7 +117,7 @@ class SelectionTests(unittest.TestCase):
              patch.dict(sys.modules, {'select_termination_release': selector}), patch.object(sys, 'path', sys.path.copy()), \
              patch.object(selection, 'receipt_for', return_value=self.receipt), \
              patch.object(selection, 'open', create=True, side_effect=PermissionError('output sink is unavailable')), \
-             patch.object(selection, 'aws_s3') as aws, patch.object(selection.alerts, 'send') as send, \
+             patch.object(selection, 'aws_s3', side_effect=upload) as aws, patch.object(selection.alerts, 'send') as send, \
              redirect_stdout(io.StringIO()) as stdout:
             if fail:
                 with self.assertRaisesRegex(RuntimeError, 'verification failed'):
@@ -121,7 +126,7 @@ class SelectionTests(unittest.TestCase):
                 selection.run(self.args, 'webhook')
             self.assertEqual(stdout.getvalue(), 'selection preview\n')
             if apply:
-                self.assertEqual(json.loads(record.read_text()), audit)
+                self.assertEqual(uploaded, [audit_bytes])
                 aws.assert_called_once_with('put-object', 'scimap-private-inputs', '--key',
                                             'records/selections/website-release/123-2.json', '--body', record,
                                             '--content-type', 'application/json', '--if-none-match', '*', credential_prefix='R2_', endpoint=None)
@@ -494,10 +499,29 @@ class SlackPublishRequestTests(unittest.TestCase):
                 self.publish(args, error='A Slack publish request')
                 self.assertEqual(self.events, [('callback', 'result', 'failed_before_write')])
 
+    def test_invalid_production_token_raises_value_error_in_both_cli_modes(self):
+        event = self.root / 'event.json'
+        event.write_text(json.dumps({'inputs': {'target': 'production', 'release_id': 'release-B', 'pointer': 'default',
+                                                'publish_request_id': REQUEST, 'expected_manifest_sha256': MANIFEST,
+                                                'dry_run': 'false'}}))
+        modes = (
+            ['--release-id=release-B', f'--publish-request-id={REQUEST}', f'--expected-manifest-sha256={MANIFEST}', '--apply'],
+            ['--dispatch-event', str(event)],
+        )
+        with patch.object(selection.alerts, 'raise_on_sigterm'), patch.object(selection.alerts, 'webhook_from_env', return_value=None), \
+             patch.object(selection.PublishHandoff, 'post') as post, patch.object(selection, 'aws_s3') as aws:
+            for mode in modes:
+                for token in ('', 'a b'):
+                    argv = ['selector', *mode, f'--scimap={self.root}', f'--output={self.root / "audit"}']
+                    with self.subTest(mode=mode[0], token=token), patch.object(sys, 'argv', argv), \
+                         patch.dict(os.environ, {**ENV, 'PUBLISH_EXECUTOR_TOKEN': token}, clear=True):
+                        with self.assertRaisesRegex(ValueError, r'needs PUBLISH_EXECUTOR_TOKEN$'):
+                            selection.main()
+            post.assert_not_called()
+            aws.assert_not_called()
+
     def test_invalid_request_configuration_never_calls_back_or_reads_storage(self):
         cases = {
-            'token': {**ENV, 'PUBLISH_EXECUTOR_TOKEN': ''},
-            'token whitespace': {**ENV, 'PUBLISH_EXECUTOR_TOKEN': 'a b'},
             'run': {**ENV, 'GITHUB_RUN_ATTEMPT': ''},
             'url missing': {**ENV, 'SCIMAP_OPERATIONS_URL': ''},
             'http': {**ENV, 'SCIMAP_OPERATIONS_URL': 'http://ops.example.org'},

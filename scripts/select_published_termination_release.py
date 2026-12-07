@@ -218,12 +218,13 @@ def selector_fetch(fetch, target, release_id, pointer, url):
     match = re.fullmatch(re.escape(f'{PUBLIC_BASE}/{pointer}.json?verify=') + r'([0-9a-f]{32})', url)
     if not match:
         raise ValueError('Unexpected selector readback URL')
-    request = Request(f'{target.public_base}/{pointer}.json?verify={match[1]}', headers={'Cache-Control': 'no-cache', 'Accept': 'application/json'})
-    with build_opener(ProxyHandler({}), RefuseRedirects()).open(request, timeout=30) as response:
-        body = response.read(65537)
-    if len(body) > 65536:
-        raise RuntimeError('Pointer readback exceeds 64 KiB')
-    return body
+    with private_guidance(target, 'Could not fetch the public pointer after write; check the public readback endpoint'):
+        request = Request(f'{target.public_base}/{pointer}.json?verify={match[1]}', headers={'Cache-Control': 'no-cache', 'Accept': 'application/json'})
+        with build_opener(ProxyHandler({}), RefuseRedirects()).open(request, timeout=30) as response:
+            body = response.read(65537)
+        if len(body) > 65536:
+            raise RuntimeError('Pointer readback exceeds 64 KiB')
+        return body
 
 
 def slack_reason(request_id):
@@ -271,7 +272,7 @@ class PublishHandoff:
             raise error_type('A publish request needs the GitHub run ID and attempt')
         token = environ.get(target.executor_token, '').strip()
         if not re.fullmatch(r'[\x21-\x7e]+', token):
-            raise PreflightGuidance(f'A publish request needs {target.executor_token}')
+            raise error_type(f'A publish request needs {target.executor_token}')
         origin = operations_origin(target.operations_origin or environ.get(OPERATIONS_URL_ENV, '').strip())
         self.base = f'{origin}/v1/publish-requests/{request_id}'
         self.request_id, self.release_id, self.manifest_sha256 = request_id, release_id, manifest_sha256
@@ -510,10 +511,13 @@ def run(args, webhook=None):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, argument_default=argparse.SUPPRESS)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    dispatch = any(arg.partition('=')[0] == '--dispatch-event' for arg in argv)
+    parser = argparse.ArgumentParser(description=__doc__, argument_default=argparse.SUPPRESS, allow_abbrev=not dispatch)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--release-id')
-    mode.add_argument('--dispatch-event', type=Path)
+    if dispatch:
+        mode.add_argument('--dispatch-event', type=Path)
     for name in ('scimap', 'output'):
         parser.add_argument(f'--{name}', required=True)
     approval_fields = ('approved_by', 'reason', 'legacy_run_id', 'publish_request_id', 'expected_manifest_sha256')

@@ -90,6 +90,23 @@ class TargetBoundaryTests(unittest.TestCase):
                 with self.subTest(target=target, flag=flag), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     staging.parse_args([*cli, flag])
 
+    def test_dispatch_event_requires_the_full_flag_for_both_targets(self):
+        event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
+        args = ['--scimap=website', '--output=out']
+        flag = '--dispatch-event'
+        for target in ('staging', 'production'):
+            event.write_text(json.dumps({'inputs': {'target': target, 'release_id': 'release-B', 'pointer': 'default',
+                                                    'publish_request_id': REQUEST, 'expected_manifest_sha256': MANIFEST,
+                                                    'dry_run': 'false'}}))
+            for option in ([flag, str(event)], [f'{flag}={event}']):
+                parsed = staging.parse_args([*option, *args])
+                self.assertEqual(parsed.target, target)
+                self.assertTrue(parsed.apply)
+            for end in range(3, len(flag)):
+                for option in ([flag[:end], str(event)], [f'{flag[:end]}={event}']):
+                    with self.subTest(target=target, option=option), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        staging.parse_args([*option, *args])
+
     def test_staging_runs_only_from_a_dispatch_event(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             staging.parse_args(['--target=staging', '--release-id=release-B', '--scimap=website', '--output=out'])
@@ -293,7 +310,7 @@ class PinnedSelectorTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def exercise(self, release='release-B', *, attempt=1, grant=True, receipt_failure=None, writer_failure=None,
-                 stale_readback=None, lost_put_response=False, audit_failure=False,
+                 stale_readback=None, public_reply=None, lost_put_response=False, audit_failure=False,
                  results=((200, {'state': 'published'}),), error=None, retained_audit=None):
         events = []
         previous = self.store[KEY]
@@ -378,7 +395,9 @@ class PinnedSelectorTests(unittest.TestCase):
         def readback(request, timeout):
             self.assertRegex(request.full_url, re.escape(PUBLIC_URL) + r'\?verify=[0-9a-f]{32}$')
             events.append(('public',))
-            return FakeResponse(200, read_pointer('public'))
+            if isinstance(public_reply, Exception):
+                raise public_reply
+            return FakeResponse(200, read_pointer('public') if public_reply is None else public_reply)
 
         stdout, stderr = io.StringIO(), io.StringIO()
         argv = ['selector', *dispatch_args(self.root / 'event.json', self.checkout, self.root / str(attempt),
@@ -414,7 +433,7 @@ class PinnedSelectorTests(unittest.TestCase):
             self.assertEqual({key: value for key, value in call.body.items() if key != 'outcome'}, identity)
         public_messages = stdout.getvalue() + stderr.getvalue() + exit_message
         for private in (release, digest, request_id, 'private_worker_code', 'private_worker_state',
-                        'private audit detail', '"previous"', '"selection"'):
+                        'private audit detail', 'private endpoint detail', '"previous"', '"selection"'):
             self.assertNotIn(private, public_messages)
         return events, stderr.getvalue()
 
@@ -494,6 +513,19 @@ class PinnedSelectorTests(unittest.TestCase):
                 public = [('public',)] if boundary == 'public' else []
                 self.assertEqual(after_put, [('read', KEY), *public, ('write', key),
                                              ('callback', 'result', 'unconfirmed')])
+                self.assertEqual(json.loads(self.store[key])['status'], 'unconfirmed')
+
+    def test_public_fetch_failure_is_sanitized_and_reports_unconfirmed_without_retry(self):
+        replies = (HTTPError(PUBLIC_URL, 503, 'private endpoint detail', {}, None),
+                   TimeoutError('private endpoint detail'), b'x' * 65537)
+        for attempt, reply in enumerate(replies, 1):
+            with self.subTest(attempt=attempt):
+                events, _ = self.exercise(attempt=attempt, public_reply=reply,
+                                          error='^Could not fetch the public pointer after write', retained_audit=True)
+                self.assertEqual(events.count(('write', KEY)), 1)
+                key = f'records/selections/staging-release/9001-{attempt}.json'
+                self.assertEqual(events[events.index(('write', KEY)) + 1:], [
+                    ('read', KEY), ('public',), ('write', key), ('callback', 'result', 'unconfirmed')])
                 self.assertEqual(json.loads(self.store[key])['status'], 'unconfirmed')
 
     def test_audit_failure_does_not_replace_readback_failure(self):
