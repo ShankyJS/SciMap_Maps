@@ -241,7 +241,8 @@ def selector_fetch(fetch, target, release_id, pointer, url):
     if not match:
         raise ValueError('Unexpected selector readback URL')
     with private_guidance(target, 'Could not fetch the public pointer after write; check the public readback endpoint'):
-        request = Request(f'{target.public_base}/{pointer}.json?verify={match[1]}', headers={'Cache-Control': 'no-cache', 'Accept': 'application/json'})
+        request = Request(f'{target.public_base}/{pointer}.json?verify={match[1]}', headers={
+            'Cache-Control': 'no-cache', 'Accept': 'application/json', 'User-Agent': 'scimap-release-selector'})
         with build_opener(ProxyHandler({}), RefuseRedirects()).open(request, timeout=30) as response:
             body = response.read(65537)
         if len(body) > 65536:
