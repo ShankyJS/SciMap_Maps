@@ -193,7 +193,7 @@ class TargetBoundaryTests(unittest.TestCase):
             for field in ('publish_request_id', 'expected_manifest_sha256'):
                 for value in (f' {inputs[field]}', f'{inputs[field]} '):
                     event.write_text(json.dumps({'inputs': inputs | {field: value}}))
-                    with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, field):
+                    with self.subTest(field=field, value=value), self.assertRaisesRegex(staging.PreflightGuidance, field):
                         staging.run(staging.parse_args(cli))
             aws.assert_not_called()
             post.assert_not_called()
@@ -202,17 +202,18 @@ class TargetBoundaryTests(unittest.TestCase):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
         mandatory = dispatch_args(event, 'website', 'out')
         with patch.dict(os.environ, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}, clear=True), \
-             patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'report'):
+             patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'post') as post:
             inputs = json.loads(event.read_text())['inputs']
             for overrides in ({'legacy_run_id': '1'}, {'publish_request_id': ''}, {'expected_manifest_sha256': ''}):
                 event.write_text(json.dumps({'inputs': inputs | overrides}))
-                with self.subTest(overrides=overrides), self.assertRaises(ValueError):
+                with self.subTest(overrides=overrides), self.assertRaises(staging.PreflightGuidance):
                     staging.run(staging.parse_args(mandatory))
             args = staging.parse_args(mandatory)
             args.target = 'unknown'
             with self.assertRaisesRegex(ValueError, 'Unknown selector target'):
                 staging.run(args)
             aws.assert_not_called()
+            post.assert_not_called()
 
     def test_missing_or_invalid_token_names_staging_setting(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
@@ -226,14 +227,26 @@ class TargetBoundaryTests(unittest.TestCase):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
         cli = dispatch_args(event, 'website', 'out')
         inputs = json.loads(event.read_text())['inputs']
+        env = {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}
+        private = 'private input'
         cases = (
-            ({'dry_run': 'true'}, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}, 'dry_run=false'),
-            ({'dry_run': 'false'}, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': ''}, 'STAGING_PUBLISH_EXECUTOR_TOKEN'),
+            ({'dry_run': 'true'}, {}, 'dry_run=false'),
+            ({}, {'STAGING_PUBLISH_EXECUTOR_TOKEN': ''}, 'STAGING_PUBLISH_EXECUTOR_TOKEN'),
+            ({'publish_request_id': ''}, {}, 'requires a Slack publish request'),
+            ({'publish_request_id': private}, {}, 'publish_request_id is not a valid publish request ID'),
+            ({'expected_manifest_sha256': ''}, {}, 'expected_manifest_sha256 must be 64 lowercase hex characters'),
+            ({'expected_manifest_sha256': private}, {}, 'expected_manifest_sha256 must be 64 lowercase hex characters'),
+            ({'release_id': private}, {}, 'Invalid release ID'),
+            ({}, {'GITHUB_RUN_ID': private}, 'needs the GitHub run ID and attempt'),
+            ({}, {'GITHUB_RUN_ATTEMPT': ''}, 'needs the GitHub run ID and attempt'),
+            ({'approved_by': private}, {}, 'takes no legacy_run_id, approved_by or reason'),
+            ({'reason': private}, {}, 'takes no legacy_run_id, approved_by or reason'),
+            ({'legacy_run_id': '1'}, {}, 'takes no legacy_run_id, approved_by or reason'),
         )
-        for overrides, env, expected in cases:
+        for overrides, env_overrides, expected in cases:
             event.write_text(json.dumps({'inputs': inputs | overrides}))
-            with self.subTest(expected=expected), patch.object(sys, 'argv', ['selector', *cli]), \
-                 patch.object(staging.alerts, 'raise_on_sigterm'), patch.dict(os.environ, env, clear=True), \
+            with self.subTest(inputs=overrides, environment=env_overrides), patch.object(sys, 'argv', ['selector', *cli]), \
+                 patch.object(staging.alerts, 'raise_on_sigterm'), patch.dict(os.environ, env | env_overrides, clear=True), \
                  patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'post') as post:
                 with self.assertRaises(SystemExit) as error:
                     staging.main()
@@ -241,6 +254,7 @@ class TargetBoundaryTests(unittest.TestCase):
                 self.assertIn(expected, message)
                 self.assertNotIn('Reconcile', message)
                 self.assertNotIn('Private publish failed', message)
+                self.assertNotIn(private, message)
                 aws.assert_not_called()
                 post.assert_not_called()
 
@@ -324,6 +338,7 @@ class PinnedSelectorTests(unittest.TestCase):
                     events.append(('storage failure', operation))
                     return subprocess.CompletedProcess(command, 254, '', '(AccessDenied) private storage detail')
                 if operation == 'list-objects-v2':
+                    events.append(('list', KEY))
                     self.assertEqual(flags, ['--prefix', KEY])
                     return subprocess.CompletedProcess(command, 0, json.dumps({'Contents': [{'Key': KEY}]}), '')
                 self.assertEqual(flags[0], '--key')
@@ -403,10 +418,10 @@ class PinnedSelectorTests(unittest.TestCase):
         for attempt, release in enumerate(('release-B', 'release-A'), 1):
             with self.subTest(release=release):
                 events, _ = self.exercise(release, attempt=attempt)
-                history_key = events[4][1]
+                history_key = events[5][1]
                 final_key = f'records/selections/staging-release/9001-{attempt}.json'
                 self.assertRegex(history_key, r'^terminations/selections/[0-9a-f]{32}\.json$')
-                self.assertEqual(events, [('callback', 'execution', None), ('receipt',), ('manifest',), ('read', KEY),
+                self.assertEqual(events, [('callback', 'execution', None), ('receipt',), ('manifest',), ('list', KEY), ('read', KEY),
                                           ('write', history_key), ('write', KEY), ('read', KEY), ('public',),
                                           ('write', final_key), ('callback', 'result', 'selected')])
                 history = json.loads(self.store[history_key])
@@ -439,8 +454,9 @@ class PinnedSelectorTests(unittest.TestCase):
                 events, _ = self.exercise(attempt=attempt, writer_failure=operation,
                                           error=f'^Selection storage {operation} failed; check scimap-staging-selection '
                                                 'access and R2_STAGING_ACCESS_KEY_ID')
-                self.assertEqual(events, [('callback', 'execution', None), ('receipt',), ('manifest',), ('storage failure', operation),
-                                          ('callback', 'result', 'failed_before_write')])
+                listing = [('list', KEY)] if operation == 'get-object' else []
+                self.assertEqual(events, [('callback', 'execution', None), ('receipt',), ('manifest',), *listing,
+                                          ('storage failure', operation), ('callback', 'result', 'failed_before_write')])
                 self.assertEqual(json.loads(self.store[KEY]), self.initial)
 
     def test_refused_claim_reads_no_private_storage_and_writes_nothing(self):

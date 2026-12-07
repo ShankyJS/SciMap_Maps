@@ -394,23 +394,30 @@ def reconciliation_suffix(target, record, audit_retained):
 def run(args, webhook=None):
     target = resolve_target(args.target)
     if args.pointer not in target.pointers:
-        raise ValueError('Pointer is not allowed for the selector target')
+        error_type = PreflightGuidance if target.private_audit else ValueError
+        raise error_type('Pointer is not allowed for the selector target')
     if not target.manual and not args.publish_request_id:
-        raise ValueError('This selector target requires a Slack publish request')
+        raise PreflightGuidance('This selector target requires a Slack publish request')
     failed = False
     audit_retained = False
     record = Path(args.output) / 'selection-record.json'
     audit = None
     handoff = None
     try:
-        handoff = slack_request(args, target)
-        if handoff:
-            refuse_unless_slack_publish(args, target)
-            args.approved_by, args.reason = SLACK_APPROVED_BY, slack_reason(args.publish_request_id)
-        if args.pointer == target.pointers[0] and not (args.approved_by and args.reason):
-            raise ValueError(f'{args.pointer} requires non-empty approved_by and reason')
-        if args.legacy_run_id and not re.fullmatch(r'[1-9][0-9]*', args.legacy_run_id):
-            raise ValueError('legacy_run_id must be a numeric GitHub Actions run ID')
+        try:
+            handoff = slack_request(args, target)
+            if handoff:
+                refuse_unless_slack_publish(args, target)
+                args.approved_by, args.reason = SLACK_APPROVED_BY, slack_reason(args.publish_request_id)
+            if args.pointer == target.pointers[0] and not (args.approved_by and args.reason):
+                raise ValueError(f'{args.pointer} requires non-empty approved_by and reason')
+            if args.legacy_run_id and not re.fullmatch(r'[1-9][0-9]*', args.legacy_run_id):
+                raise ValueError('legacy_run_id must be a numeric GitHub Actions run ID')
+        except ValueError as error:
+            if not target.private_audit:
+                raise
+            handoff = None
+            raise PreflightGuidance(str(error)) from None
         sys.path.insert(0, str(Path(args.scimap).resolve() / 'scripts'))
         import select_termination_release as selector
 
@@ -555,7 +562,7 @@ def main():
             raise
         # The runner is public; exception details can contain private receipts or pointer data.
         detail = str(error) if isinstance(error, (PrivateGuidance, CallbackError)) else 'Private publish failed'
-        extra = ' and the retained private audit' if getattr(args, 'audit_retained', False) else ''
+        extra = reconciliation_suffix(target, None, getattr(args, 'audit_retained', False))
         raise SystemExit(f'{detail}. Reconcile the request with the Worker and pointer{extra} before retrying.') from None
 
 
