@@ -88,9 +88,9 @@ Before setting either readiness/enablement flag:
 3. Demonstrate a builder failure, stage-specific alert and corrected rerun.
 4. Verify an [upload-only release](daily-terminations-runbook.md#staging-release-only).
    Latest selection is separate from website approval.
-5. Review website selection and rollback. Use `target=staging` on the shared
-   `select-termination-release.yml` workflow for the [isolated Slack publication rehearsal](staging-termination-publish.md#live-rehearsal-checkpoints-pending)
-   before production cutover. This targets `staging-release.json`, not either shared pointer.
+5. Review [website selection and rollback](daily-terminations-runbook.md#promote-and-roll-back)
+   and complete the [isolated Slack publication rehearsal](staging-termination-publish.md#live-rehearsal-checkpoints-pending)
+   before production cutover.
 6. Enable the daily flag only after acceptance and observe successful scheduled runs.
 
 An upload/pointer timeout is uncertain. Inspect saved records and current objects

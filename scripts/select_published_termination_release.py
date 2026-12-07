@@ -409,7 +409,7 @@ def recorded_status(record, audit):
 
 
 def reconciliation_suffix(target, record, audit_retained):
-    """Name the artifact an operator can open, and only when this run actually kept it."""
+    """Name the retained staging audit or the production record available for artifact upload."""
     if target.private_audit:
         return ' and the retained private audit' if audit_retained else ''
     return ' and selection-record.json' if record.is_file() else ''
