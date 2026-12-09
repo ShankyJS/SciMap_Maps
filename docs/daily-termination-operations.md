@@ -71,8 +71,8 @@ use the installed AWS CLI with R2 credentials and `--region auto`.
 Configure the `scimap-candidates` GitHub environment with the existing R2 access
 and Slack webhook secrets: `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`,
 `SCIMAP_ALERT_WEBHOOK_URL`. The workflow passes those R2 secrets through as
-`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, and sets `R2_ENDPOINT` in the
-workflow file. Configure suitable environment reviewers before enabling
+`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, and reads `R2_ENDPOINT` from
+the environment variables. Configure suitable environment reviewers before enabling
 publication. No secret or repository access policy is changed by this PR.
 The workflow records the analysis revision through checkout and pins the website
 revision explicitly. Update that pin through review when website tooling changes.

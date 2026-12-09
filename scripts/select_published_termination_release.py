@@ -27,6 +27,8 @@ import termination_notifications as notifications
 RECORDS_BUCKET = 'scimap-private-inputs'
 PUBLIC_BASE = 'https://data.scienceimpacts.org/terminations'
 OPERATIONS_URL_ENV = 'SCIMAP_OPERATIONS_URL'
+EXECUTOR_TOKEN_ENV = 'PUBLISH_EXECUTOR_TOKEN'
+RECEIPT_PREFIX = 'R2_RECEIPTS_'
 STAGING_ENDPOINT = 'https://06044e3b62abc41231b5a29a84ac7061.r2.cloudflarestorage.com'
 STAGING_PUBLIC_BASE = 'https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/terminations'
 REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,80}')
@@ -45,9 +47,6 @@ class Target:
     bucket: str
     public_base: str
     receipts_bucket: str
-    credentials: str
-    receipt_credentials: str
-    executor_token: str
     operations_origin: str = ''
     manual: bool = False
     private_audit: bool = False
@@ -60,18 +59,17 @@ class Target:
 TARGETS = {
     'production': Target('scimap-candidates', 'termination-release-publication',
                          ('website-release', 'latest-validated'), 'scimap-data', PUBLIC_BASE,
-                         RECORDS_BUCKET, 'R2_', 'R2_', 'PUBLISH_EXECUTOR_TOKEN', manual=True),
+                         RECORDS_BUCKET, manual=True),
     'staging': Target('scimap-staging-publish', 'termination-staging-release-publication',
                       ('staging-release',), 'scimap-staging-selection', STAGING_PUBLIC_BASE,
-                      'scimap-staging-receipts', 'R2_STAGING_', 'R2_STAGING_RECEIPTS_',
-                      'STAGING_PUBLISH_EXECUTOR_TOKEN', 'https://scimap-release-approval-staging.scimap.workers.dev',
+                      'scimap-staging-receipts', operations_origin='https://scimap-release-approval-staging.scimap.workers.dev',
                       private_audit=True, required_result_state='published', protected_main=True,
                       claim_before_receipt=True, endpoint=STAGING_ENDPOINT),
 }
 PRODUCTION = TARGETS['production']
 APPROVAL_FIELDS = ('approved_by', 'reason', 'legacy_run_id', 'publish_request_id', 'expected_manifest_sha256')
 # Strip these from AWS subprocesses; only gh keeps GH_TOKEN.
-PRIVATE_ENV = ('GH_TOKEN', alerts.WEBHOOK_ENV, *(target.executor_token for target in TARGETS.values()))
+PRIVATE_ENV = ('GH_TOKEN', alerts.WEBHOOK_ENV, EXECUTOR_TOKEN_ENV)
 
 
 def resolve_target(name):
@@ -101,7 +99,7 @@ def workflow_config(environ=os.environ):
     slack_publish = bool(dispatch_field(inputs, 'publish_request_id', target))
     legacy_receipt = target.manual and bool(dispatch_field(inputs, 'legacy_run_id', target)) and not slack_publish
     with open(environ['GITHUB_OUTPUT'], 'a') as out:
-        for name in ('environment', 'concurrency', 'credentials', 'receipt_credentials', 'executor_token'):
+        for name in ('environment', 'concurrency'):
             print(f'{name}={getattr(target, name)}', file=out)
         print(f'public_audit={str(not target.private_audit).lower()}', file=out)
         print(f'slack_publish={str(slack_publish).lower()}', file=out)
@@ -137,10 +135,9 @@ def private_guidance(target, message):
 
 
 def receipt_guidance(target):
-    prefix = target.receipt_credentials
     return private_guidance(target, f'Could not verify the release; check the authorized durable receipt in '
-                                    f'{target.receipts_bucket}, the public manifest, and {prefix}ACCESS_KEY_ID / '
-                                    f'{prefix}SECRET_ACCESS_KEY')
+                                    f'{target.receipts_bucket}, the public manifest, and {RECEIPT_PREFIX}ACCESS_KEY_ID / '
+                                    f'{RECEIPT_PREFIX}SECRET_ACCESS_KEY')
 
 
 def guarded_prepare(prepare, target, upload):
@@ -151,15 +148,16 @@ def guarded_prepare(prepare, target, upload):
 def aws_s3(operation, bucket, *flags, credential_prefix='R2_', endpoint=None):
     access, secret = (os.environ.get(credential_prefix + name, '').strip()
                       for name in ('ACCESS_KEY_ID', 'SECRET_ACCESS_KEY'))
-    endpoint_name = 'R2_ENDPOINT' if endpoint is None else 'an R2 endpoint'
-    endpoint = os.environ.get('R2_ENDPOINT', '').strip() if endpoint is None else endpoint
-    if not all((access, secret, endpoint)):
-        raise RuntimeError(f'{credential_prefix}ACCESS_KEY_ID, {credential_prefix}SECRET_ACCESS_KEY and {endpoint_name} are required')
+    configured_endpoint = os.environ.get('R2_ENDPOINT', '').strip()
+    if not all((access, secret, configured_endpoint)):
+        raise RuntimeError(f'{credential_prefix}ACCESS_KEY_ID, {credential_prefix}SECRET_ACCESS_KEY and R2_ENDPOINT are required')
+    if endpoint is not None and configured_endpoint != endpoint:
+        raise RuntimeError('R2_ENDPOINT does not match the selector target')
     env = {name: value for name, value in os.environ.items()
            if not name.startswith(('AWS_', 'R2_', 'RCLONE_')) and name not in PRIVATE_ENV}
     env.update(AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret, AWS_EC2_METADATA_DISABLED='true',
                AWS_CONFIG_FILE='/dev/null', AWS_SHARED_CREDENTIALS_FILE='/dev/null', AWS_MAX_ATTEMPTS='1')
-    result = subprocess.run(['aws', 's3api', operation, '--bucket', bucket, '--endpoint-url', endpoint,
+    result = subprocess.run(['aws', 's3api', operation, '--bucket', bucket, '--endpoint-url', configured_endpoint,
                              '--region', 'auto', '--output', 'json', '--no-cli-pager', *map(str, flags)],
                             capture_output=True, text=True, env=env)
     if result.returncode:
@@ -174,7 +172,7 @@ def receipt_for(release_id, legacy_run_id, scratch, target=PRODUCTION):
     key = upload_record_key(release_id)
     path = scratch / 'upload-record.json'
     try:
-        aws_s3('get-object', target.receipts_bucket, '--key', key, path, credential_prefix=target.receipt_credentials,
+        aws_s3('get-object', target.receipts_bucket, '--key', key, path, credential_prefix=RECEIPT_PREFIX,
                endpoint=target.endpoint)
     except MissingObject:
         if not legacy_run_id or not target.manual:
@@ -201,7 +199,7 @@ def selector_transport(operation, *args, target=PRODUCTION):
     keys = {f'terminations/{pointer}.json' for pointer in target.pointers}
 
     def storage(operation, *flags, route=None):
-        bucket, credential_prefix = (target.bucket, target.credentials) if route is None else route
+        bucket, credential_prefix = (target.bucket, 'R2_') if route is None else route
         with private_guidance(target, f'Selection storage {operation} failed; check {bucket} access and '
                                       f'{credential_prefix}ACCESS_KEY_ID / {credential_prefix}SECRET_ACCESS_KEY'):
             return aws_s3(operation, bucket, *flags, credential_prefix=credential_prefix, endpoint=target.endpoint)
@@ -223,7 +221,7 @@ def selector_transport(operation, *args, target=PRODUCTION):
             flags = ('--if-none-match', '*')
             # The staging selection bucket is public for every key, so its history stays in the private receipt bucket.
             if target.private_audit:
-                route = (target.receipts_bucket, target.receipt_credentials)
+                route = (target.receipts_bucket, RECEIPT_PREFIX)
         elif (headers == ['--header-upload', 'Cache-Control: no-cache', '--header-upload', 'Content-Type: application/json']
               and key in keys):
             flags = ('--cache-control', 'no-cache')
@@ -293,10 +291,15 @@ class PublishHandoff:
         run_id, attempt = environ.get('GITHUB_RUN_ID', ''), environ.get('GITHUB_RUN_ATTEMPT', '')
         if not re.fullmatch(r'[1-9][0-9]{0,19}', run_id) or not re.fullmatch(r'[1-9][0-9]{0,3}', attempt):
             raise error_type('A publish request needs the GitHub run ID and attempt')
-        token = environ.get(target.executor_token, '').strip()
+        token = environ.get(EXECUTOR_TOKEN_ENV, '').strip()
         if not re.fullmatch(r'[\x21-\x7e]+', token):
-            raise error_type(f'A publish request needs {target.executor_token}')
-        origin = operations_origin(target.operations_origin or environ.get(OPERATIONS_URL_ENV, '').strip())
+            raise error_type(f'A publish request needs {EXECUTOR_TOKEN_ENV}')
+        try:
+            origin = operations_origin(environ.get(OPERATIONS_URL_ENV, '').strip())
+        except ValueError as error:
+            raise error_type(str(error)) from None
+        if target.operations_origin and origin != target.operations_origin:
+            raise error_type(f'{OPERATIONS_URL_ENV} does not match the selector target')
         self.base = f'{origin}/v1/publish-requests/{request_id}'
         self.request_id, self.release_id, self.manifest_sha256 = request_id, release_id, manifest_sha256
         self.identity = {'releaseId': release_id, 'manifestSha256': manifest_sha256, 'runId': run_id, 'runAttempt': attempt}
@@ -502,7 +505,7 @@ def run(args, webhook=None):
                         with private_guidance(target, f'Could not retain the private audit in {target.receipts_bucket}; '
                                                       'check the pointer before treating the publish as failed'):
                             aws_s3('put-object', target.receipts_bucket, '--key', key, '--body', record, '--content-type',
-                                   'application/json', '--if-none-match', '*', credential_prefix=target.receipt_credentials,
+                                   'application/json', '--if-none-match', '*', credential_prefix=RECEIPT_PREFIX,
                                    endpoint=target.endpoint)
                         audit_retained = True
                     except Exception:

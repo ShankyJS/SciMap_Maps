@@ -27,6 +27,7 @@ KEY = 'terminations/staging-release.json'
 PUBLIC_URL = 'https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/terminations/staging-release.json'
 PUBLIC_RELEASES = 'https://data.scienceimpacts.org/terminations/releases'
 WORKER = 'https://scimap-release-approval-staging.scimap.workers.dev'
+STAGING_ENV = {**ENV, 'SCIMAP_OPERATIONS_URL': WORKER, 'PUBLISH_EXECUTOR_TOKEN': 'staging-token'}
 
 
 def dispatch_args(path, scimap, output, release='release-B', request=REQUEST, digest=MANIFEST):
@@ -36,7 +37,7 @@ def dispatch_args(path, scimap, output, release='release-B', request=REQUEST, di
 
 
 class TargetBoundaryTests(unittest.TestCase):
-    def test_workflow_resolves_environment_and_secrets_before_entering_protected_job(self):
+    def test_workflow_resolves_allowlisted_environment_before_entering_protected_job(self):
         output = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'outputs'
         event = output.with_name('event.json')
         env = {'GITHUB_OUTPUT': str(output), 'GITHUB_EVENT_PATH': str(event),
@@ -46,16 +47,16 @@ class TargetBoundaryTests(unittest.TestCase):
             with self.subTest(target=target), self.assertRaises(ValueError):
                 staging.workflow_config(env)
             self.assertFalse(output.exists())
-        for target, environment, prefix, receipts, token, public in (
-            ('production', 'scimap-candidates', 'R2_', 'R2_', 'PUBLISH_EXECUTOR_TOKEN', 'true'),
-            ('staging', 'scimap-staging-publish', 'R2_STAGING_', 'R2_STAGING_RECEIPTS_', 'STAGING_PUBLISH_EXECUTOR_TOKEN', 'false'),
+        for target, environment, concurrency, public in (
+            ('production', 'scimap-candidates', 'termination-release-publication', 'true'),
+            ('staging', 'scimap-staging-publish', 'termination-staging-release-publication', 'false'),
         ):
             output.write_text('')
             event.write_text(json.dumps({'inputs': {'target': target}}))
             staging.workflow_config({**env, 'GITHUB_REPOSITORY': 'scienceimpacts/SciMap_Maps'})
             config = dict(line.split('=', 1) for line in output.read_text().splitlines())
-            self.assertEqual((config['environment'], config['credentials'], config['receipt_credentials'],
-                              config['executor_token'], config['public_audit']), (environment, prefix, receipts, token, public))
+            self.assertEqual(config, {'environment': environment, 'concurrency': concurrency, 'public_audit': public,
+                                      'slack_publish': 'false', 'legacy_receipt': 'false'})
 
     def test_workflow_permissions_follow_normalized_dispatch_inputs(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -154,7 +155,7 @@ class TargetBoundaryTests(unittest.TestCase):
     def test_unexpected_error_during_staging_handoff_setup_stays_private(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
         with patch.object(sys, 'argv', ['selector', *dispatch_args(event, 'website', 'out')]), \
-             patch.dict(os.environ, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}, clear=True), \
+             patch.dict(os.environ, STAGING_ENV, clear=True), \
              patch.object(staging.alerts, 'raise_on_sigterm'), \
              patch.object(staging, 'build_opener', side_effect=ValueError('private detail')), \
              patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'post') as post:
@@ -178,18 +179,18 @@ class TargetBoundaryTests(unittest.TestCase):
                                            target=staging.TARGETS['staging'])
             aws.assert_not_called()
 
-    def test_staging_writer_has_no_production_credential_or_endpoint_fallback(self):
-        env = {'R2_ACCESS_KEY_ID': 'production', 'R2_SECRET_ACCESS_KEY': 'production-secret',
-               'R2_ENDPOINT': 'https://production.invalid', 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'executor'}
+    def test_staging_writer_uses_environment_keys_and_refuses_another_endpoint(self):
+        env = {'R2_ACCESS_KEY_ID': 'staging', 'R2_SECRET_ACCESS_KEY': 'stage-secret',
+               'R2_ENDPOINT': 'https://production.invalid', 'PUBLISH_EXECUTOR_TOKEN': 'executor'}
         with patch.dict(os.environ, env, clear=True), patch('select_published_termination_release.subprocess.run',
                 return_value=subprocess.CompletedProcess([], 0, '{}', '')) as aws:
             def listing():
                 staging.selector_transport('lsf', f'r2:{SELECTIONS}/terminations/', '--max-depth', '1', target=staging.TARGETS['staging'])
 
-            with self.assertRaisesRegex(RuntimeError, 'R2_STAGING_ACCESS_KEY_ID'):
+            with self.assertRaisesRegex(RuntimeError, 'R2_ACCESS_KEY_ID'):
                 listing()
             aws.assert_not_called()
-            with patch.dict(os.environ, {'R2_STAGING_ACCESS_KEY_ID': 'staging', 'R2_STAGING_SECRET_ACCESS_KEY': 'stage-secret'}):
+            with patch.dict(os.environ, R2_ENDPOINT=ENDPOINT):
                 listing()
             command, child = aws.call_args.args[0], aws.call_args.kwargs['env']
             self.assertEqual(command[command.index('--endpoint-url') + 1], ENDPOINT)
@@ -276,7 +277,7 @@ class TargetBoundaryTests(unittest.TestCase):
         cli = dispatch_args(event, 'website', 'out')
         inputs = json.loads(event.read_text())['inputs']
         del inputs['dry_run']
-        with patch.dict(os.environ, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}, clear=True), \
+        with patch.dict(os.environ, STAGING_ENV, clear=True), \
              patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'post') as post:
             for target in ('staging', 'production'):
                 for dry_run in ({}, *({'dry_run': value} for value in ('true', True, 0, 0.0, '0', 'false ', None))):
@@ -301,7 +302,7 @@ class TargetBoundaryTests(unittest.TestCase):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
         cli = dispatch_args(event, 'website', 'out')
         inputs = json.loads(event.read_text())['inputs']
-        with patch.dict(os.environ, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}, clear=True), \
+        with patch.dict(os.environ, STAGING_ENV, clear=True), \
              patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'post') as post:
             for field in ('publish_request_id', 'expected_manifest_sha256'):
                 for value in (f' {inputs[field]}', f'{inputs[field]} '):
@@ -314,7 +315,7 @@ class TargetBoundaryTests(unittest.TestCase):
     def test_dispatch_cannot_bypass_approval(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
         mandatory = dispatch_args(event, 'website', 'out')
-        with patch.dict(os.environ, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}, clear=True), \
+        with patch.dict(os.environ, STAGING_ENV, clear=True), \
              patch.object(staging, 'aws_s3') as aws, patch.object(staging.PublishHandoff, 'post') as post:
             inputs = json.loads(event.read_text())['inputs']
             for overrides in ({'legacy_run_id': '1'}, {'publish_request_id': ''}, {'expected_manifest_sha256': ''}):
@@ -328,23 +329,25 @@ class TargetBoundaryTests(unittest.TestCase):
             aws.assert_not_called()
             post.assert_not_called()
 
-    def test_missing_or_invalid_token_names_staging_setting(self):
+    def test_missing_or_invalid_token_names_shared_setting(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
         args = staging.parse_args(dispatch_args(event, 'website', 'out'))
         for token in ('', 'two words'):
-            with self.subTest(token=token), patch.dict(os.environ, {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': token}, clear=True):
-                with self.assertRaisesRegex(staging.PreflightGuidance, r'needs STAGING_PUBLISH_EXECUTOR_TOKEN$'):
+            with self.subTest(token=token), patch.dict(os.environ, STAGING_ENV | {'PUBLISH_EXECUTOR_TOKEN': token}, clear=True):
+                with self.assertRaisesRegex(staging.PreflightGuidance, r'needs PUBLISH_EXECUTOR_TOKEN$'):
                     staging.run(args)
 
     def test_preflight_messages_reach_the_job_without_reconciliation(self):
         event = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'event.json'
         cli = dispatch_args(event, 'website', 'out')
         inputs = json.loads(event.read_text())['inputs']
-        env = {**ENV, 'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token'}
+        env = STAGING_ENV
         private = 'private input'
         cases = (
             ({'dry_run': 'true'}, {}, 'dry_run=false'),
-            ({}, {'STAGING_PUBLISH_EXECUTOR_TOKEN': ''}, 'STAGING_PUBLISH_EXECUTOR_TOKEN'),
+            ({}, {'PUBLISH_EXECUTOR_TOKEN': ''}, 'PUBLISH_EXECUTOR_TOKEN'),
+            ({}, {'SCIMAP_OPERATIONS_URL': ''}, 'SCIMAP_OPERATIONS_URL'),
+            ({}, {'SCIMAP_OPERATIONS_URL': 'https://production.invalid'}, 'SCIMAP_OPERATIONS_URL does not match'),
             ({'publish_request_id': ''}, {}, 'requires a Slack publish request'),
             ({'publish_request_id': private}, {}, 'publish_request_id is not a valid publish request ID'),
             ({'expected_manifest_sha256': ''}, {}, 'expected_manifest_sha256 must be 64 lowercase hex characters'),
@@ -430,7 +433,7 @@ class PinnedSelectorTests(unittest.TestCase):
                                            '--region', 'auto', '--output', 'json', '--no-cli-pager'])
             flags = command[12:]
             self.assertFalse(any(name.startswith(('R2_', 'RCLONE_')) for name in env))
-            self.assertTrue({'STAGING_PUBLISH_EXECUTOR_TOKEN', 'PUBLISH_EXECUTOR_TOKEN'}.isdisjoint(env))
+            self.assertNotIn('PUBLISH_EXECUTOR_TOKEN', env)
             self.assertEqual(env['AWS_MAX_ATTEMPTS'], '1')
             if bucket == RECEIPTS and operation == 'get-object':
                 self.assertEqual((env['AWS_ACCESS_KEY_ID'], env['AWS_SECRET_ACCESS_KEY']), ('receipt', 'receipt-secret'))
@@ -511,10 +514,9 @@ class PinnedSelectorTests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         argv = ['selector', *dispatch_args(self.root / 'event.json', self.checkout, output, release, request_id, digest)]
         exit_message = ''
-        with patch.object(sys, 'argv', argv), patch.object(staging.alerts, 'raise_on_sigterm'), patch.dict(os.environ, {**ENV, 'GITHUB_RUN_ATTEMPT': str(attempt),
-                'STAGING_PUBLISH_EXECUTOR_TOKEN': 'staging-token', 'R2_ENDPOINT': 'https://not-staging.invalid',
-                'R2_STAGING_ACCESS_KEY_ID': 'writer', 'R2_STAGING_SECRET_ACCESS_KEY': 'writer-secret',
-                'R2_STAGING_RECEIPTS_ACCESS_KEY_ID': 'receipt', 'R2_STAGING_RECEIPTS_SECRET_ACCESS_KEY': 'receipt-secret',
+        with patch.object(sys, 'argv', argv), patch.object(staging.alerts, 'raise_on_sigterm'), patch.dict(os.environ, {**STAGING_ENV, 'GITHUB_RUN_ATTEMPT': str(attempt),
+                'R2_ENDPOINT': ENDPOINT, 'R2_ACCESS_KEY_ID': 'writer', 'R2_SECRET_ACCESS_KEY': 'writer-secret',
+                'R2_RECEIPTS_ACCESS_KEY_ID': 'receipt', 'R2_RECEIPTS_SECRET_ACCESS_KEY': 'receipt-secret',
         }, clear=True), patch.dict(sys.modules), patch.object(sys, 'path', sys.path.copy()), \
                 patch('select_published_termination_release.subprocess.run', side_effect=aws), \
                 patch.object(staging, 'build_opener') as opener, \
@@ -572,7 +574,7 @@ class PinnedSelectorTests(unittest.TestCase):
 
     def test_receipt_failures_and_different_manifest_bytes_never_write(self):
         receipt_error = ('^Could not verify the release; check the authorized durable receipt in scimap-staging-receipts, '
-                         'the public manifest, and R2_STAGING_RECEIPTS_ACCESS_KEY_ID')
+                         'the public manifest, and R2_RECEIPTS_ACCESS_KEY_ID')
         for attempt, failure in enumerate(('missing', 'id', 'hash', 'json', 'samples', 'manifest bytes'), 1):
             with self.subTest(failure=failure):
                 events, _ = self.exercise(attempt=attempt, receipt_failure=failure, error=receipt_error)
@@ -586,7 +588,7 @@ class PinnedSelectorTests(unittest.TestCase):
             with self.subTest(operation=operation):
                 events, _ = self.exercise(attempt=attempt, writer_failure=operation,
                                           error=f'^Selection storage {operation} failed; check scimap-staging-selection '
-                                                'access and R2_STAGING_ACCESS_KEY_ID')
+                                                'access and R2_ACCESS_KEY_ID')
                 listing = [('list', KEY)] if operation == 'get-object' else []
                 self.assertEqual(events, [('callback', 'execution', None), ('receipt',), ('manifest',), *listing,
                                           ('storage failure', operation), ('callback', 'result', 'failed_before_write')])

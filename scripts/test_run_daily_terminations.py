@@ -75,7 +75,7 @@ class DailyTests(unittest.TestCase):
                 'R2_SECRET_ACCESS_KEY': 'test-secret',
                 'R2_ENDPOINT': 'https://example.invalid',
             }
-        publish_env.update(SCIMAP_OPERATIONS_URL='', SCIMAP_REVIEW_API_TOKEN='')
+        publish_env.update(SCIMAP_OPERATIONS_URL='', SCIMAP_REVIEW_API_TOKEN='', SCIMAP_REVIEW_CARDS_ENABLED='true')
         publish_env.update(review_config if review_config is not None else {
             'SCIMAP_OPERATIONS_URL': 'https://ops.example.org', 'SCIMAP_REVIEW_API_TOKEN': 'test-review-token',
         })
@@ -214,6 +214,20 @@ class DailyTests(unittest.TestCase):
                 self.assertEqual(self.messages, [])
                 request, = self.requests
                 self.assertNotIn('comparisonUrl', json.loads(request.data))
+
+    def test_review_cards_require_explicit_opt_in_even_with_credentials(self):
+        for value in ('', 'false', 'TRUE', ' true '):
+            with self.subTest(value=value):
+                calls, _, report = self.exercise(review_config={
+                    'SCIMAP_OPERATIONS_URL': 'https://ops.example.org',
+                    'SCIMAP_REVIEW_API_TOKEN': 'test-review-token',
+                    'SCIMAP_REVIEW_CARDS_ENABLED': value,
+                })
+                self.assertEqual(calls[-1][0], 'latest')
+                self.assertEqual(report['status'], 'passed')
+                self.assertEqual(report['review_request'], 'skipped_disabled')
+                self.assertEqual(self.requests, [])
+                self.assertEqual(self.messages, [])
 
     def test_review_skips_when_either_setting_missing(self):
         for config in ({'SCIMAP_OPERATIONS_URL': 'https://ops.example.org'},
@@ -412,7 +426,6 @@ class DailyTests(unittest.TestCase):
         self.assertNotIn('dd191eb', text)
         self.assertIn('R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}', text)
         self.assertIn('R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}', text)
-        self.assertIn('R2_ENDPOINT: https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com', text)
         self.assertIn("vars.SCIMAP_DAILY_ENABLED == 'true'", text)
         self.assertIn('vars.SCIMAP_RUNTIME_READY', text)
         self.assertIn('aws --version', text)

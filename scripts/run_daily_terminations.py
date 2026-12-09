@@ -271,7 +271,11 @@ def run(args, executor=execute):
             review_stage = {'stage': stage, 'status': 'running'}
             report['stages'].append(review_stage)
             try:
-                if reviews.send(manifest_bytes, record):
+                if os.environ.get('SCIMAP_REVIEW_CARDS_ENABLED') != 'true':
+                    review_stage['status'] = 'skipped'
+                    report['review_request'] = 'skipped_disabled'
+                    note('Skipping Slack review request: SCIMAP_REVIEW_CARDS_ENABLED is not true')
+                elif reviews.send(manifest_bytes, record):
                     review_stage['status'] = 'passed'
                     report['review_request'] = 'sent'
                     note('Slack review request accepted')

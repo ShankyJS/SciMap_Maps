@@ -27,14 +27,25 @@ class SelectionTests(unittest.TestCase):
                                           f'--output={self.root / "audit"}', '--approved-by=Operator', '--reason=Review'])
 
     def test_receipts_use_an_exact_private_key(self):
-        with patch.object(selection, 'aws_s3') as aws:
+        credentials = {'R2_ACCESS_KEY_ID': 'writer', 'R2_SECRET_ACCESS_KEY': 'writer-secret',
+                       'R2_RECEIPTS_ACCESS_KEY_ID': 'reader', 'R2_RECEIPTS_SECRET_ACCESS_KEY': 'reader-secret',
+                       'R2_ENDPOINT': 'https://example.invalid'}
+        with patch.dict(os.environ, credentials, clear=True), patch.object(selection.subprocess, 'run',
+                return_value=subprocess.CompletedProcess([], 0, '{}', '')) as aws:
             self.assertEqual(selection.receipt_for('release-B', '1234', self.root), self.receipt)
-            aws.assert_called_once_with('get-object', 'scimap-private-inputs', '--key',
-                                        'records/releases/release-B/upload-record.json', self.receipt, credential_prefix='R2_', endpoint=None)
+            command, child = aws.call_args.args[0], aws.call_args.kwargs['env']
+            self.assertEqual(command[2:5], ['get-object', '--bucket', 'scimap-private-inputs'])
+            self.assertEqual(command[-3:], ['--key', 'records/releases/release-B/upload-record.json', str(self.receipt)])
+            self.assertEqual((child['AWS_ACCESS_KEY_ID'], child['AWS_SECRET_ACCESS_KEY']), ('reader', 'reader-secret'))
             with self.assertRaisesRegex(ValueError, 'does not match'):
                 selection.receipt_for('other', '', self.root)
             with self.assertRaisesRegex(ValueError, 'Invalid release ID'):
                 selection.receipt_for('../release-B', '', self.root)
+            del os.environ['R2_RECEIPTS_ACCESS_KEY_ID']
+            aws.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, 'R2_RECEIPTS_ACCESS_KEY_ID'):
+                selection.receipt_for('release-B', '1234', self.root)
+            aws.assert_not_called()
 
     def test_legacy_download_is_only_used_for_a_missing_receipt(self):
         def download(command, **kwargs):
@@ -131,7 +142,7 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(uploaded, [audit_bytes])
                 aws.assert_called_once_with('put-object', 'scimap-private-inputs', '--key',
                                             'records/selections/website-release/123-2.json', '--body', record,
-                                            '--content-type', 'application/json', '--if-none-match', '*', credential_prefix='R2_', endpoint=None)
+                                            '--content-type', 'application/json', '--if-none-match', '*', credential_prefix='R2_RECEIPTS_', endpoint=None)
             else:
                 self.assertFalse(record.exists())
                 aws.assert_not_called()

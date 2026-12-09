@@ -62,11 +62,13 @@ the values in the repository. This change does not set them.
 | `R2_ACCESS_KEY_ID` | Environment secret | Repository admin | R2 access key for the county input, private release records, and publication/selection in `scimap-data`. See access requirements below. |
 | `R2_SECRET_ACCESS_KEY` | Environment secret | Repository admin | R2 secret key for that same access key. |
 | `SCIMAP_ALERT_WEBHOOK_URL` | Environment secret | Repository admin | Slack incoming webhook for `#scimap-alerts`. Required for failure alerts. |
-| `R2_ENDPOINT` | Workflow env, not a secret | Already pinned in the workflow | `https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com` |
+| `R2_RECEIPTS_ACCESS_KEY_ID` / `R2_RECEIPTS_SECRET_ACCESS_KEY` | Environment secrets | Repository admin | Separate selector key pair for reading durable receipts and retaining selection audits in `scimap-private-inputs`. |
+| `R2_ENDPOINT` | Environment variable | Repository admin | `https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com` |
 | `SCIMAP_RUNTIME_READY` | Repository variable | Operations owner, after the team accepts GitHub-hosted runs | Must be `true` or every run fails preflight. |
 | `SCIMAP_DAILY_ENABLED` | Repository variable | Operations owner, after this acceptance and team sign-off | Must be `true` before the 13:15 UTC schedule can start. Leave unset until then. |
-| `SCIMAP_OPERATIONS_URL` | Repository variable | Operations owner, when Slack reviews or Slack Publish is enabled | HTTPS origin of the scimap-operations service, for example `https://ops.example.org` with no path. Shared by the daily review sender and Slack Publish. |
-| `SCIMAP_REVIEW_API_TOKEN` | Environment secret | Repository admin, when daily Slack reviews are enabled | Same value as the Worker’s `REVIEW_API_TOKEN`, not its `PUBLISH_EXECUTOR_TOKEN`. Leave unset until review delivery is authorized. |
+| `SCIMAP_OPERATIONS_URL` | Environment variable | Operations owner | Bare HTTPS origin of the production approval Worker. Shared by the daily review sender and Slack Publish. |
+| `SCIMAP_REVIEW_CARDS_ENABLED` | Environment variable | Operations owner, only after review delivery is authorized | Defaults off. Only the exact value `true` enables cards. |
+| `SCIMAP_REVIEW_API_TOKEN` | Environment secret | Repository admin | Same value as the Worker’s `REVIEW_API_TOKEN`, not its `PUBLISH_EXECUTOR_TOKEN`. Provision only after the opt-in is live on `main`; the token does not enable cards by itself. |
 | `PUBLISH_EXECUTOR_TOKEN` | Environment secret | Repository admin, when Slack Publish is enabled | Same value as the scimap-operations `PUBLISH_EXECUTOR_TOKEN`. Only runs with a `publish_request_id` receive it. Leave unset until then. |
 
 There is no runner registration step. Preflight and the candidate job both use
@@ -153,10 +155,10 @@ To rehearse Slack approval and website selection for an uploaded release, follow
    and `scienceimpacts.org` (comma-separated hostnames, no schemes or paths).
    The first host serves the exact candidate preview; the second serves
    `/review/<release-id>` when the manifest has a matching `review_summary`.
-2. Once review delivery is authorized, set the repository variable
-   `SCIMAP_OPERATIONS_URL` and the `scimap-candidates` environment secret
-   `SCIMAP_REVIEW_API_TOKEN`. If either is unset, the daily run logs a skip
-   and sends no review notification.
+2. In `scimap-candidates` configure the `SCIMAP_OPERATIONS_URL` variable and
+   `SCIMAP_REVIEW_API_TOKEN` secret. Leave `SCIMAP_REVIEW_CARDS_ENABLED` unset or
+   `false` until delivery is authorized, then set it to `true`. With cards off
+   or either setting missing, the daily run skips cards without disabling alerts.
 
 Only a non-historical candidate that passed upload verification, private
 receipt retention and `latest-validated` selection triggers a request. The
@@ -213,11 +215,13 @@ These two legacy receipts were verified in the following runs:
 | `2026-11-24-daily-20261124T162915Z-02777460` | `45436300310` |
 | `2026-11-24-daily-20261124T194615Z-59d0ad1c` | `45472389609` |
 
-The existing `scimap-candidates` R2 key must have `GetObject`/`PutObject` on
-`scimap-private-inputs/records/*` in addition to its county input read access
-and `ListBucket`, `GetObject`, and `PutObject` access for publication/selection
-in `scimap-data`. The key must be able to distinguish a missing private record
-from denied access; the workflow does not fall back on a permissions error.
+The `scimap-candidates` selector uses `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY`
+for `ListBucket`, `GetObject` and `PutObject` in `scimap-data`, and the separate
+`R2_RECEIPTS_*` key pair to read `scimap-private-inputs/records/releases/*` and
+write `scimap-private-inputs/records/selections/*`. The workflow falls back to
+an authorized legacy artifact only for a missing receipt, not denied access.
+The daily job still uses its existing R2 key for the approved county input,
+candidate upload, private receipts and diagnostics.
 
 A red run does not imply the old pointer is still live. An `unconfirmed`
 record means the pointer write started but verification did not finish. A

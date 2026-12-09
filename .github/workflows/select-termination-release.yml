@@ -54,9 +54,6 @@ jobs:
     outputs:
       environment: ${{ steps.target.outputs.environment }}
       concurrency: ${{ steps.target.outputs.concurrency }}
-      credentials: ${{ steps.target.outputs.credentials }}
-      receipt_credentials: ${{ steps.target.outputs.receipt_credentials }}
-      executor_token: ${{ steps.target.outputs.executor_token }}
       public_audit: ${{ steps.target.outputs.public_audit }}
       slack_publish: ${{ steps.target.outputs.slack_publish }}
       legacy_receipt: ${{ steps.target.outputs.legacy_receipt }}
@@ -94,21 +91,13 @@ jobs:
           SCIMAP_OPERATIONS_URL: ${{ vars.SCIMAP_OPERATIONS_URL }}
           GH_TOKEN: ${{ needs.configure.outputs.legacy_receipt == 'true' && github.token || '' }}
           SCIMAP_ALERT_WEBHOOK_URL: ${{ needs.configure.outputs.public_audit == 'true' && secrets.SCIMAP_ALERT_WEBHOOK_URL || '' }}
-          R2_ENDPOINT: https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com
-          CREDENTIAL_PREFIX: ${{ needs.configure.outputs.credentials }}
-          RECEIPT_PREFIX: ${{ needs.configure.outputs.receipt_credentials }}
-          EXECUTOR_TOKEN_ENV: ${{ needs.configure.outputs.executor_token }}
-          # The selector exports only the resolved environment's credentials under their established names.
-          R2_SELECTOR_ACCESS: ${{ secrets[format('{0}ACCESS_KEY_ID', needs.configure.outputs.credentials)] }}
-          R2_SELECTOR_SECRET: ${{ secrets[format('{0}SECRET_ACCESS_KEY', needs.configure.outputs.credentials)] }}
-          R2_RECEIPT_ACCESS: ${{ secrets[format('{0}ACCESS_KEY_ID', needs.configure.outputs.receipt_credentials)] }}
-          R2_RECEIPT_SECRET: ${{ secrets[format('{0}SECRET_ACCESS_KEY', needs.configure.outputs.receipt_credentials)] }}
-          SELECTOR_EXECUTOR_TOKEN: ${{ needs.configure.outputs.slack_publish == 'true' && secrets[needs.configure.outputs.executor_token] || '' }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_RECEIPTS_ACCESS_KEY_ID: ${{ secrets.R2_RECEIPTS_ACCESS_KEY_ID }}
+          R2_RECEIPTS_SECRET_ACCESS_KEY: ${{ secrets.R2_RECEIPTS_SECRET_ACCESS_KEY }}
+          PUBLISH_EXECUTOR_TOKEN: ${{ needs.configure.outputs.slack_publish == 'true' && secrets.PUBLISH_EXECUTOR_TOKEN || '' }}
         run: |
-          export "${CREDENTIAL_PREFIX}ACCESS_KEY_ID=$R2_SELECTOR_ACCESS" "${CREDENTIAL_PREFIX}SECRET_ACCESS_KEY=$R2_SELECTOR_SECRET"
-          export "${RECEIPT_PREFIX}ACCESS_KEY_ID=$R2_RECEIPT_ACCESS" "${RECEIPT_PREFIX}SECRET_ACCESS_KEY=$R2_RECEIPT_SECRET"
-          export "$EXECUTOR_TOKEN_ENV=$SELECTOR_EXECUTOR_TOKEN"
-          unset R2_SELECTOR_ACCESS R2_SELECTOR_SECRET R2_RECEIPT_ACCESS R2_RECEIPT_SECRET SELECTOR_EXECUTOR_TOKEN
           python scripts/select_published_termination_release.py \
             --scimap ../website --output "$RUNNER_TEMP/termination-selection" \
             --dispatch-event "$GITHUB_EVENT_PATH"
