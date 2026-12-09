@@ -203,7 +203,7 @@ class TargetBoundaryTests(unittest.TestCase):
     def test_production_history_uses_selection_storage(self):
         history = 'terminations/selections/' + ('ab' * 16) + '.json'
         env = {'R2_ACCESS_KEY_ID': 'production', 'R2_SECRET_ACCESS_KEY': 'production-secret',
-               'R2_ENDPOINT': 'https://production.invalid'}
+               'R2_ENDPOINT': ENV['R2_ENDPOINT']}
         with patch.dict(os.environ, env, clear=True), patch('select_published_termination_release.subprocess.run',
                 return_value=subprocess.CompletedProcess([], 0, '{}', '')) as aws:
             staging.selector_transport('copyto', 'history.json', f'r2:scimap-data/{history}')
@@ -212,7 +212,7 @@ class TargetBoundaryTests(unittest.TestCase):
         self.assertEqual(command[2], 'put-object')
         self.assertEqual(command[command.index('--bucket') + 1], 'scimap-data')
         self.assertEqual(command[command.index('--key') + 1], history)
-        self.assertEqual(command[command.index('--endpoint-url') + 1], 'https://production.invalid')
+        self.assertEqual(command[command.index('--endpoint-url') + 1], ENV['R2_ENDPOINT'])
         self.assertEqual((child['AWS_ACCESS_KEY_ID'], child['AWS_SECRET_ACCESS_KEY']), ('production', 'production-secret'))
 
     def test_public_readback_rejects_shared_urls_and_redirects(self):

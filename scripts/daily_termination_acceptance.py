@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,6 +23,10 @@ R2_ENV = {
     'R2_SECRET_ACCESS_KEY': '${{ secrets.R2_SECRET_ACCESS_KEY }}',
     'R2_ENDPOINT': '${{ vars.R2_ENDPOINT }}',
 }
+# The approved production endpoint recorded in docs/daily-terminations-runbook.md.
+ENDPOINT = 'https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com'
+DIAGNOSTICS_STEP = 'Retain full diagnostics in private records'
+DIAGNOSTICS_GATE = "always() && steps.inputs.outcome && steps.inputs.outcome != 'skipped'"
 
 
 def check(condition, detail):
@@ -38,6 +43,28 @@ def load_workflow(text):
     return json.loads(result.stdout)
 
 
+def run_steps(steps, env):
+    """Run workflow steps as Actions would, with python3 stubbed. Returns (exit code, recorded python3 argv lists)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        stub = tmp / 'bin' / 'python3'
+        stub.parent.mkdir()
+        stub.write_text('#!/bin/sh\nprintf \'%s\\0\' "$@" > "$STUB_ARGV.$$"\n')
+        stub.chmod(0o755)
+        base = {'PATH': f"{stub.parent}{os.pathsep}{os.environ.get('PATH', '')}", 'STUB_ARGV': str(tmp / 'argv'),
+                'RUNNER_TEMP': str(tmp), 'GITHUB_RUN_ID': '1', 'GITHUB_RUN_ATTEMPT': '1'}
+        code = 0
+        for step in steps:
+            shell = (['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c'] if step.get('shell') == 'bash'
+                     else ['bash', '-e', '-c'])
+            code = subprocess.run([*shell, step.get('run', '')], cwd=tmp, env=base | env,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+            if code:
+                break
+        calls = [path.read_text().split('\0')[:-1] for path in sorted(tmp.glob('argv.*'))]
+    return code, calls
+
+
 def workflow_checks(text, fetch_text):
     workflow = load_workflow(text)
     jobs = workflow.get('jobs', {})
@@ -47,7 +74,25 @@ def workflow_checks(text, fetch_text):
     def step_env(job, step):
         return workflow.get('env', {}) | job.get('env', {}) | step.get('env', {})
 
-    steps = {step.get('id', step.get('name')): step_env(candidate, step) for step in candidate.get('steps', [])}
+    candidate_steps = candidate.get('steps', [])
+    order = [step.get('id', step.get('name')) for step in candidate_steps]
+    raw_steps = dict(zip(order, candidate_steps))
+    steps = {name: step_env(candidate, step) for name, step in zip(order, candidate_steps)}
+    pin_step = raw_steps.get('r2_endpoint', {})
+    diagnostics = raw_steps.get(DIAGNOSTICS_STEP, {})
+    env_keys = {key for scope in (workflow, *jobs.values(), *(step for job in jobs.values() for step in job.get('steps', [])))
+                for key in scope.get('env', {})}
+
+    def preflight_passes(ready):
+        return run_steps(preflight.get('steps', []), {} if ready is None else {'READY': ready})[0] == 0
+
+    def daily_argv(publish):
+        code, calls = run_steps([raw_steps.get('daily', {})], {
+            'INPUT_DIR': '/inputs', 'AS_OF': '2026-01-02', 'PUBLISH': publish, 'HISTORICAL': 'false'})
+        return calls[0] if code == 0 and len(calls) == 1 else None
+
+    off, on = daily_argv('false'), daily_argv('true')
+    diagnostics_code, diagnostics_calls = run_steps([diagnostics], {})
     daily_env = steps.get('daily', {})
     inputs = (workflow.get('on', {}).get('workflow_dispatch') or {}).get('inputs', {})
     publish = inputs.get('publish', {})
@@ -69,12 +114,28 @@ def workflow_checks(text, fetch_text):
             preflight.get('if') == "github.event_name == 'workflow_dispatch' || vars.SCIMAP_DAILY_ENABLED == 'true'",
             'schedule stays behind SCIMAP_DAILY_ENABLED',
         ),
+        'r2_endpoint_pin': check(
+            'r2_endpoint' in order and 'inputs' in order and order.index('r2_endpoint') < order.index('inputs')
+            and not {'if', 'continue-on-error'} & pin_step.keys()
+            and steps['r2_endpoint'].get('R2_ENDPOINT') == R2_ENV['R2_ENDPOINT']
+            and run_steps([pin_step], {'R2_ENDPOINT': ENDPOINT})[0] == 0
+            and all(run_steps([pin_step], {'R2_ENDPOINT': wrong})[0]
+                    for wrong in ('', 'https://other.example.org', ENDPOINT + '.example.org')),
+            'the candidate job refuses any R2_ENDPOINT except the approved endpoint before the first R2 request',
+        ),
         'runtime_gate': check(
             candidate.get('needs') == 'preflight'
             and any(step_env(preflight, step).get('READY') == '${{ vars.SCIMAP_RUNTIME_READY }}'
                     for step in preflight.get('steps', []))
-            and 'SCIMAP_INPUT_ROOT' not in text,
+            and preflight_passes('true')
+            and not any(preflight_passes(ready) for ready in (None, '', 'false', 'TRUE'))
+            and 'SCIMAP_INPUT_ROOT' not in env_keys,
             'manual runs stay behind SCIMAP_RUNTIME_READY and do not read SCIMAP_INPUT_ROOT',
+        ),
+        'diagnostics_retention': check(
+            diagnostics.get('if') == DIAGNOSTICS_GATE
+            and diagnostics_code == 0 and diagnostics_calls == [['scripts/retain_daily_diagnostics.py']],
+            'diagnostics retention runs whenever the input fetch started',
         ),
         'hosted_runner': check(
             text.count('runs-on: ubuntu-latest') == 3
@@ -101,8 +162,10 @@ def workflow_checks(text, fetch_text):
         ),
         'publish_default_off': check(
             publish.get('type') == 'boolean' and publish.get('default') is False
-            and daily_env.get('PUBLISH') == "${{ github.event_name == 'schedule' || inputs.publish }}",
-            'manual publish defaults to false; scheduled runs publish',
+            and daily_env.get('PUBLISH') == "${{ github.event_name == 'schedule' || inputs.publish }}"
+            and off is not None and '--publish' not in off
+            and on is not None and '--publish' in on,
+            'manual publish defaults to false and omits --publish; scheduled runs publish',
         ),
         'aws_cli_check': check(
             'aws --version' in text and '--if-none-match' in text and '--no-paginate' in text,

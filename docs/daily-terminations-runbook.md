@@ -74,7 +74,7 @@ workflow have drained. Leave `SCIMAP_REVIEW_CARDS_ENABLED` unset or `false`.
 | `R2_SECRET_ACCESS_KEY` | Environment secret | Repository admin | R2 secret key for that same access key. |
 | `SCIMAP_ALERT_WEBHOOK_URL` | Environment secret | Repository admin | Slack incoming webhook for `#scimap-alerts`. Required for failure alerts. |
 | `R2_RECEIPTS_ACCESS_KEY_ID` / `R2_RECEIPTS_SECRET_ACCESS_KEY` | Environment secrets | Repository admin | Separate selector key pair for reading durable receipts and retaining selection audits in `scimap-private-inputs`. |
-| `R2_ENDPOINT` | Environment variable | Repository admin | `https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com` |
+| `R2_ENDPOINT` | Environment variable | Repository admin | `https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com`. The daily job and the production selector refuse any other value before their first R2 request. |
 | `SCIMAP_RUNTIME_READY` | Repository variable | Operations owner, after the team accepts GitHub-hosted runs | Must be `true` or every run fails preflight. |
 | `SCIMAP_DAILY_ENABLED` | Repository variable | Operations owner, after this acceptance and team sign-off | Must be `true` before the 13:15 UTC schedule can start. Leave unset until then. |
 | `SCIMAP_OPERATIONS_URL` | Environment variable | Operations owner | Bare HTTPS origin of the production approval Worker. Shared by the daily review sender and Slack Publish. |

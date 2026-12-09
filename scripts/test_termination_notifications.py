@@ -60,8 +60,9 @@ def notification_cases():
              'selection': {'release_id': RELEASE, 'as_of': '2026-11-26'}}
     previous_line = f'Previous: `{PREVIOUS}`'
     for pointer, target in [('website-release', 'Website'), ('latest-validated', 'Default candidate preview')]:
-        def selection(*, apply=True, failed=False, record=audit):
-            return notifications.selection_message(RELEASE, pointer, apply=apply, failed=failed, audit=record)
+        def selection(*, apply=True, failed=False, record=audit, publish_unconfirmed=False):
+            return notifications.selection_message(RELEASE, pointer, apply=apply, failed=failed, audit=record,
+                                                   publish_unconfirmed=publish_unconfirmed)
 
         yield f'{target} dry run', selection(apply=False, record=audit if pointer == 'website-release' else None), [
             info(f'{target} selection check finished'),
@@ -95,6 +96,16 @@ def notification_cases():
             label = f'{target} failure ({status or ("unknown" if apply else "dry run")})'
             yield label, selection(apply=apply, failed=True, record={'status': status}), [
                 error(f'{target} selection needs attention'), RELEASE_LINE, outcome, WAIT,
+            ]
+        unconfirmed = 'scimap-operations did not confirm the Slack publish, so Slack may not show it as published.'
+        for failed, status, outcome in [
+            (False, 'selected', 'The workflow verified the selection and saved its record.'),
+            (True, 'selected', 'The workflow verified the selection but failed while saving its record.'),
+            (True, 'unconfirmed', 'The workflow could not confirm which release is selected.'),
+        ]:
+            label = f'{target} publish not confirmed (failed={failed}, {status})'
+            yield label, selection(failed=failed, record={'status': status}, publish_unconfirmed=True), [
+                error(f'{target} selection needs attention'), RELEASE_LINE, outcome, unconfirmed, WAIT,
             ]
 
 

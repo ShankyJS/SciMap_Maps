@@ -29,6 +29,7 @@ PUBLIC_BASE = 'https://data.scienceimpacts.org/terminations'
 OPERATIONS_URL_ENV = 'SCIMAP_OPERATIONS_URL'
 EXECUTOR_TOKEN_ENV = 'PUBLISH_EXECUTOR_TOKEN'
 RECEIPT_PREFIX = 'R2_RECEIPTS_'
+PRODUCTION_ENDPOINT = 'https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com'
 STAGING_ENDPOINT = 'https://06044e3b62abc41231b5a29a84ac7061.r2.cloudflarestorage.com'
 STAGING_PUBLIC_BASE = 'https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/terminations'
 REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,80}')
@@ -58,7 +59,7 @@ class Target:
 TARGETS = {
     'production': Target('scimap-candidates', 'termination-release-publication',
                          ('website-release', 'latest-validated'), 'scimap-data', PUBLIC_BASE,
-                         RECORDS_BUCKET, manual=True),
+                         RECORDS_BUCKET, manual=True, endpoint=PRODUCTION_ENDPOINT),
     'staging': Target('scimap-staging-publish', 'termination-staging-release-publication',
                       ('staging-release',), 'scimap-staging-selection', STAGING_PUBLIC_BASE,
                       'scimap-staging-receipts', operations_origin='https://scimap-release-approval-staging.scimap.workers.dev',
@@ -539,7 +540,8 @@ def run(args, webhook=None):
                 print(f'::error::{detail}. Do not publish again; reconcile the request with the Worker and pointer{extra}.',
                       file=sys.stderr)
         sent = not webhook or alerts.send(webhook, notifications.selection_message(
-            args.release_id, args.pointer, apply=args.apply, failed=failed or unreported is not None, audit=audit))
+            args.release_id, args.pointer, apply=args.apply, failed=failed, audit=audit,
+            publish_unconfirmed=unreported is not None))
         if unreported and not failed:
             raise RuntimeError('Publish result was not recorded by scimap-operations') from unreported
         if not sent and not failed:

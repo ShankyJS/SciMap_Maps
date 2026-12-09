@@ -81,15 +81,15 @@ def candidate_stopped(result, *, preflight_failed=False):
     ])
 
 
-def selection_message(release_id, pointer, *, apply, failed, audit):
+def selection_message(release_id, pointer, *, apply, failed, audit, publish_unconfirmed=False):
     audit = audit or {}
     status = audit.get('status')
     previous = audit.get('previous') or {}
     before = release_name(previous.get('release_id'))
     website = pointer == 'website-release'
     target = 'Website' if website else 'Default candidate preview'
-    if failed:
-        return selection_failure(release_id, target, apply, status)
+    if failed or publish_unconfirmed:
+        return selection_failure(release_id, target, apply, status, failed, publish_unconfirmed)
 
     if not apply:
         return notice('info', f'{target} selection check finished', [
@@ -113,15 +113,19 @@ def selection_message(release_id, pointer, *, apply, failed, audit):
     return notice('info', title, lines, release_id, Previous=before)
 
 
-def selection_failure(release_id, target, apply, status):
+def selection_failure(release_id, target, apply, status, failed, publish_unconfirmed):
     title = f'{target} selection needs attention'
     if not apply or status == 'failed_before_write':
         outcome = 'The check stopped before changing the selection.'
     elif status == 'selected':
-        outcome = 'The workflow verified the selection but failed while saving its record.'
+        outcome = ('The workflow verified the selection but failed while saving its record.' if failed
+                   else 'The workflow verified the selection and saved its record.')
     else:
         outcome = 'The workflow could not confirm which release is selected.'
+    lines = [outcome]
+    if publish_unconfirmed:
+        lines.append('scimap-operations did not confirm the Slack publish, so Slack may not show it as published.')
     return notice('error', title, [
-        outcome,
+        *lines,
         f'*Wait before retrying.* {OPERATIONS} to check the current selection and the GitHub run.',
     ], release_id)

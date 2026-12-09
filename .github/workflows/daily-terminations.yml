@@ -46,6 +46,12 @@ jobs:
     env:
       R_LIBS_USER: ${{ github.workspace }}/analysis/R-library
     steps:
+      - name: Require the approved R2 endpoint
+        id: r2_endpoint
+        env:
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+        run: |
+          test "$R2_ENDPOINT" = https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com || { echo 'Set R2_ENDPOINT in scimap-candidates to the approved SCIMaP R2 endpoint.'; exit 1; }
       - uses: actions/checkout@v4
         with:
           path: analysis
