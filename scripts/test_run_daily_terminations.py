@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+import daily_termination_acceptance as acceptance
 import run_daily_terminations as daily
 
 
@@ -416,7 +417,27 @@ class DailyTests(unittest.TestCase):
         self.assertIn('stopped while preparing or uploading the candidate', message)
         self.assertIn('The public website selection stayed the same.', message)
 
-    def test_workflow_pins_aws_publisher_and_keeps_gates(self):
+    def test_workflow_accepts_candidate_environment_bindings_and_gates(self):
+        checks = acceptance.workflow_checks(acceptance.WORKFLOW.read_text(), '')
+        for name in ('r2_env', 'review_gate', 'schedule_gate', 'runtime_gate', 'publish_default_off'):
+            with self.subTest(name=name):
+                self.assertEqual(checks[name]['status'], 'passed', checks[name]['detail'])
+
+    def test_workflow_rejects_one_misbound_r2_consumer(self):
+        text = acceptance.WORKFLOW.read_text()
+        for step_name, key, wrong_binding in (
+            ('Fetch approved commuter inputs', 'R2_ACCESS_KEY_ID', '${{ secrets.R2_RECEIPTS_ACCESS_KEY_ID }}'),
+            ('Run daily candidate pipeline', 'R2_SECRET_ACCESS_KEY', '${{ vars.R2_SECRET_ACCESS_KEY }}'),
+            ('Retain full diagnostics in private records', 'R2_ENDPOINT', 'https://hard-coded.example.org'),
+        ):
+            with self.subTest(step=step_name):
+                workflow = acceptance.load_workflow(text)
+                step = next(step for step in workflow['jobs']['candidate']['steps'] if step.get('name') == step_name)
+                step['env'][key] = wrong_binding
+                checks = acceptance.workflow_checks(json.dumps(workflow), '')
+                self.assertEqual(checks['r2_env']['status'], 'failed')
+
+    def test_workflow_pins_aws_publisher(self):
         root = Path(__file__).resolve().parents[1]
         text = root.joinpath('.github/workflows/daily-terminations.yml').read_text()
         for path in ('scripts/install_daily_toolchain.sh', 'scripts/daily_termination_acceptance.py'):
@@ -424,14 +445,7 @@ class DailyTests(unittest.TestCase):
         self.assertNotIn('rclone', text.lower())
         self.assertIn('ref: 9c138a1c69db053a6492606fb70d1b43191a5cbb', text)
         self.assertNotIn('dd191eb', text)
-        self.assertIn('R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}', text)
-        self.assertIn('R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}', text)
-        self.assertIn("vars.SCIMAP_DAILY_ENABLED == 'true'", text)
-        self.assertIn('vars.SCIMAP_RUNTIME_READY', text)
         self.assertIn('aws --version', text)
-        self.assertIn('default: false', text)
-        self.assertIn("PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}", text)
-        self.assertIn('if [ "$PUBLISH" = true ]; then flags+=(--publish); fi', text)
         self.assertIn('Historical replay: never advance latest-validated', text)
         self.assertEqual(text.count('runs-on: ubuntu-latest'), 3)
         self.assertNotIn('self-hosted', text)

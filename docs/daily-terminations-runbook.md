@@ -2,8 +2,9 @@
 
 The workflow is `.github/workflows/daily-terminations.yml`. It runs on a
 GitHub-hosted `ubuntu-latest` runner. No self-hosted runner is registered or
-required. It is safe to merge before secrets exist. The schedule stays off
-until `SCIMAP_DAILY_ENABLED=true`. A manual candidate run stays off until
+required. Complete the [GitHub configuration cutover](#who-sets-the-github-configuration)
+before merging the workflow changes. The schedule stays off until
+`SCIMAP_DAILY_ENABLED=true`. A manual candidate run stays off until
 `SCIMAP_RUNTIME_READY=true`. Candidate publication stays off unless the run is scheduled
 or the manual `publish` input is true. This document does not enable either
 flag and does not create GitHub secrets or variables.
@@ -56,6 +57,16 @@ publish with a durable `published` receipt. It never writes
 A repository admin sets these on the `scimap-candidates` environment of
 `scienceimpacts/SciMap_Maps`, except the repository variables. Do not put
 the values in the repository. This change does not set them.
+
+Before merging, set `R2_ENDPOINT` and `SCIMAP_OPERATIONS_URL` in both GitHub
+environments and add the separate `R2_RECEIPTS_*` key pair to
+`scimap-candidates`. Verify its existing `R2_ACCESS_KEY_ID` and
+`R2_SECRET_ACCESS_KEY` remain available: a manual `publish=false` run still
+needs them and `R2_ENDPOINT` to fetch the private county input. Copy the
+[staging secrets to their new names](staging-termination-publish.md#enablement-prerequisites)
+before merge. Keep the old staging secret names and the repository-level
+`SCIMAP_OPERATIONS_URL` until the cutover is complete and runs using the old
+workflow have drained. Leave `SCIMAP_REVIEW_CARDS_ENABLED` unset or `false`.
 
 | Name | Kind | Who sets it | Purpose |
 | --- | --- | --- | --- |
@@ -242,8 +253,9 @@ above.
 With a `publish_request_id`, the run refuses unless it applies
 `website-release` with no `approved_by`, `reason` or `legacy_run_id`, and the
 durable receipt's `manifest_sha256` equals `expected_manifest_sha256`. A Slack
-dry run is refused without contacting the Worker or accessing storage. The
-public pointer records `approved_by: SCIMaP Slack approval` and
+dry run is refused without contacting the Worker or accessing storage. A
+Slack Publish run also refuses to contact either if `R2_ENDPOINT` or either R2
+credential pair is missing. The public pointer records `approved_by: SCIMaP Slack approval` and
 `reason: scimap-operations publish request <id>`, never Slack user IDs or free
 text. After verifying the receipt and public manifest and reading the current
 pointer, the selector asks
@@ -254,7 +266,8 @@ no history or pointer is written to `scimap-data`. After the selector
 finishes or fails, the run reports `selected`,
 `failed_before_write` or `unconfirmed` to `/result`, and the service reads
 the public pointer itself before it records the request as published. The
-token is only sent to that HTTPS origin, never through a redirect or proxy,
+run succeeds only if the Worker returns `published`; HTTP 200 by itself is
+not confirmation. The token is only sent to that HTTPS origin, never through a redirect or proxy,
 and is not printed.
 
 A failed Slack Publish run is never retried by re-running it: the service
@@ -363,7 +376,8 @@ agree a staging window. The requesting captain is the sole test approver for
 that drill; production approvers are unchanged. This follow-up did
 not run the live checks.
 
-Dry-run now, from this repository:
+Dry-run now, from this repository, with Ruby (including its YAML standard
+library) on `PATH` for the workflow checks:
 
 ```sh
 python scripts/daily_termination_acceptance.py --dry-run --evidence /tmp/daily-acceptance.json

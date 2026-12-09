@@ -17,26 +17,63 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / '.github' / 'workflows' / 'daily-terminations.yml'
 WEBSITE_PIN = '9c138a1c69db053a6492606fb70d1b43191a5cbb'
-ENDPOINT = 'https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com'
+R2_ENV = {
+    'R2_ACCESS_KEY_ID': '${{ secrets.R2_ACCESS_KEY_ID }}',
+    'R2_SECRET_ACCESS_KEY': '${{ secrets.R2_SECRET_ACCESS_KEY }}',
+    'R2_ENDPOINT': '${{ vars.R2_ENDPOINT }}',
+}
 
 
 def check(condition, detail):
     return {'status': 'passed' if condition else 'failed', 'detail': detail}
 
 
+def load_workflow(text):
+    result = subprocess.run(
+        ['ruby', '-ryaml', '-rjson', '-e',
+         "workflow = YAML.safe_load(STDIN.read, aliases: true); "
+         "workflow['on'] = workflow.delete(true) if workflow.key?(true); puts JSON.generate(workflow)"],
+        input=text, text=True, capture_output=True, check=True,
+    )
+    return json.loads(result.stdout)
+
+
 def workflow_checks(text, fetch_text):
-    publish_default = "publish:\n        description: 'Publish candidate and advance latest-validated (never website selection)'\n        type: boolean\n        default: false"
+    workflow = load_workflow(text)
+    jobs = workflow.get('jobs', {})
+    candidate = jobs.get('candidate', {})
+    preflight = jobs.get('preflight', {})
+
+    def step_env(job, step):
+        return workflow.get('env', {}) | job.get('env', {}) | step.get('env', {})
+
+    steps = {step.get('id', step.get('name')): step_env(candidate, step) for step in candidate.get('steps', [])}
+    daily_env = steps.get('daily', {})
+    inputs = (workflow.get('on', {}).get('workflow_dispatch') or {}).get('inputs', {})
+    publish = inputs.get('publish', {})
     return {
         'website_pin': check(f'ref: {WEBSITE_PIN}' in text and 'dd191eb' not in text, WEBSITE_PIN),
         'r2_env': check(
-            'R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}' in text
-            and 'R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}' in text
-            and f'R2_ENDPOINT: {ENDPOINT}' in text,
-            'workflow passes R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, and R2_ENDPOINT',
+            candidate.get('environment') == 'scimap-candidates'
+            and all(all(steps.get(step, {}).get(key) == binding for key, binding in R2_ENV.items())
+                    for step in ('inputs', 'daily', 'Retain full diagnostics in private records')),
+            'scimap-candidates supplies the R2 secrets and endpoint to fetch, publication, and diagnostics',
         ),
-        'schedule_gate': check("vars.SCIMAP_DAILY_ENABLED == 'true'" in text, 'schedule stays behind SCIMAP_DAILY_ENABLED'),
+        'review_gate': check(
+            daily_env.get('SCIMAP_REVIEW_CARDS_ENABLED') == '${{ vars.SCIMAP_REVIEW_CARDS_ENABLED }}'
+            and daily_env.get('SCIMAP_OPERATIONS_URL') == '${{ vars.SCIMAP_OPERATIONS_URL }}'
+            and daily_env.get('SCIMAP_REVIEW_API_TOKEN') == '${{ secrets.SCIMAP_REVIEW_API_TOKEN }}',
+            'daily review delivery uses the environment opt-in, Worker origin, and review token',
+        ),
+        'schedule_gate': check(
+            preflight.get('if') == "github.event_name == 'workflow_dispatch' || vars.SCIMAP_DAILY_ENABLED == 'true'",
+            'schedule stays behind SCIMAP_DAILY_ENABLED',
+        ),
         'runtime_gate': check(
-            'vars.SCIMAP_RUNTIME_READY' in text and 'SCIMAP_INPUT_ROOT' not in text,
+            candidate.get('needs') == 'preflight'
+            and any(step_env(preflight, step).get('READY') == '${{ vars.SCIMAP_RUNTIME_READY }}'
+                    for step in preflight.get('steps', []))
+            and 'SCIMAP_INPUT_ROOT' not in text,
             'manual runs stay behind SCIMAP_RUNTIME_READY and do not read SCIMAP_INPUT_ROOT',
         ),
         'hosted_runner': check(
@@ -62,7 +99,11 @@ def workflow_checks(text, fetch_text):
             and 'https://osf.io/m5kb6/download' in fetch_text,
             'district file comes from OSF; county file comes from scimap-private-inputs and the workflow never names scimap-data',
         ),
-        'publish_default_off': check(publish_default in text, 'manual publish defaults to false'),
+        'publish_default_off': check(
+            publish.get('type') == 'boolean' and publish.get('default') is False
+            and daily_env.get('PUBLISH') == "${{ github.event_name == 'schedule' || inputs.publish }}",
+            'manual publish defaults to false; scheduled runs publish',
+        ),
         'aws_cli_check': check(
             'aws --version' in text and '--if-none-match' in text and '--no-paginate' in text,
             'runtime check requires the AWS CLI publisher flags',

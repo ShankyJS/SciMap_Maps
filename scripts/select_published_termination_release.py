@@ -50,7 +50,6 @@ class Target:
     operations_origin: str = ''
     manual: bool = False
     private_audit: bool = False
-    required_result_state: str = ''
     protected_main: bool = False
     claim_before_receipt: bool = False
     endpoint: str | None = None
@@ -63,7 +62,7 @@ TARGETS = {
     'staging': Target('scimap-staging-publish', 'termination-staging-release-publication',
                       ('staging-release',), 'scimap-staging-selection', STAGING_PUBLIC_BASE,
                       'scimap-staging-receipts', operations_origin='https://scimap-release-approval-staging.scimap.workers.dev',
-                      private_audit=True, required_result_state='published', protected_main=True,
+                      private_audit=True, protected_main=True,
                       claim_before_receipt=True, endpoint=STAGING_ENDPOINT),
 }
 PRODUCTION = TARGETS['production']
@@ -145,14 +144,19 @@ def guarded_prepare(prepare, target, upload):
         return prepare(upload)
 
 
-def aws_s3(operation, bucket, *flags, credential_prefix='R2_', endpoint=None):
-    access, secret = (os.environ.get(credential_prefix + name, '').strip()
+def r2_settings(credential_prefix, endpoint, environ=os.environ):
+    access, secret = (environ.get(credential_prefix + name, '').strip()
                       for name in ('ACCESS_KEY_ID', 'SECRET_ACCESS_KEY'))
-    configured_endpoint = os.environ.get('R2_ENDPOINT', '').strip()
+    configured_endpoint = environ.get('R2_ENDPOINT', '').strip()
     if not all((access, secret, configured_endpoint)):
         raise RuntimeError(f'{credential_prefix}ACCESS_KEY_ID, {credential_prefix}SECRET_ACCESS_KEY and R2_ENDPOINT are required')
     if endpoint is not None and configured_endpoint != endpoint:
         raise RuntimeError('R2_ENDPOINT does not match the selector target')
+    return access, secret, configured_endpoint
+
+
+def aws_s3(operation, bucket, *flags, credential_prefix='R2_', endpoint=None):
+    access, secret, configured_endpoint = r2_settings(credential_prefix, endpoint)
     env = {name: value for name, value in os.environ.items()
            if not name.startswith(('AWS_', 'R2_', 'RCLONE_')) and name not in PRIVATE_ENV}
     env.update(AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret, AWS_EC2_METADATA_DISABLED='true',
@@ -393,6 +397,11 @@ def slack_request(args, target, environ=os.environ):
         handoff = PublishHandoff(args.publish_request_id, args.release_id, args.expected_manifest_sha256, environ, target=target)
         if not target.manual:
             refuse_unless_slack_publish(args, target)
+        try:
+            for prefix in ('R2_', RECEIPT_PREFIX):
+                r2_settings(prefix, target.endpoint, environ)
+        except RuntimeError as error:
+            raise PreflightGuidance(str(error)) from None
         return handoff
     if args.expected_manifest_sha256:
         raise ValueError('expected_manifest_sha256 is only for a Slack publish request; leave it empty for manual runs')
@@ -521,7 +530,7 @@ def run(args, webhook=None):
         if handoff:
             try:
                 state = handoff.report(recorded_status(record, audit))
-                if not failed and target.required_result_state and state != target.required_result_state:
+                if not failed and state != 'published':
                     raise CallbackError('Publish was not confirmed by scimap-operations')
             except Exception as error:  # keep the run's own failure; never retry the selection itself
                 unreported = error

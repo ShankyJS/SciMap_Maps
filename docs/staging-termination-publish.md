@@ -4,6 +4,22 @@ Staging uses the [shared release selector](daily-terminations-runbook.md#release
 
 ## Enablement prerequisites
 
+Before merging the workflow cutover, set both environment variables below and
+copy the staging secrets to the new names in `scimap-staging-publish`:
+
+| Old secret | New secret |
+| --- | --- |
+| `R2_STAGING_ACCESS_KEY_ID` | `R2_ACCESS_KEY_ID` |
+| `R2_STAGING_SECRET_ACCESS_KEY` | `R2_SECRET_ACCESS_KEY` |
+| `R2_STAGING_RECEIPTS_ACCESS_KEY_ID` | `R2_RECEIPTS_ACCESS_KEY_ID` |
+| `R2_STAGING_RECEIPTS_SECRET_ACCESS_KEY` | `R2_RECEIPTS_SECRET_ACCESS_KEY` |
+| `STAGING_PUBLISH_EXECUTOR_TOKEN` | `PUBLISH_EXECUTOR_TOKEN` |
+
+Retain the old names and the repository-level `SCIMAP_OPERATIONS_URL` until
+cutover is complete and all runs using the old workflow have drained. Follow
+the [production cutover prerequisites](daily-terminations-runbook.md#who-sets-the-github-configuration)
+for `scimap-candidates`; leave daily review cards off.
+
 - In `scienceimpacts/SciMap_Maps`, protect the `scimap-staging-publish` GitHub environment and restrict it to `main`. Set its `PUBLISH_EXECUTOR_TOKEN` secret to the staging approval Worker's executor token, distinct from production. Set the environment variable `SCIMAP_OPERATIONS_URL` to `https://scimap-release-approval-staging.scimap.workers.dev`; the selector rejects a different origin.
 - Store all four staging R2 credentials only as secrets of `scimap-staging-publish`, never as repository or organization secrets. Scope `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` to `ListBucket`, `GetObject`, and `PutObject` in `scimap-staging-selection` only. Scope `R2_RECEIPTS_ACCESS_KEY_ID` / `R2_RECEIPTS_SECRET_ACCESS_KEY` to bucket-scoped object read/write on `scimap-staging-receipts`. Set the environment variable `R2_ENDPOINT` to `https://06044e3b62abc41231b5a29a84ac7061.r2.cloudflarestorage.com`; the selector rejects a different endpoint. Keep the receipt bucket private and populate it separately with the exact durable upload receipts authorized for staging, at `records/releases/<release-id>/upload-record.json`. Do not grant staging access to `scimap-private-inputs`, copy restricted inputs or diagnostics, or reuse production keys. Selection history and final records stay in `scimap-staging-receipts`, not in GitHub logs or artifacts.
 - Serve `https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/terminations/staging-release.json` from `scimap-staging-selection`. `r2.dev` publishes every object key in the selection bucket, so keep only `terminations/staging-release.json` there. Leave `r2.dev` disabled on `scimap-staging-receipts`. Preserve `Cache-Control: no-cache` and allow cross-origin reads from the staging Pages origin. Configure the staging approval Worker to use this same URL for independent confirmation; the Worker and selector read it without redirects, with cache bypass. The selector sends `User-Agent: scimap-release-selector` on public pointer readback because the staging endpoint can reject urllib’s default User-Agent with HTTP 403.
@@ -14,7 +30,7 @@ Staging uses the [shared release selector](daily-terminations-runbook.md#release
 
 The staging relay dispatches `select-termination-release.yml` on upstream `main` with `target=staging`, `release_id`, `expected_manifest_sha256`, `publish_request_id`, and `dry_run=false`. Set `target` explicitly: the workflow defaults to production. Leave `pointer` at the literal `default` and leave `legacy_run_id`, `approved_by`, and `reason` empty. Staging does not read or write `website-release` or `latest-validated`. Send the exact request ID and the 64-character lowercase hexadecimal manifest digest without padding either value with whitespace.
 
-Preflight refusals for invalid dispatch inputs, an invalid GitHub run identity, or a missing or invalid `PUBLISH_EXECUTOR_TOKEN` or `SCIMAP_OPERATIONS_URL` do not contact the Worker or storage. Leaving `dry_run` at its default `true` also stops at preflight. Correct the input or setting named in the diagnostic; there is no result to reconcile for that run.
+Preflight refusals for invalid dispatch inputs, an invalid GitHub run identity, or a missing or invalid `PUBLISH_EXECUTOR_TOKEN` or `SCIMAP_OPERATIONS_URL` do not contact the Worker or storage. A missing or mismatched `R2_ENDPOINT`, a missing key in either R2 credential pair, or leaving `dry_run` at its default `true` also stops at preflight. Correct the input or setting named in the diagnostic; no grant was claimed and there is no result to reconcile for that run.
 
 A GitHub `Actions: write` token is repository-wide, not workflow-scoped. Keep it in the separately administered relay, which authenticates the staging Worker, validates the request fields, and fixes the repository, workflow, ref and target. Direct dispatch is not an isolation boundary. The selector reads the inputs from GitHub's event payload without echoing them in the job. GitHub still receives that payload; this does not hide it from platform-level event or API access. Confirm who can see the dispatch metadata before using real rehearsal inputs, and do not proceed if that visibility violates the staging privacy policy.
 

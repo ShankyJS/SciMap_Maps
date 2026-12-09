@@ -27,7 +27,7 @@ KEY = 'terminations/staging-release.json'
 PUBLIC_URL = 'https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/terminations/staging-release.json'
 PUBLIC_RELEASES = 'https://data.scienceimpacts.org/terminations/releases'
 WORKER = 'https://scimap-release-approval-staging.scimap.workers.dev'
-STAGING_ENV = {**ENV, 'SCIMAP_OPERATIONS_URL': WORKER, 'PUBLISH_EXECUTOR_TOKEN': 'staging-token'}
+STAGING_ENV = {**ENV, 'R2_ENDPOINT': ENDPOINT, 'SCIMAP_OPERATIONS_URL': WORKER, 'PUBLISH_EXECUTOR_TOKEN': 'staging-token'}
 
 
 def dispatch_args(path, scimap, output, release='release-B', request=REQUEST, digest=MANIFEST):
@@ -348,6 +348,10 @@ class TargetBoundaryTests(unittest.TestCase):
             ({}, {'PUBLISH_EXECUTOR_TOKEN': ''}, 'PUBLISH_EXECUTOR_TOKEN'),
             ({}, {'SCIMAP_OPERATIONS_URL': ''}, 'SCIMAP_OPERATIONS_URL'),
             ({}, {'SCIMAP_OPERATIONS_URL': 'https://production.invalid'}, 'SCIMAP_OPERATIONS_URL does not match'),
+            ({}, {'R2_ENDPOINT': ''}, 'R2_ENDPOINT'),
+            ({}, {'R2_ENDPOINT': 'https://production.invalid'}, 'R2_ENDPOINT does not match'),
+            *[({}, {name: ' '}, name) for name in ('R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY',
+                                                   'R2_RECEIPTS_ACCESS_KEY_ID', 'R2_RECEIPTS_SECRET_ACCESS_KEY')],
             ({'publish_request_id': ''}, {}, 'requires a Slack publish request'),
             ({'publish_request_id': private}, {}, 'publish_request_id is not a valid publish request ID'),
             ({'expected_manifest_sha256': ''}, {}, 'expected_manifest_sha256 must be 64 lowercase hex characters'),
@@ -514,10 +518,9 @@ class PinnedSelectorTests(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         argv = ['selector', *dispatch_args(self.root / 'event.json', self.checkout, output, release, request_id, digest)]
         exit_message = ''
-        with patch.object(sys, 'argv', argv), patch.object(staging.alerts, 'raise_on_sigterm'), patch.dict(os.environ, {**STAGING_ENV, 'GITHUB_RUN_ATTEMPT': str(attempt),
-                'R2_ENDPOINT': ENDPOINT, 'R2_ACCESS_KEY_ID': 'writer', 'R2_SECRET_ACCESS_KEY': 'writer-secret',
-                'R2_RECEIPTS_ACCESS_KEY_ID': 'receipt', 'R2_RECEIPTS_SECRET_ACCESS_KEY': 'receipt-secret',
-        }, clear=True), patch.dict(sys.modules), patch.object(sys, 'path', sys.path.copy()), \
+        with patch.object(sys, 'argv', argv), patch.object(staging.alerts, 'raise_on_sigterm'), \
+                patch.dict(os.environ, {**STAGING_ENV, 'GITHUB_RUN_ATTEMPT': str(attempt)}, clear=True), \
+                patch.dict(sys.modules), patch.object(sys, 'path', sys.path.copy()), \
                 patch('select_published_termination_release.subprocess.run', side_effect=aws), \
                 patch.object(staging, 'build_opener') as opener, \
                 patch.object(staging, 'CALLBACK_RETRY_SECONDS', 0), \

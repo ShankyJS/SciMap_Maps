@@ -188,7 +188,9 @@ TOKEN = 'synthetic-executor-token'
 REQUEST = 'pub-0001'
 ENV = {'GITHUB_RUN_ID': '9001', 'GITHUB_RUN_ATTEMPT': '1', 'GITHUB_SERVER_URL': 'https://github.com',
        'GITHUB_REPOSITORY': 'owner/repo', 'SCIMAP_OPERATIONS_URL': 'https://ops.example.org',
-       'PUBLISH_EXECUTOR_TOKEN': TOKEN}
+       'PUBLISH_EXECUTOR_TOKEN': TOKEN, 'R2_ENDPOINT': 'https://production.example.org',
+       'R2_ACCESS_KEY_ID': 'writer', 'R2_SECRET_ACCESS_KEY': 'writer-secret',
+       'R2_RECEIPTS_ACCESS_KEY_ID': 'receipt', 'R2_RECEIPTS_SECRET_ACCESS_KEY': 'receipt-secret'}
 GRANT = {'authorized': True, 'request': {'id': REQUEST, 'releaseId': 'release-B', 'manifestSha256': MANIFEST},
          'approvedBy': 'SCIMaP Slack approval', 'reason': f'scimap-operations publish request {REQUEST}'}
 
@@ -457,13 +459,15 @@ class SlackPublishRequestTests(unittest.TestCase):
         self.assertEqual(self.outcomes(), ['selected'] * 3)
 
     def test_unrecorded_result_fails_the_run_after_a_verified_selection(self):
-        for reply in [(409, {'error': 'not_executing'}), (503, {'error': 'readback_unavailable'}), OSError('down')]:
+        for reply in [(200, {'state': 'unconfirmed'}), (200, {}), (409, {'error': 'not_executing'}),
+                      (503, {'error': 'readback_unavailable'}), OSError('down')]:
             with self.subTest(reply=reply):
                 self.setUp()
                 self.operations.replies['result'] = [reply]
                 message = self.publish(error='Publish result was not recorded')
                 self.assertEqual(len([event for event in self.public_writes() if event[2].endswith('website-release.json')]), 1)
-                self.assertEqual(len(self.outcomes()), 1 if reply == (409, {'error': 'not_executing'}) else 3)
+                attempts = 3 if isinstance(reply, OSError) or reply[0] == 503 else 1
+                self.assertEqual(self.outcomes(), ['selected'] * attempts)
                 self.assertIn('needs attention', message)
                 self.assertIn('reconcile the request with the Worker and pointer and selection-record.json', self.output)
 
@@ -559,10 +563,18 @@ class SlackPublishRequestTests(unittest.TestCase):
                 self.publish(self.args(extra), error='publish request ID|lowercase hex')
                 self.assertEqual(self.events, [])
 
+    def test_missing_production_slack_storage_settings_do_not_call_back(self):
+        for name in ('R2_ENDPOINT', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY',
+                     'R2_RECEIPTS_ACCESS_KEY_ID', 'R2_RECEIPTS_SECRET_ACCESS_KEY'):
+            with self.subTest(name=name):
+                self.publish(env={**ENV, name: ''}, error=name)
+                self.assertEqual(self.events, [])
+
     def test_manual_runs_ignore_the_operations_service(self):
         args = selection.parse_args(['--release-id=release-B', f'--scimap={self.root}', f'--output={self.root / "audit"}',
                                      '--approved-by=Operator', '--reason=Review', '--apply'])
-        self.publish(args, env={k: v for k, v in ENV.items() if k.startswith('GITHUB_')})
+        message = self.publish(args, env={k: v for k, v in ENV.items() if k.startswith(('GITHUB_', 'R2_'))})
+        self.assertNotIn('needs attention', message)
         self.assertEqual(self.operations.calls, [])
         pointer = json.loads(self.store.objects[('scimap-data', 'terminations/website-release.json')])
         self.assertEqual((pointer['approved_by'], pointer['reason']), ('Operator', 'Review'))
