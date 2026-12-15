@@ -344,72 +344,138 @@ def approved_revisions(env, inputs):
 
 def staging_inputs(env, inputs):
     import fetch_daily_inputs as sources
+    from select_published_termination_release import RECEIPT_PREFIX, TARGETS, aws_s3
     from urllib.request import urlopen
 
     approved_revisions(env, inputs)
     locked = sources.read_lock(sources.LOCK)
-    directory = Path(env['RUNNER_TEMP']) / 'public-inputs'
+    directory = Path(env['RUNNER_TEMP']) / 'staging-inputs'
+    directory.mkdir()
     county = directory / sources.COUNTY_NAME
-    # No approved public county source exists today. Never borrow the private daily credential.
-    if not county.is_file():
-        sys.exit('Staging requires an approved public county_commute_NIH.csv; no private fallback.')
+    aws_s3('get-object', TARGETS['staging'].receipts_bucket, '--key', sources.DEFAULT_KEY, county,
+           credential_prefix=RECEIPT_PREFIX, endpoint=TARGETS['staging'].endpoint)
     sources.verify(county, *locked[county.name])
     district = directory / sources.DISTRICT_NAME
     sources.download_osf(sources.OSF_DISTRICT_URL, district, urlopen)
     sources.verify(district, *locked[district.name])
 
 
+def staging_run(env):
+    return f"staging-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
+
+
 def staging_handoff(env, inputs):
     import verify_staging_candidate as gate
-    from hashlib import file_digest
+    from hashlib import file_digest, sha256
 
     revisions = approved_revisions(env, inputs)
-    run = f"staging-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
+    run = staging_run(env)
     root = Path(env['RUNNER_TEMP']) / run / 'release'
     gate.require(not root.parent.is_symlink() and not root.is_symlink())
     paths = gate.parse(env['PUBLIC_RELEASE_PATHS'])
-    gate.require(isinstance(paths, list) and 'inputs/scientific-run.json' in paths)
-    allowed = {'manifest.json', *paths}
-    gate.require(len(allowed) == len(paths) + 1)
-    for name in paths:
-        gate.require(name == 'inputs/scientific-run.json' or (
-            not name.startswith('inputs/') and re.fullmatch(
-                r'(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(?:parquet|json|geojson|csv|pmtiles|pbf)', name)))
-    files = set()
+    gate.require(isinstance(paths, list) and 'inputs/scientific-run.json' in paths and len(set(paths)) == len(paths))
+    digests = {}
     for path in root.rglob('*'):
         gate.require(not path.is_symlink())
         if path.is_dir():
             continue
         info = path.stat()
         gate.require(path.is_file() and info.st_nlink == 1 and not info.st_mode & 0o111)
-        files.add(path.relative_to(root).as_posix())
-    gate.require(files == allowed)
+        with path.open('rb') as stream:
+            gate.require(not stream.peek(4).startswith((b'#!', b'\x7fELF', b'MZ')))
+            digests[path.relative_to(root)] = file_digest(stream, 'sha256')
+
+    # A tile level is one approved path template, pinned by the digest of its whole tree.
+    members = {}
+    for name in paths:
+        tiles = re.fullmatch(r'(tiles/[a-z]+/)\{z\}/\{x\}/\{y\}\.pbf', name)
+        gate.require(tiles or name in ('inputs/scientific-run.json', 'inputs/analysis-files.json') or (
+            not name.startswith('inputs/') and re.fullmatch(
+                r'(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(?:parquet|json|geojson|csv|pmtiles|pbf)', name)))
+        pattern = re.escape(tiles[1]) + r'\d+/\d+/\d+\.pbf' if tiles else re.escape(name)
+        members[name] = sorted(path for path in digests if re.fullmatch(pattern, path.as_posix()))
+    allowed = [Path('manifest.json'), *(path for matched in members.values() for path in matched)]
+    gate.require(all(members.values()) and len(allowed) == len(digests) and set(allowed) == set(digests))
     raw = gate.checked((root / 'manifest.json').read_bytes(), env['BUILT_MANIFEST_SHA256'])
     manifest = gate.parse(raw)
     gate.check_code(manifest, revisions)
     gate.check_release(manifest, run, lambda name: (root / name).read_bytes())
-    gate.require(manifest['grant_diff']['candidate_release_id'] == run)
+    gate.comparison(manifest, lambda name: (root / name).read_bytes())
+    if 'inputs/analysis-files.json' in paths:
+        files = gate.parse((root / 'inputs/analysis-files.json').read_bytes())
+        gate.require(gate.matches(files, (gate.NAME, gate.FILE)))
+    pinned = set()
 
     def check_artifacts(value):
         if isinstance(value, dict) and 'path' in value:
             name = value['path']
-            gate.require(name in paths)
-            with (root / name).open('rb') as stream:
-                gate.require(not stream.peek(4).startswith((b'#!', b'\x7fELF', b'MZ')))
-                gate.require(file_digest(stream, 'sha256').hexdigest() == value['sha256'])
-            files.discard(name)
+            matched = members[name]
+            if '{z}' in name:
+                tree = sha256()
+                for path in matched:
+                    tree.update(Path(*path.parts[2:]).as_posix().encode() + b'\0' + digests[path].digest())
+                gate.require(len(matched) == value['file_count'])
+            else:
+                tree = digests[matched[0]]
+            gate.require(tree.hexdigest() == value['sha256'])
+            pinned.add(name)
         elif isinstance(value, (dict, list)):
             for item in value.values() if isinstance(value, dict) else value:
                 check_artifacts(item)
 
     check_artifacts(manifest['artifacts'])
-    gate.require(files == {'manifest.json'})
+    gate.require(pinned == set(paths))
     ready = root.parent / 'public'
     ready.mkdir()
-    for name in allowed:
-        destination = ready / name
+    for path in allowed:
+        destination = ready / path
         destination.parent.mkdir(parents=True, exist_ok=True)
-        (root / name).rename(destination)
+        (root / path).rename(destination)
+
+
+def staging_put(flags):
+    sys.path.insert(0, str(PUBLISHER_AWS))
+    from r2_s3api import put_object
+    put_object(flags, set(), [])
+
+
+def staging_publish(env, inputs, fetch, put=staging_put):
+    """Upload the checked release under releases/ in the staging bucket, manifest last."""
+    import verify_staging_candidate as gate
+    from concurrent.futures import ThreadPoolExecutor
+    from hashlib import sha256
+    from select_published_termination_release import TARGETS, r2_settings
+
+    approved_revisions(env, inputs)
+    target = TARGETS['staging']
+    access, secret, endpoint = r2_settings('R2_', target.endpoint, env)
+    os.environ.update(AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret)
+    run = staging_run(env)
+    root = Path(env['RUNNER_TEMP']) / run / 'public'
+    gate.checked((root / 'manifest.json').read_bytes(), env['BUILT_MANIFEST_SHA256'])
+    names = sorted(path.relative_to(root).as_posix() for path in root.rglob('*') if path.is_file())
+    names.remove('manifest.json')
+
+    def upload(name):
+        body = (root / name).read_bytes()
+        put({'--bucket': target.bucket, '--key': f'releases/{run}/{name}', '--body': str(root / name),
+             '--content-md5': b64encode(md5(body, usedforsecurity=False).digest()).decode(),
+             '--if-none-match': '*', '--endpoint-url': endpoint, '--region': 'auto'})
+
+    def read_back(name):
+        gate.checked(fetch(f'{gate.STAGING_RELEASES}/{run}/{name}?verify={uuid.uuid4().hex}'),
+                     sha256((root / name).read_bytes()).hexdigest())
+
+    pool = ThreadPoolExecutor(32)
+    try:
+        list(pool.map(upload, names))
+    finally:
+        pool.shutdown(cancel_futures=True)
+    for name in names:
+        if not name.startswith('tiles/'):  # R2 checked each tile against its Content-MD5.
+            read_back(name)
+    upload('manifest.json')
+    read_back('manifest.json')
 
 
 def staging_review(env, inputs, fetch, opener=None):
@@ -422,18 +488,17 @@ def staging_review(env, inputs, fetch, opener=None):
 
 
 def main():
-    if sys.argv[1:] in (['--staging-inputs'], ['--staging-handoff'], ['--staging-review']):
+    staging = {'--staging-inputs': staging_inputs, '--staging-handoff': staging_handoff,
+               '--staging-publish': staging_publish, '--staging-review': staging_review}
+    if len(sys.argv) == 2 and sys.argv[1] in staging:
         import verify_staging_candidate as gate
+        stage = staging[sys.argv[1]]
+        network = (gate.get,) if stage in (staging_publish, staging_review) else ()
         try:
             event = gate.parse(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
-            if sys.argv[1] == '--staging-inputs':
-                staging_inputs(os.environ, event['inputs'])
-            elif sys.argv[1] == '--staging-handoff':
-                staging_handoff(os.environ, event['inputs'])
-            else:
-                staging_review(os.environ, event['inputs'], gate.get)
+            stage(os.environ, event['inputs'], *network)
         except Exception:
-            sys.exit('Staging review failed. Check the candidate, both previews and staging Worker before retrying.')
+            sys.exit(f'{sys.argv[1][2:]} failed. See docs/staging-candidate.md before retrying.')
     else:
         run(parse_args())
 

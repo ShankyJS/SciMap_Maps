@@ -11,20 +11,19 @@ previous release or a parked validation checkout as a substitute.
 - Both clean, reviewed commits must be published through normal validation.
   An unpublished Maps head is not supported. Neither a branch name nor a
   merge ref identifies the approved pair.
-- Both scientific notebooks need the exact county allocation file. There is
-  **no approved public source** for `county_commute_NIH.csv`. The hosted
-  runner therefore stops before candidate checkout. The public OSF district
-  file is not interchangeable. Do not copy or expose the private daily file.
-  A reviewed public input step would need to supply the locked county file
-  under `$RUNNER_TEMP/public-inputs` before `--staging-inputs`.
-- The exact pair must produce a validated manifest containing the public
-  `grant_diff` against the actual live selection. A totals-only `review_summary`
-  is insufficient. The runner's local build cannot publish itself. No isolated
-  release writer or staged preview deployment is wired here. A trusted staging
-  publisher must independently validate the fresh output and make those exact
-  bytes available to the existing immutable release reader before review.
-  The selection and receipt buckets are not release stores. Do not grant the
-  build shared R2 credentials or use `--historical` to work around this.
+- The exact pair must build a release whose manifest has `grant_diff` with
+  status `compared` against the actual live selection, plus the public files
+  `tables/grant_changes.json` (the changed grants) and
+  `tables/grant_review.json` (the next baseline). The build runs without
+  `--publish`, so the Maps revision must read the public baseline in that mode.
+  A missing comparison stops the run before upload.
+- The website preview must read the candidate from
+  `https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/releases/<release-id>/`.
+  The production site reads only `data.scienceimpacts.org`.
+- `scimap-staging-publish` needs required reviewers. The receipt below names
+  the uploaded manifest and its previews, so it can only be written after
+  `staging-publish` and before `staging` starts. Without that pause the review
+  job fails, and reruns are refused.
 - The staging Worker owner must verify routing exclusively to
   `#scimap-alerts-staging`, the immutable Pages host allowlist and no production
   relay. A Worker URL alone does not establish its Slack destination. The site
@@ -38,22 +37,36 @@ Use the main-restricted `scimap-staging-publish` environment, independent
 approval and no repository or organization fallbacks. The full lowercase
 `maps_sha` and `website_sha` inputs must equal `SCIMAP_STAGING_MAPS_SHA` and
 `SCIMAP_STAGING_WEBSITE_SHA` respectively. Leave `as_of` blank, `publish` and
-`historical` false. The build receives no secrets, uses the existing daily
-runner with enforced validation and local output, and emits the manifest
-SHA-256. The release and one-day Actions artifact share the ID
-`staging-<run_id>-<run_attempt>`. Reruns are refused.
+`historical` false. Reruns are refused. The run has three jobs:
+
+1. `staging-build`: trusted main reads `inputs/county_commute_NIH.csv` from
+   `scimap-staging-receipts` with the receipts key and checks its locked
+   SHA-256. It installs main's locked tools, so a candidate with different
+   locks needs those merged first. The candidate code then runs only inside a
+   container with no credentials, trusted files or runner command files, and
+   read-only tools. Trusted main checks its output before the one-day artifact
+   upload. The release and artifact share the ID
+   `staging-<run_id>-<run_attempt>`.
+2. `staging-publish`: a fresh runner repeats that check and uploads with the
+   selection key to new keys under `releases/<release-id>/` in
+   `scimap-staging-selection`, manifest last, then reads the public copies
+   back. It never overwrites an object or writes a pointer.
+3. `staging`: verifies the public candidate, both previews and the receipt,
+   then requests one review card. It has no storage key.
 
 Before dispatch, independently review both pins and configure the protected
 `SCIMAP_STAGING_PUBLIC_RELEASE_PATHS` variable as a JSON array of the exact
-public artifact paths relative to the release directory. Include the public
-projection `inputs/scientific-run.json`, not `manifest.json` (checked separately).
-Never derive this list from a candidate or include raw inputs, private reports,
-logs, secrets or code. An absent or mismatched inventory blocks transfer.
-Trusted main checks the inventory, validation statuses, revisions, run ID and
-file digests before upload and again on the fresh runner. Only checked files
-move to `$RUNNER_TEMP/staging-<run_id>-<run_attempt>/public`. This is the
-handoff for the still-missing isolated publisher, not publication evidence.
-The independent receipt and public readback must match the original digest.
+public artifact paths relative to the release directory, spelled as in
+`manifest.artifacts`. Use the manifest's template for each tile level, such as
+`tiles/states/{z}/{x}/{y}.pbf`. Include `inputs/scientific-run.json`,
+`tables/grant_changes.json` and `tables/grant_review.json`, not
+`manifest.json` (checked separately). Never derive this list from a candidate
+or include raw inputs, private reports, logs, secrets or code. An absent or
+mismatched inventory blocks transfer. The check covers the inventory,
+validation statuses, revisions, run ID, every file or tile-tree digest, the
+grant comparison, and that `scientific-run.json` holds only the public
+projection fields. The receipt and public readback must match the original
+manifest digest.
 
 Before review, an independent owner must approve the exact UTF-8 bytes of
 `SCIMAP_STAGING_REVIEW_RECEIPT` (environment secret) with their SHA-256 in
@@ -72,7 +85,8 @@ fixture in `scripts/test_verify_staging_candidate.py` for field types:
 - `baseline`, `candidate`: each has `release_id`, `manifest_sha256`,
   `nih_sha256` and `nsf_sha256` (cleaned CSV digests from the manifest-pinned
   scientific report). Only the baseline may use the legacy report path.
-- `diff_sha256`: SHA-256 of `json.dumps(manifest['grant_diff'], sort_keys=True,
+- `diff_sha256`: the rows are in `tables/grant_changes.json`, pinned by the
+  manifest. This is the SHA-256 of `json.dumps(manifest['grant_diff'], sort_keys=True,
   separators=(',', ':'), allow_nan=False).encode()` using Python defaults.
 - `deployment`: eight lowercase hex digits in `<deployment>.scimap.pages.dev`.
   `grants_sha256`, `review_sha256`: response digests of
