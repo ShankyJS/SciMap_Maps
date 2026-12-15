@@ -6,6 +6,10 @@ on:
         description: Immutable release authorized in staging receipts
         required: true
         type: string
+      details_sha256:
+        description: SHA-256 from the verified private reviewer export
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -23,6 +27,7 @@ jobs:
       - name: Request staging Slack review
         env:
           RELEASE_ID: ${{ inputs.release_id }}
+          DETAILS_SHA256: ${{ inputs.details_sha256 }}
           R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
           R2_RECEIPTS_ACCESS_KEY_ID: ${{ secrets.R2_RECEIPTS_ACCESS_KEY_ID }}
           R2_RECEIPTS_SECRET_ACCESS_KEY: ${{ secrets.R2_RECEIPTS_SECRET_ACCESS_KEY }}

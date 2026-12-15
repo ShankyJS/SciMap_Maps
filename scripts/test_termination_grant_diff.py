@@ -4,10 +4,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from compare_termination_rows import DEMO_DIR
 import termination_grant_diff as diff
+import export_grant_review as reviewer
 
 
 def encode(value):
@@ -63,7 +64,7 @@ class GrantDiffTests(unittest.TestCase):
         return diff.snapshot(self.root / side, cutoff or self.cutoff, week or self.week, self.outputs(side))
 
     def prepare(self, old, side='candidate', totals=None):
-        with patch.object(diff, 'load_baseline', return_value=('synthetic-baseline', totals, old)):
+        with patch.object(diff, 'load_baseline', return_value=('synthetic-baseline', 'a' * 64, totals, old)):
             return diff.prepare(self.root / side, self.release, self.root, self.outputs(side), online=True)
 
     def test_report_groups_grants_but_matches_composite_records(self):
@@ -108,6 +109,33 @@ class GrantDiffTests(unittest.TestCase):
         self.assertEqual(insertion['category'], 'insertion')
         self.assertIsNone(insertion['before'])
 
+    def test_reviewer_export_binds_private_rows_to_published_candidate(self):
+        totals = diff.org_totals(self.manifest, lambda p: (self.release / p).read_bytes())
+        _, details = self.prepare(self.snapshot(), totals=totals)
+        body = self.manifest_path.read_bytes()
+        receipt = encode({'release_id': 'synthetic-candidate', 'status': 'published', 'transport': 'aws-cli',
+                          'manifest_sha256': sha256(body).hexdigest()})
+        objects = {'records/releases/synthetic-candidate/upload-record.json': receipt,
+                   'records/releases/synthetic-candidate/grant-diff-v1.json': details.read_bytes()}
+
+        def get(command, **kwargs):
+            self.assertEqual(command[2:5], ['get-object', '--bucket', 'scimap-private-inputs'])
+            Path(command[-1]).write_bytes(objects[command[-2]])
+            return Mock(returncode=0, stdout='{}')
+
+        output = self.root / 'private-review.json'
+        with (patch.dict(diff.os.environ, R2_ENDPOINT=reviewer.PRODUCTION.endpoint,
+                         R2_RECEIPTS_ACCESS_KEY_ID='read', R2_RECEIPTS_SECRET_ACCESS_KEY='test'),
+              patch('subprocess.run', side_effect=get), patch.object(reviewer, 'fetch', return_value=body)):
+            digest = reviewer.export('synthetic-candidate', output)
+            self.assertEqual(digest, sha256(details.read_bytes()).hexdigest())
+            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(len(json.loads(output.read_bytes())['grants']), 14)
+            objects['records/releases/synthetic-candidate/grant-diff-v1.json'] += b' '
+            with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+                reviewer.export('synthetic-candidate', self.root / 'invalid.json')
+            self.assertFalse((self.root / 'invalid.json').exists())
+
     def test_selected_manifest_and_inputs_are_pinned_by_digest(self):
         release_id = 'synthetic-selected'
         base = f'{diff.PUBLIC_BASE}/releases/{release_id}'
@@ -128,15 +156,31 @@ class GrantDiffTests(unittest.TestCase):
 
         rollback = f'{diff.PUBLIC_BASE}/website-release.json'
         urls[rollback] = encode(dict(json.loads(urls[pointer]), release_id='rollback-test'))
-        selected, totals, records = diff.load_baseline(urls.__getitem__, read_private)
+        selected, digest, totals, records = diff.load_baseline(urls.__getitem__, read_private)
+        self.assertEqual(digest, sha256(urls[manifest_url]).hexdigest())
         self.assertEqual(selected, release_id)
         self.assertEqual(totals['NIH']['current'], {'grants': 1, 'dollars': '100.00'})
         self.assertEqual(records, json.loads(snapshot))
-        _, _, corrupted = diff.load_baseline(urls.__getitem__, lambda _: b'{}')
+        _, _, _, corrupted = diff.load_baseline(urls.__getitem__, lambda _: b'{}')
         self.assertIsNone(corrupted)
         urls[manifest_url] += b' '
         with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
             diff.load_baseline(urls.__getitem__, read_private)
+
+    def test_legacy_baseline_requires_independent_release_manifest_and_snapshot_pin(self):
+        manifest = encode(dict(self.manifest, release_id='legacy'))
+        url = 'https://data.scienceimpacts.org/terminations/releases/legacy/manifest.json'
+        digest = sha256(manifest).hexdigest()
+        selection = encode({'schema_version': 1, 'manifest_url': url, 'release_id': 'legacy', 'manifest_sha256': digest})
+        urls = {url: manifest, 'https://scienceimpacts.org/termination-selection.json': selection}
+        records = encode(self.snapshot())
+        pin = {'schema_version': 1, 'candidate_release_id': 'legacy', 'manifest_sha256': digest,
+               'snapshot_sha256': sha256(records).hexdigest()}
+        for wrong in ({'candidate_release_id': 'other'}, {'manifest_sha256': '0' * 64}, {'snapshot_sha256': '0' * 64}):
+            with patch.dict(diff.os.environ, SCIMAP_LEGACY_GRANT_PIN=json.dumps(pin | wrong)):
+                self.assertIsNone(diff.load_baseline(urls.__getitem__, lambda _: records)[3])
+        with patch.dict(diff.os.environ, SCIMAP_LEGACY_GRANT_PIN=json.dumps(pin)):
+            self.assertEqual(diff.load_baseline(urls.__getitem__, {'legacy': records}.__getitem__)[3], self.snapshot())
 
     def test_no_fallback_to_rollback_pointer_when_live_pin_is_missing(self):
         def missing(url):

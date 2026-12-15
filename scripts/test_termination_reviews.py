@@ -21,8 +21,17 @@ class ReviewDeliveryTests(unittest.TestCase):
         config = dict(CONFIG, SCIMAP_OPERATIONS_URL=worker, SCIMAP_REVIEW_CARDS_ENABLED='true',
                       R2_ENDPOINT='https://06044e3b62abc41231b5a29a84ac7061.r2.cloudflarestorage.com',
                       R2_RECEIPTS_ACCESS_KEY_ID='staging', R2_RECEIPTS_SECRET_ACCESS_KEY='secret')
-        body = json.dumps(dict(json.loads(MANIFEST), review_summary={
-            'schema_version': 1, 'release_id': 'daily-1'})).encode()
+        config['DETAILS_SHA256'] = 'b' * 64
+        totals = {agency: {model: {'grants': 1, 'dollars': '25.00'} for model in ('current', 'cumulative')}
+                  for agency in ('NIH', 'NSF', 'combined')}
+        comparison = {'schema_version': 1, 'candidate_release_id': 'daily-1', 'baseline_release_id': 'live',
+                      'baseline_manifest_sha256': 'a' * 64, 'details_sha256': 'b' * 64, 'snapshot_sha256': 'c' * 64,
+                      'status': 'compared', 'reason': None, 'grants': None,
+                      'counts': {'insertions': 1, 'deletions': 0, 'modifications': 0},
+                      'totals': {'before': totals, 'after': totals}}
+        manifest = dict(json.loads(MANIFEST), schema_version=1, grant_diff=comparison,
+                        review_summary={'schema_version': 1, 'release_id': 'daily-1'})
+        body = json.dumps(manifest).encode()
         receipt = dict(RECEIPT, status='published', transport='aws-cli', manifest_sha256=sha256(body).hexdigest())
 
         def get(command, **kwargs):
@@ -33,6 +42,7 @@ class ReviewDeliveryTests(unittest.TestCase):
 
         with (patch.dict(os.environ, config, clear=True), patch('subprocess.run', side_effect=get) as storage,
               patch.object(staging, 'fetch', return_value=body) as read,
+              patch.object(reviews.grant_diff, 'live_selection', return_value=('live', 'a' * 64)),
               patch.object(reviews, 'build_opener') as opener):
             post = opener.return_value.open
             post.return_value.__enter__.return_value.status = 201
@@ -51,6 +61,20 @@ class ReviewDeliveryTests(unittest.TestCase):
             read.return_value = body + b' '
             with self.assertRaises(reviews.ReviewRequestError):
                 staging.request_review('daily-1')
+            self.assertEqual(set(payload), {'releaseId', 'manifestSha256', 'dataCutoff', 'previewUrl', 'comparisonUrl'})
+            read.return_value = json.dumps({k: v for k, v in manifest.items() if k != 'grant_diff'}).encode()
+            receipt['manifest_sha256'] = sha256(read.return_value).hexdigest()
+            with self.assertRaises(reviews.ReviewRequestError):
+                staging.request_review('daily-1')
+            for changes in ({'status': 'not_available'}, {'baseline_manifest_sha256': 'd' * 64},
+                            {'details_sha256': 'd' * 64}, {'counts': dict(comparison['counts'], deletions=-1)},
+                            {'totals': {'before': totals, 'after': dict(totals, NSF=None)}},
+                            {'grants': [{'grant_id': 'private'}]}):
+                with self.subTest(changes=changes):
+                    read.return_value = json.dumps(dict(manifest, grant_diff=comparison | changes)).encode()
+                    receipt['manifest_sha256'] = sha256(read.return_value).hexdigest()
+                    with self.assertRaises(reviews.ReviewRequestError):
+                        staging.request_review('daily-1')
             post.assert_called_once()
 
     def test_retries_identical_bytes_until_service_returns_existing_review(self):

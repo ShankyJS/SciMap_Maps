@@ -86,13 +86,34 @@ publication at `scimap-private-inputs/records/releases/<release-id>/grant-review
 using the same authority as the private upload receipt and a create-only write.
 The manifest binds that input by SHA-256. A completed comparison also retains
 `grant-diff-v1.json` alongside it, with the same summary plus the `grants` list.
-Verify reviewer access before enabling publication. Only authorized reviewers
-may retrieve that file through existing private records access; check its bytes
-against `grant_diff.details_sha256` in the verified candidate manifest. Never
-copy these files to staging, public artifacts, or Slack. The public page can
-render totals and counts but cannot retrieve private rows anonymously.
-Legacy releases are not backfilled from live inputs. Until a selected release
-has an exact retained snapshot, grant changes are unavailable. See the
+Never copy these files to staging, public artifacts, or Slack.
+
+### Legacy live selection
+
+Only when the selected manifest predates `grant_diff`, an authorized custodian
+can provision `grant-review-v1.json` at the same private create-only key above.
+Use `termination_grant_diff.snapshot` with the original enforced run's cleaned
+outputs, its `run-report.json` outputs hashes and the selected manifest's `as_of`
+and `reporting_week`. Independently verify that run against the original release
+and receipt, and hash the exact serialized snapshot bytes before upload. In the
+protected `scimap-candidates` environment set `SCIMAP_LEGACY_GRANT_PIN` to
+`{"schema_version":1,"candidate_release_id":"<live-id>","manifest_sha256":"<live-manifest-sha256>","snapshot_sha256":"<private-file-sha256>"}`.
+Remove the pin after cutover. Missing originals or mismatched hashes mean no
+comparison; defer rehearsal rather than regenerating from today's inputs.
+
+### Private reviewer export
+
+With existing authorized read-only records credentials (`R2_RECEIPTS_ACCESS_KEY_ID`,
+`R2_RECEIPTS_SECRET_ACCESS_KEY`, production `R2_ENDPOINT`) on a private machine,
+run `python3 scripts/export_grant_review.py <id> /private/path/review.json`.
+It checks the published receipt, manifest, complete totals, details digest and
+category counts, creates a new owner-only file and prints only its SHA-256.
+The paired website must support local file import at `/review/<id>` before
+rehearsal. Verify raw bytes against `grant_diff.details_sha256` before parsing;
+require matching candidate ID, baseline ID and `baseline_manifest_sha256`,
+version, totals and counts. The file is the manifest comparison without
+`details_sha256`, with `grants` populated. Render in memory only; never upload,
+log, cache or include rows in analytics. Anonymous visitors see aggregates only. See the
 [staging review handoff](staging-termination-publish.md#staging-review-handoff)
 for rehearsal without advancing either shared pointer.
 

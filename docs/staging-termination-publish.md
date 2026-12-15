@@ -28,7 +28,8 @@ for `scimap-candidates`; leave daily review cards off.
 
 ## Staging review handoff
 
-1. Use the [historical upload](daily-terminations-runbook.md#staging-release-only)
+1. If needed, verify and provision the [legacy live selection](daily-termination-operations.md#legacy-live-selection)
+   before building. Use the [historical upload](daily-terminations-runbook.md#staging-release-only)
    for the validated immutable candidate. This is the normal candidate publisher,
    not a staging credential grant. The comparison is pinned to the exact live
    website selection at build time, never the staging pointer. Verify the
@@ -40,10 +41,14 @@ for `scimap-candidates`; leave daily review cards off.
    staging Slack. In `scimap-staging-publish` set the dedicated environment
    secret `SCIMAP_STAGING_REVIEW_API_TOKEN` and variable
    `SCIMAP_STAGING_REVIEW_CARDS_ENABLED=true` only after authorization.
-3. Dispatch **Staging termination review** on upstream `main` with `release_id`.
-   It reads only the staging receipt and immutable public manifest, verifies
-   their ID and digest, and posts to the pinned staging Worker. Check the card
-   and both previews. Restricted rows remain with verified private reviewers.
+3. Complete the [private reviewer export](daily-termination-operations.md#private-reviewer-export)
+   outside staging. Confirm the paired website renders the verified local file
+   without transmitting it; stop if import is unavailable. Dispatch **Staging
+   termination review** on upstream `main` with `release_id` and the printed
+   `details_sha256` (a cross-check, not a credential). The sender checks the
+   staging receipt, public manifest, export digest, totals, counts and current
+   live selection ID and manifest hash before posting to the staging Worker.
+   Rebuild if the live baseline moved. Check the card and both previews.
    This action neither selects a release nor grants approval. The selector's
    lease requirement for publication is unchanged.
 

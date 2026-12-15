@@ -43,13 +43,16 @@ def load_workflow(text):
     return json.loads(result.stdout)
 
 
-def run_steps(steps, env):
+def run_steps(steps, env, *, private_log=None):
     """Run workflow steps as Actions would, with python3 stubbed. Returns (exit code, recorded python3 argv lists)."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         stub = tmp / 'bin' / 'python3'
         stub.parent.mkdir()
         stub.write_text('#!/bin/sh\nprintf \'%s\\0\' "$@" > "$STUB_ARGV.$$"\n')
+        if private_log:
+            with stub.open('a') as script:
+                script.write('echo private-output\necho private-error >&2\n')
         stub.chmod(0o755)
         base = {'PATH': f"{stub.parent}{os.pathsep}{os.environ.get('PATH', '')}", 'STUB_ARGV': str(tmp / 'argv'),
                 'RUNNER_TEMP': str(tmp), 'GITHUB_RUN_ID': '1', 'GITHUB_RUN_ATTEMPT': '1'}
@@ -61,6 +64,8 @@ def run_steps(steps, env):
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
             if code:
                 break
+        if private_log and (tmp / private_log).read_text().splitlines() != ['private-output', 'private-error']:
+            raise AssertionError('Private command output was not captured')
         calls = [path.read_text().split('\0')[:-1] for path in sorted(tmp.glob('argv.*'))]
     return code, calls
 
@@ -86,12 +91,13 @@ def workflow_checks(text, fetch_text):
     def preflight_passes(ready):
         return run_steps(preflight.get('steps', []), {} if ready is None else {'READY': ready})[0] == 0
 
-    def daily_argv(publish):
+    def daily_argv(publish, historical='false'):
         code, calls = run_steps([raw_steps.get('daily', {})], {
-            'INPUT_DIR': '/inputs', 'AS_OF': '2026-01-02', 'PUBLISH': publish, 'HISTORICAL': 'false'})
+            'INPUT_DIR': '/inputs', 'AS_OF': '2026-01-02', 'PUBLISH': publish, 'HISTORICAL': historical})
         return calls[0] if code == 0 and len(calls) == 1 else None
 
     off, on = daily_argv('false'), daily_argv('true')
+    replay = daily_argv('true', 'true')
     diagnostics_code, diagnostics_calls = run_steps([diagnostics], {})
     daily_env = steps.get('daily', {})
     inputs = (workflow.get('on', {}).get('workflow_dispatch') or {}).get('inputs', {})
@@ -171,7 +177,14 @@ def workflow_checks(text, fetch_text):
             'aws --version' in text and '--if-none-match' in text and '--no-paginate' in text,
             'runtime check requires the AWS CLI publisher flags',
         ),
-        'historical_input': check('historical:' in text and 'Historical replay: never advance latest-validated' in text, 'historical replay cannot be confused with promotion'),
+        'historical_input': check(
+            inputs.get('historical', {}).get('type') == 'boolean'
+            and inputs['historical'].get('default') is False
+            and daily_env.get('HISTORICAL') == '${{ inputs.historical }}'
+            and on is not None and '--historical' not in on
+            and replay is not None and '--publish' in replay and '--historical' in replay,
+            'historical publication passes the no-selection flag',
+        ),
     }
 
 

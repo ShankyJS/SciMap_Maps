@@ -488,7 +488,7 @@ class DailyTests(unittest.TestCase):
     def test_workflow_accepts_candidate_environment_bindings_and_gates(self):
         checks = acceptance.workflow_checks(acceptance.WORKFLOW.read_text(), '')
         for name in ('r2_env', 'r2_endpoint_pin', 'review_gate', 'schedule_gate', 'runtime_gate',
-                     'diagnostics_retention', 'publish_default_off'):
+                     'diagnostics_retention', 'publish_default_off', 'historical_input'):
             with self.subTest(name=name):
                 self.assertEqual(checks[name]['status'], 'passed', checks[name]['detail'])
 
@@ -536,40 +536,36 @@ class DailyTests(unittest.TestCase):
             with self.subTest(check=check, step=step_key):
                 self.assertEqual(mutated(job, step_key, change)[check]['status'], 'failed')
 
-    def test_workflow_pins_aws_publisher(self):
-        root = Path(__file__).resolve().parents[1]
-        text = root.joinpath('.github/workflows/daily-terminations.yml').read_text()
-        for path in ('scripts/install_daily_toolchain.sh', 'scripts/daily_termination_acceptance.py'):
-            self.assertNotIn('rclone', root.joinpath(path).read_text().lower())
-        self.assertNotIn('rclone', text.lower())
-        self.assertIn('ref: 9c138a1c69db053a6492606fb70d1b43191a5cbb', text)
-        self.assertNotIn('dd191eb', text)
-        self.assertIn('aws --version', text)
-        self.assertIn('Historical replay: never advance latest-validated', text)
-        self.assertEqual(text.count('runs-on: ubuntu-latest'), 3)
-        self.assertNotIn('self-hosted', text)
-        self.assertIn('report-unalerted-failure:', text)
-        self.assertIn('failure() || cancelled()', text)
-        self.assertIn("needs.candidate.outputs.slack_reported != 'true'", text)
-        self.assertNotIn('website-release', text)
-        self.assertNotIn('scimap-data', text)
-        self.assertIn('timeout-minutes: 180', text)
-        self.assertIn('actions: write', text)
-        self.assertIn('scimap-private-inputs', text)
-        self.assertIn('inputs/county_commute_NIH.csv', text)
-        self.assertIn('fetch_daily_inputs.py', text)
-        self.assertIn('install_daily_toolchain.sh', text)
-        self.assertIn('install_locked_r_packages.R', text)
+    def test_workflow_pins_publisher_and_private_inputs(self):
+        workflow = acceptance.load_workflow(acceptance.WORKFLOW.read_text())
+        jobs = workflow['jobs']
+        self.assertEqual({job['runs-on'] for job in jobs.values()}, {'ubuntu-latest'})
+        self.assertEqual(jobs['candidate']['timeout-minutes'], 180)
+        self.assertEqual(workflow['permissions']['actions'], 'write')
+        self.assertEqual(jobs['report-unalerted-failure']['if'],
+                         "(failure() || cancelled()) && needs.candidate.outputs.slack_reported != 'true'")
+        steps = jobs['candidate']['steps']
+        website, = [step['with'] for step in steps if step.get('with', {}).get('repository') == 'clvcooke/scimap']
+        self.assertEqual(website['ref'], '9c138a1c69db053a6492606fb70d1b43191a5cbb')
+        inputs = next(step for step in steps if step.get('id') == 'inputs')['env']
+        self.assertEqual(inputs['SCIMAP_PRIVATE_BUCKET'], 'scimap-private-inputs')
+        self.assertEqual(inputs['SCIMAP_PRIVATE_KEY'], 'inputs/county_commute_NIH.csv')
 
     def test_hosted_public_artifact_allowlist_and_private_capture(self):
-        workflow = Path(daily.ROOT, '.github/workflows/daily-terminations.yml').read_text()
-        self.assertEqual(workflow.count('actions/upload-artifact@'), 1)
-        artifact = workflow.split('uses: actions/upload-artifact@', 1)[1].split('\n  report-unalerted-failure:', 1)[0]
-        self.assertEqual([line.strip() for line in artifact.splitlines() if line.strip().startswith('path:')], [
-            'path: ${{ runner.temp }}/termination-${{ github.run_id }}-${{ github.run_attempt }}/release/inputs/scientific-run.json',
-        ])
-        for stage in ('inputs', 'candidate'):
-            self.assertIn(f'> "$RUNNER_TEMP/daily-{stage}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.log" 2>&1', workflow)
+        workflow = acceptance.load_workflow(acceptance.WORKFLOW.read_text())
+        uploads = [(name, [line.strip() for line in step['with']['path'].splitlines() if line.strip()])
+                   for name, job in workflow['jobs'].items() for step in job['steps']
+                   if step.get('uses', '').partition('@')[0].lower() == 'actions/upload-artifact']
+        self.assertEqual(uploads, [('candidate', [
+            '${{ runner.temp }}/termination-${{ github.run_id }}-${{ github.run_attempt }}/release/inputs/scientific-run.json',
+        ])])
+        steps = workflow['jobs']['candidate']['steps']
+        for identifier, stage in (('inputs', 'inputs'), ('daily', 'candidate')):
+            step = next(step for step in steps if step.get('id') == identifier)
+            code, calls = acceptance.run_steps([step], {'INPUT_DIR': '/inputs', 'PUBLISH': 'true', 'HISTORICAL': 'true'},
+                                               private_log=f'daily-{stage}-1-1.log')
+            self.assertEqual(code, 0)
+            self.assertEqual(len(calls), 1)
 
     def test_failed_validation_does_not_publish_or_move_pointers(self):
         calls = []

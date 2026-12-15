@@ -8,6 +8,7 @@ from hashlib import sha256
 import io
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 from http.client import HTTPException
@@ -203,8 +204,7 @@ def read_private(release_id):
         return path.read_bytes()
 
 
-def load_baseline(get=fetch, private=read_private):
-    """Pin the public selection once, and verify both its manifest and artifacts."""
+def live_selection(get=fetch):
     selection = json.loads(get(PUBLIC_SELECTION))
     release_id = selection.get('release_id')
     digest = selection.get('manifest_sha256')
@@ -215,21 +215,57 @@ def load_baseline(get=fetch, private=read_private):
     base = f'{PUBLIC_BASE}/releases/{release_id}'
     if selection.get('manifest_url') != f'{base}/manifest.json':
         raise ValueError('Unexpected selected manifest URL')
+    return release_id, digest
+
+
+def load_baseline(get=fetch, private=read_private):
+    """Pin the public selection once, and verify both its manifest and artifacts."""
+    release_id, digest = live_selection(get)
+    base = f'{PUBLIC_BASE}/releases/{release_id}'
     manifest = json.loads(verified(get(f'{base}/manifest.json'), digest))
     if manifest.get('release_id') != release_id or manifest.get('schema_version') != 1:
         raise ValueError('Selected manifest identity does not match the public selection')
     totals = org_totals(manifest, lambda path: get(f'{base}/{path}'))
     records = None
-    projection = manifest.get('grant_diff')
-    if (isinstance(projection, dict) and projection.get('schema_version') == SCHEMA_VERSION
-            and projection.get('candidate_release_id') == release_id):
-        digest = projection.get('snapshot_sha256')
-        if isinstance(digest, str) and MANIFEST_SHA256.fullmatch(digest):
-            try:
-                records = json.loads(verified(private(release_id), digest))
-            except (*INPUT_ERRORS, RuntimeError):
-                pass
-    return release_id, totals, records
+    try:
+        if 'grant_diff' in manifest:
+            projection = manifest['grant_diff']
+        else:
+            projection = json.loads(os.environ.get('SCIMAP_LEGACY_GRANT_PIN', '{}'))
+            if projection.get('manifest_sha256') != digest:
+                raise ValueError('Legacy snapshot does not match the selected manifest')
+        expected = projection.get('snapshot_sha256')
+        if (projection.get('schema_version') == SCHEMA_VERSION
+                and projection.get('candidate_release_id') == release_id
+                and isinstance(expected, str) and MANIFEST_SHA256.fullmatch(expected)):
+            records = json.loads(verified(private(release_id), expected))
+    except (*INPUT_ERRORS, RuntimeError):
+        pass
+    return release_id, digest, totals, records
+
+
+def require_comparison(manifest):
+    result = manifest['grant_diff']
+    baseline = result['baseline_release_id']
+    if (manifest['schema_version'] != 1 or result['schema_version'] != SCHEMA_VERSION
+            or result['candidate_release_id'] != manifest['release_id']
+            or not release_name(baseline) or len(baseline) > 128 or baseline == manifest['release_id']
+            or result['status'] != 'compared' or result['reason'] is not None or result['grants'] is not None
+            or not all(MANIFEST_SHA256.fullmatch(result[key]) for key in
+                       ('baseline_manifest_sha256', 'snapshot_sha256', 'details_sha256'))):
+        raise ValueError('Incomplete grant comparison')
+    counts = result['counts']
+    for category in ('modifications', 'insertions', 'deletions'):
+        if type(counts[category]) is not int or counts[category] < 0:
+            raise ValueError('Invalid grant change counts')
+    for side in ('before', 'after'):
+        for agency in ORG_DOWNLOADS:
+            for model in ('current', 'cumulative'):
+                item = result['totals'][side][agency][model]
+                if (type(item['grants']) is not int or item['grants'] < 0
+                        or not re.fullmatch(r'-?[0-9]+\.[0-9]{2}', item['dollars'])):
+                    raise ValueError('Incomplete grant totals')
+    return result
 
 
 def prepare(analysis: Path, release: Path, work: Path, outputs, *, online=False):
@@ -248,10 +284,10 @@ def prepare(analysis: Path, release: Path, work: Path, outputs, *, online=False)
         private_files.append(private_path)
         return sha256(body).hexdigest()
 
-    old_id, before_totals, before = None, None, None
+    old_id, old_digest, before_totals, before = None, None, None, None
     if online:
         try:
-            old_id, before_totals, before = load_baseline()
+            old_id, old_digest, before_totals, before = load_baseline()
         except INPUT_ERRORS:
             pass
         try:
@@ -260,6 +296,7 @@ def prepare(analysis: Path, release: Path, work: Path, outputs, *, online=False)
             pass
     result = {
         'schema_version': SCHEMA_VERSION, 'baseline_release_id': old_id,
+        'baseline_manifest_sha256': old_digest,
         'candidate_release_id': manifest['release_id'], 'status': 'not_available',
         'reason': ('candidate_snapshot_unavailable' if online and candidate is None else
                    'baseline_snapshot_unavailable' if old_id else 'public_baseline_unavailable'),
