@@ -180,8 +180,8 @@ def org_totals(manifest, read):
     return results if any(value is not None for value in results.values()) else None
 
 
-def snapshot_key(release_id):
-    return upload_record_key(release_id).rsplit('/', 1)[0] + '/grant-review-v1.json'
+def review_key(release_id, filename):
+    return upload_record_key(release_id).rsplit('/', 1)[0] + '/' + filename
 
 
 def fetch(url):
@@ -199,7 +199,7 @@ def fetch(url):
 def read_private(release_id):
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / 'grant-review-v1.json'
-        aws_s3('get-object', RECORDS_BUCKET, '--key', snapshot_key(release_id), path)
+        aws_s3('get-object', RECORDS_BUCKET, '--key', review_key(release_id, path.name), path)
         return path.read_bytes()
 
 
@@ -237,33 +237,37 @@ def prepare(analysis: Path, release: Path, work: Path, outputs, *, online=False)
     path = release / 'manifest.json'
     manifest = json.loads(path.read_text())
     candidate = None
-    private_path = None
+    private_files = []
+
+    def retain(filename, data):
+        body = json.dumps(data, separators=(',', ':'), ensure_ascii=False).encode()
+        private_path = work / filename
+        fd = os.open(private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(body)
+        private_files.append(private_path)
+        return sha256(body).hexdigest()
+
     old_id, before_totals, before = None, None, None
     if online:
         try:
             old_id, before_totals, before = load_baseline()
         except INPUT_ERRORS:
             pass
-    try:
-        candidate = snapshot(analysis, manifest['as_of'], manifest['reporting_week'], outputs)
-    except INPUT_ERRORS:
-        pass
+        try:
+            candidate = snapshot(analysis, manifest['as_of'], manifest['reporting_week'], outputs)
+        except INPUT_ERRORS:
+            pass
     result = {
         'schema_version': SCHEMA_VERSION, 'baseline_release_id': old_id,
         'candidate_release_id': manifest['release_id'], 'status': 'not_available',
-        'reason': ('candidate_snapshot_unavailable' if candidate is None else
+        'reason': ('candidate_snapshot_unavailable' if online and candidate is None else
                    'baseline_snapshot_unavailable' if old_id else 'public_baseline_unavailable'),
         'totals': {'before': before_totals, 'after': org_totals(manifest, lambda p: (release / p).read_bytes())},
         'counts': None, 'grants': None,
     }
     if candidate is not None:
-        body = json.dumps(candidate, separators=(',', ':'), ensure_ascii=False).encode()
-        result['snapshot_sha256'] = sha256(body).hexdigest()
-        private_path = work / 'grant-review-v1.json'
-        # The local report directory can be shared; the snapshot is owner-only.
-        fd = os.open(private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'wb') as handle:
-            handle.write(body)
+        result['snapshot_sha256'] = retain('grant-review-v1.json', candidate)
     if before is not None and candidate is not None:
         try:
             grants = list(changes(before, candidate))
@@ -272,7 +276,8 @@ def prepare(analysis: Path, release: Path, work: Path, outputs, *, online=False)
         else:
             counts = {category + 's': sum(row['category'] == category for row in grants)
                       for category in ('modification', 'insertion', 'deletion')}
-            result.update(status='compared', reason=None, counts=counts, grants=grants)
+            result.update(status='compared', reason=None, counts=counts)
+            result['details_sha256'] = retain('grant-diff-v1.json', dict(result, grants=grants))
     manifest['grant_diff'] = result
     path.write_text(json.dumps(manifest, separators=(',', ':'), ensure_ascii=False) + '\n')
-    return private_path
+    return private_files

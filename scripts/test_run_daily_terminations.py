@@ -95,10 +95,11 @@ class DailyTests(unittest.TestCase):
         publish_env.update(GITHUB_OUTPUT=str(output), GITHUB_SERVER_URL='https://github.com',
                            GITHUB_REPOSITORY='scienceimpacts/SciMap_Maps', GITHUB_RUN_ID='123')
         with (patch.dict(daily.os.environ, publish_env),
-              patch.object(daily.grant_diff, 'load_baseline', return_value=(None, None, None)) as baseline,
+              patch.object(daily.grant_diff, 'build_opener') as baseline,
               patch.object(daily.alerts, 'webhook_from_env', return_value='test'),
               patch.object(daily.alerts, 'send', return_value=alert_delivered) as send,
               patch.object(daily.reviews, 'build_opener') as opener):
+            baseline.return_value.open.side_effect = getattr(self, 'public_read', OSError('offline'))
             self.requests = []
             response = opener.return_value.open.return_value
             response.__enter__.return_value.status = 201
@@ -131,6 +132,42 @@ class DailyTests(unittest.TestCase):
         if self.requests:
             self.manifest_sha = sha256((root / 'run/release/manifest.json').read_bytes()).hexdigest()
         return calls, commands, report
+
+    def test_account_only_historical_upload_compares_live_snapshot_without_selecting(self):
+        diff = daily.grant_diff
+        old = json.dumps({spec.agency: [['old', 'termination_date' if spec.agency == 'NSF' else None,
+                                        {field.name: None for field in spec.fields}]]
+                          for spec in diff.FIELDS}).encode()
+        manifest = json.dumps({'schema_version': 1, 'release_id': 'live', 'reporting_week': '2026-10-23',
+                               'grant_diff': {'schema_version': 1, 'candidate_release_id': 'live',
+                                              'snapshot_sha256': sha256(old).hexdigest()}}).encode()
+        url = 'https://data.scienceimpacts.org/terminations/releases/live/manifest.json'
+        selection = json.dumps({'schema_version': 1, 'release_id': 'live', 'manifest_url': url,
+                                'manifest_sha256': sha256(manifest).hexdigest()}).encode()
+        self.public_read = lambda request, timeout: io.BytesIO({
+            'https://scienceimpacts.org/termination-selection.json': selection, url: manifest}[request.full_url])
+        endpoint = 'https://abc123.r2.cloudflarestorage.com'
+
+        def get(command, **kwargs):
+            self.assertEqual(command[2:5], ['get-object', '--bucket', 'scimap-private-inputs'])
+            self.assertEqual(command[command.index('--endpoint-url') + 1], endpoint)
+            self.assertEqual(command[-2], 'records/releases/live/grant-review-v1.json')
+            Path(command[-1]).write_bytes(old)
+            return argparse.Namespace(returncode=0, stdout='{}')
+
+        with patch('subprocess.run', side_effect=get):
+            calls, commands, _ = self.exercise(historical=True, grant_snapshot=True,
+                                               review_config={'R2_ENDPOINT': '', 'R2_ACCOUNT_ID': 'abc123'})
+        self.assertNotIn(('latest', True), calls)
+        self.assertFalse(self.requests)
+        retain = dict(commands)['retain-grant-diff']
+        self.assertEqual(retain[3:7], ['--bucket', 'scimap-private-inputs', '--key',
+                                      f'records/releases/{RELEASE_ID}/grant-diff-v1.json'])
+        self.assertIn(endpoint, retain)
+        self.assertEqual(len(json.loads(Path(retain[8]).read_bytes())['grants']), 4)
+        public = json.loads((Path(dict(commands)['publish'][2]) / 'manifest.json').read_bytes())['grant_diff']
+        self.assertEqual(public['counts'], {'insertions': 2, 'deletions': 2, 'modifications': 0})
+        self.assertIsNone(public['grants'])
 
     def test_grant_snapshot_is_retained_privately_before_publication(self):
         calls, commands, _ = self.exercise(grant_snapshot=True)

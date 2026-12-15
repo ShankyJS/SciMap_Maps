@@ -1,0 +1,32 @@
+name: Staging termination review
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: Immutable release authorized in staging receipts
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    if: github.repository == 'scienceimpacts/SciMap_Maps' && github.ref == 'refs/heads/main'
+    environment: scimap-staging-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Request staging Slack review
+        env:
+          RELEASE_ID: ${{ inputs.release_id }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_RECEIPTS_ACCESS_KEY_ID: ${{ secrets.R2_RECEIPTS_ACCESS_KEY_ID }}
+          R2_RECEIPTS_SECRET_ACCESS_KEY: ${{ secrets.R2_RECEIPTS_SECRET_ACCESS_KEY }}
+          SCIMAP_OPERATIONS_URL: ${{ vars.SCIMAP_OPERATIONS_URL }}
+          SCIMAP_REVIEW_CARDS_ENABLED: ${{ vars.SCIMAP_STAGING_REVIEW_CARDS_ENABLED }}
+          SCIMAP_REVIEW_API_TOKEN: ${{ secrets.SCIMAP_STAGING_REVIEW_API_TOKEN }}
+        run: python3 scripts/request_staging_review.py

@@ -54,7 +54,7 @@ once before publication, matching the live `/grants` site. It verifies the
 selected manifest and its organization downloads by SHA-256. Neither the
 separate `website-release.json` rollback/test marker nor `latest-validated`
 is a fallback. A local build does not fetch the public pointer or access private
-storage.
+storage, create a review snapshot, or advertise private file hashes.
 
 **At website cutover:** update `PUBLIC_SELECTION` in `scripts/termination_grant_diff.py`
 and its selection test together with production `VITE_TERMINATION_SELECTION_URL`.
@@ -67,7 +67,7 @@ next candidate. An existing comparison always names its original baseline.
   scientific counts, including the existing NIH subaward rules, not a sum of
   changed awards. Dollars are USD decimal strings. An unavailable side or
   agency is `null`, distinct from a verified zero.
-- `counts` and `grants` count each `(agency, grant_id)` once. NIH records match
+- Public `counts` and private `grants` count each `(agency, grant_id)` once. NIH records match
   `(grant_id, subgrant_id)`; NSF events match `(grant_id, date_status)`. A
   restoration that adds an NSF event or changes a NIH date modifies the grant;
   it does not insert a second grant. Insertions/deletions describe membership
@@ -78,16 +78,23 @@ next candidate. An existing comparison always names its original baseline.
 - `status: not_available` has a reason code and null `counts` and `grants`.
   This includes a legacy selected release without its exact private grant
   snapshot. Verified totals can still be shown independently. A complete
-  comparison with no changes has zero counts and an empty grant list.
+  comparison with no changes has zero counts and an empty private grant list.
+  Public `grants` is always null, including when `status` is `compared`.
 
 On a publish run, only the allowlisted review fields are retained before
 publication at `scimap-private-inputs/records/releases/<release-id>/grant-review-v1.json`,
 using the same authority as the private upload receipt and a create-only write.
-The manifest binds that input by SHA-256; the public grant comparison includes
-only the allowlisted changed fields, not the snapshot, raw feeds, or clean CSVs.
+The manifest binds that input by SHA-256. A completed comparison also retains
+`grant-diff-v1.json` alongside it, with the same summary plus the `grants` list.
+Verify reviewer access before enabling publication. Only authorized reviewers
+may retrieve that file through existing private records access; check its bytes
+against `grant_diff.details_sha256` in the verified candidate manifest. Never
+copy these files to staging, public artifacts, or Slack. The public page can
+render totals and counts but cannot retrieve private rows anonymously.
 Legacy releases are not backfilled from live inputs. Until a selected release
-has an exact retained snapshot, grant changes are unavailable. No new bucket,
-secrets, publication trigger, website selection, or review notification is needed.
+has an exact retained snapshot, grant changes are unavailable. See the
+[staging review handoff](staging-termination-publish.md#staging-review-handoff)
+for rehearsal without advancing either shared pointer.
 
 ## Workflow setup and enablement
 

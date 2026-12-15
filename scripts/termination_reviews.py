@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from select_published_termination_release import (
-    MANIFEST_SHA256, OPERATIONS_URL_ENV, RefuseRedirects, operations_origin,
+    MANIFEST_SHA256, OPERATIONS_URL_ENV, RefuseRedirects, TARGETS, operations_origin,
 )
 import termination_notifications as notifications
 
@@ -20,7 +20,7 @@ class ReviewRequestError(RuntimeError):
     pass
 
 
-def review_body(manifest_bytes, receipt):
+def review_body(manifest_bytes, receipt, *, staging=False):
     digest = receipt.get('manifest_sha256', '')
     if not (isinstance(digest, str) and MANIFEST_SHA256.fullmatch(digest)
             and sha256(manifest_bytes).hexdigest() == digest):
@@ -37,6 +37,12 @@ def review_body(manifest_bytes, receipt):
         'previewUrl': notifications.preview_url(release_id),
     }
     comparison = notifications.comparison_url(manifest, release_id)
+    if staging:
+        origin = 'https://terminations-staging.scimap.pages.dev'
+        body['previewUrl'] = f'{origin}/grants?release={release_id}'
+        if not comparison:
+            raise ReviewRequestError('Missing matching release review summary')
+        comparison = f'{origin}/review/{release_id}'
     if comparison:
         body['comparisonUrl'] = comparison
     freshness = (manifest.get('sources') or {}).get('freshness') or {}
@@ -51,7 +57,7 @@ def review_body(manifest_bytes, receipt):
     return body
 
 
-def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time.sleep):
+def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time.sleep, staging=False):
     origin = environ.get(OPERATIONS_URL_ENV, '').strip()
     token = environ.get(TOKEN_ENV, '').strip()
     if not origin or not token:
@@ -59,8 +65,11 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
     if not re.fullmatch(r'[\x21-\x7e]{1,505}', token):
         raise ReviewRequestError(f'Invalid {TOKEN_ENV}')
     try:
-        url = f'{operations_origin(origin)}/v1/reviews'
-        body = review_body(manifest_bytes, receipt)
+        origin = operations_origin(origin)
+        if staging != (origin == TARGETS['staging'].operations_origin):
+            raise ReviewRequestError('Review Worker does not match the publication target')
+        url = f'{origin}/v1/reviews'
+        body = review_body(manifest_bytes, receipt, staging=staging)
     except (ValueError, KeyError, TypeError, AttributeError):
         raise ReviewRequestError('Invalid operations origin or published manifest data') from None
     request = Request(url, data=json.dumps(body).encode(), method='POST', headers={

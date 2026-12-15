@@ -1,6 +1,6 @@
 # Staging Slack publication (T27 / S03.3–S03.4)
 
-Staging uses the [shared release selector](daily-terminations-runbook.md#release-tooling-pins) with a separate protected GitHub environment, credentials, storage, and public pointer. This change does not provision staging, add a Slack review sender, or activate production.
+Staging uses the [shared release selector](daily-terminations-runbook.md#release-tooling-pins) with a separate protected GitHub environment, credentials, storage, and public pointer. Staging review uses the daily Slack sender with isolated configuration. This does not provision staging or activate production.
 
 ## Enablement prerequisites
 
@@ -25,6 +25,27 @@ for `scimap-candidates`; leave daily review cards off.
 - Serve `https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/terminations/staging-release.json` from `scimap-staging-selection`. `r2.dev` publishes every object key in the selection bucket, so keep only `terminations/staging-release.json` there. Leave `r2.dev` disabled on `scimap-staging-receipts`. Preserve `Cache-Control: no-cache` and allow cross-origin reads from the staging Pages origin. Configure the staging approval Worker to use this same URL for independent confirmation; the Worker and selector read it without redirects, with cache bypass. The selector sends `User-Agent: scimap-release-selector` on public pointer readback because the staging endpoint can reject urllib’s default User-Agent with HTTP 403.
 - Host the default staging preview at `https://terminations-staging.scimap.pages.dev/grants`: build an isolated `terminations-staging` Pages branch deployment with `VITE_TERMINATION_SELECTION_URL` set to the public staging pointer URL above. The website already supports this build setting; limit it to that staging build, **not** the shared Pages preview environment. This hostname/config is a deployment follow-up, not a verified link. Verify a fresh load with no `?release=` reflects the staging pointer before advertising it. Slack's pre-approval link is separate: use a working explicit preview of the immutable release under review.
 - Use a dedicated staging Slack callback and accounts/policy for the rehearsal. Keep Approve and Publish separate. Do not retarget a shared Slack app or activate the production Publish adapter.
+
+## Staging review handoff
+
+1. Use the [historical upload](daily-terminations-runbook.md#staging-release-only)
+   for the validated immutable candidate. This is the normal candidate publisher,
+   not a staging credential grant. The comparison is pinned to the exact live
+   website selection at build time, never the staging pointer. Verify the
+   private receipt and unchanged shared pointers. Provision only the authorized
+   receipt in staging as above; do not transfer grant data or credentials.
+2. Before enabling cards, confirm `terminations-staging.scimap.pages.dev` serves
+   both `/grants?release=<id>` and `/review/<id>` for the exact release, is on
+   the staging Worker's `ALLOWED_PREVIEW_HOSTS`, and the Worker routes only to
+   staging Slack. In `scimap-staging-publish` set the dedicated environment
+   secret `SCIMAP_STAGING_REVIEW_API_TOKEN` and variable
+   `SCIMAP_STAGING_REVIEW_CARDS_ENABLED=true` only after authorization.
+3. Dispatch **Staging termination review** on upstream `main` with `release_id`.
+   It reads only the staging receipt and immutable public manifest, verifies
+   their ID and digest, and posts to the pinned staging Worker. Check the card
+   and both previews. Restricted rows remain with verified private reviewers.
+   This action neither selects a release nor grants approval. The selector's
+   lease requirement for publication is unchanged.
 
 ## Dispatch and verification
 

@@ -1,9 +1,13 @@
 import io
+import json
+import os
+from pathlib import Path
 from hashlib import sha256
 import unittest
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError, URLError
 
+import request_staging_review as staging
 import termination_reviews as reviews
 
 MANIFEST = b'{"release_id":"daily-1","as_of":"2026-10-26"}\n'
@@ -12,6 +16,43 @@ CONFIG = {'SCIMAP_OPERATIONS_URL': 'https://ops.example.org', 'SCIMAP_REVIEW_API
 
 
 class ReviewDeliveryTests(unittest.TestCase):
+    def test_staging_only_posts_verified_candidate_to_staging_worker(self):
+        worker = 'https://scimap-release-approval-staging.scimap.workers.dev'
+        config = dict(CONFIG, SCIMAP_OPERATIONS_URL=worker, SCIMAP_REVIEW_CARDS_ENABLED='true',
+                      R2_ENDPOINT='https://06044e3b62abc41231b5a29a84ac7061.r2.cloudflarestorage.com',
+                      R2_RECEIPTS_ACCESS_KEY_ID='staging', R2_RECEIPTS_SECRET_ACCESS_KEY='secret')
+        body = json.dumps(dict(json.loads(MANIFEST), review_summary={
+            'schema_version': 1, 'release_id': 'daily-1'})).encode()
+        receipt = dict(RECEIPT, status='published', transport='aws-cli', manifest_sha256=sha256(body).hexdigest())
+
+        def get(command, **kwargs):
+            self.assertEqual(command[2:5], ['get-object', '--bucket', 'scimap-staging-receipts'])
+            self.assertEqual(command[-2], 'records/releases/daily-1/upload-record.json')
+            Path(command[-1]).write_text(json.dumps(receipt))
+            return Mock(returncode=0, stdout='{}')
+
+        with (patch.dict(os.environ, config, clear=True), patch('subprocess.run', side_effect=get) as storage,
+              patch.object(staging, 'fetch', return_value=body) as read,
+              patch.object(reviews, 'build_opener') as opener):
+            post = opener.return_value.open
+            post.return_value.__enter__.return_value.status = 201
+            os.environ.update(CONFIG)
+            with self.assertRaises(ValueError):
+                staging.request_review('daily-1')
+            storage.assert_not_called()
+            os.environ.update(config)
+            staging.request_review('daily-1')
+            read.assert_called_once_with('https://data.scienceimpacts.org/terminations/releases/daily-1/manifest.json')
+            request = post.call_args.args[0]
+            self.assertEqual(request.full_url, worker + '/v1/reviews')
+            payload = json.loads(request.data)
+            self.assertEqual(payload['previewUrl'], 'https://terminations-staging.scimap.pages.dev/grants?release=daily-1')
+            self.assertEqual(payload['comparisonUrl'], 'https://terminations-staging.scimap.pages.dev/review/daily-1')
+            read.return_value = body + b' '
+            with self.assertRaises(reviews.ReviewRequestError):
+                staging.request_review('daily-1')
+            post.assert_called_once()
+
     def test_retries_identical_bytes_until_service_returns_existing_review(self):
         slack_unavailable = HTTPError('https://ops.example.org/v1/reviews', 502, '', {},
                                      io.BytesIO(b'{"error":"slack_post_failed"}'))

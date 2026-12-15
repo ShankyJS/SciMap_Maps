@@ -19,7 +19,7 @@ import time
 import uuid
 
 import alerts
-from select_published_termination_release import RECORDS_BUCKET, upload_record_key
+from select_published_termination_release import RECORDS_BUCKET, publication_endpoint, upload_record_key
 import termination_grant_diff as grant_diff
 import termination_notifications as notifications
 import termination_reviews as reviews
@@ -27,6 +27,7 @@ import termination_reviews as reviews
 ROOT = Path(__file__).resolve().parent.parent
 # The publisher's AWS CLI stand-in overlaps its puts in a per-run pool.
 PUBLISHER_AWS = Path(__file__).resolve().parent / 'publisher_aws'
+GRANT_STAGES = {'grant-review-v1.json': 'retain-grant-review', 'grant-diff-v1.json': 'retain-grant-diff'}
 PUBLICATION_NAMES = ('R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_ENDPOINT', 'R2_ACCOUNT_ID')
 
 
@@ -38,17 +39,14 @@ def publication_settings():
     """
     access = os.environ.get('R2_ACCESS_KEY_ID', '').strip()
     secret = os.environ.get('R2_SECRET_ACCESS_KEY', '').strip()
-    endpoint = os.environ.get('R2_ENDPOINT', '').strip()
-    account = os.environ.get('R2_ACCOUNT_ID', '').strip()
+    endpoint = publication_endpoint()
     missing = []
     if not access:
         missing.append('R2_ACCESS_KEY_ID')
     if not secret:
         missing.append('R2_SECRET_ACCESS_KEY')
-    if not endpoint and not account:
+    if not endpoint:
         missing.append('R2_ENDPOINT or R2_ACCOUNT_ID')
-    if not endpoint and account:
-        endpoint = f'https://{account}.r2.cloudflarestorage.com'
     return missing, access, secret, endpoint
 
 
@@ -132,7 +130,7 @@ def execute(command, log, publish=False):
     pool_dir = None
     # Keep the publisher and its private receipt on the existing transport.
     # The selector runs against AWS CLI directly.
-    private_put = log.stem in ('retain-upload-record', 'retain-grant-review')
+    private_put = log.stem == 'retain-upload-record' or log.stem in GRANT_STAGES.values()
     if publish and (log.stem == 'publish' or private_put):
         env['PATH'] = str(PUBLISHER_AWS) + os.pathsep + env.get('PATH', '')
     if publish and private_put:
@@ -247,7 +245,7 @@ def run(args, executor=execute):
             raise RuntimeError('Scientific run did not pass enforced validation')
         step('build', [args.release_python, scimap / 'scripts/build_termination_release.py', '--analysis-dir', analysis,
              '--release-id', release_id, '--output', release])
-        grant_snapshot = grant_diff.prepare(analysis, release, work, scientific.get('outputs', {}), online=args.publish)
+        private_files = grant_diff.prepare(analysis, release, work, scientific.get('outputs', {}), online=args.publish)
         manifest_bytes = (release / 'manifest.json').read_bytes()
         if args.publish:
             _, _, _, endpoint = publication_settings()
@@ -259,8 +257,9 @@ def run(args, executor=execute):
                      '--content-md5', b64encode(digest).decode(),
                      '--endpoint-url', endpoint, '--region', 'auto'], publish=True)
 
-            if grant_snapshot is not None:
-                retain('retain-grant-review', grant_diff.snapshot_key(release_id), grant_snapshot, grant_snapshot.read_bytes())
+            for path in private_files:
+                retain(GRANT_STAGES[path.name], grant_diff.review_key(release_id, path.name),
+                       path, path.read_bytes())
             upload_record = work / 'upload-record.json'
             # Flags match publish_termination_release.py at the pinned website
             # revision: positional release directory, --record, and R2_* in the
@@ -308,7 +307,7 @@ def run(args, executor=execute):
         if report['stages']:
             report['stages'][-1]['status'] = 'failed'
         # A publisher may have completed before a later pointer failure. Do not claim otherwise.
-        notice_stage = 'publish' if stage == 'retain-grant-review' else stage
+        notice_stage = 'publish' if stage in GRANT_STAGES.values() else stage
         if alerts.send(webhook, notifications.candidate_failed(notice_stage, release_id)):
             mark_slack_reported()
         raise

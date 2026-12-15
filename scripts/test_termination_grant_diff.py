@@ -67,7 +67,7 @@ class GrantDiffTests(unittest.TestCase):
             return diff.prepare(self.root / side, self.release, self.root, self.outputs(side), online=True)
 
     def test_report_groups_grants_but_matches_composite_records(self):
-        snapshot = self.prepare(self.snapshot())
+        snapshot, details = self.prepare(self.snapshot())
         body = json.loads(self.manifest_path.read_bytes())
         self.assertEqual(body['review_summary'], self.manifest['review_summary'])
         result = body['grant_diff']
@@ -78,7 +78,14 @@ class GrantDiffTests(unittest.TestCase):
         self.assertEqual(result['counts'], {'modifications': 11, 'insertions': 1, 'deletions': 2})
         self.assertEqual(result['totals']['after']['combined'], {
             'current': {'grants': 2, 'dollars': '200.00'}, 'cumulative': {'grants': 4, 'dollars': '400.00'}})
-        grants = {grant['grant_id']: grant for grant in result['grants']}
+        self.assertIsNone(result['grants'])
+        self.assertNotIn('SYN-', self.manifest_path.read_text())
+        self.assertNotIn('Synthetic University', self.manifest_path.read_text())
+        self.assertEqual(details.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(result['details_sha256'], sha256(details.read_bytes()).hexdigest())
+        private = json.loads(details.read_bytes())
+        self.assertEqual(private['baseline_release_id'], 'synthetic-baseline')
+        grants = {grant['grant_id']: grant for grant in private['grants']}
         self.assertNotIn('SYN-NSF-0001', grants)
         self.assertNotIn('SYN-NIH-0012', grants)  # sub-cent noise
         for agency in ('NIH', 'NSF'):
@@ -165,10 +172,21 @@ class GrantDiffTests(unittest.TestCase):
         self.assertIsNone(result['grants'])
 
     def test_unchanged_release_has_known_zero_counts(self):
-        self.prepare(self.snapshot(), side='baseline')
+        _, details = self.prepare(self.snapshot(), side='baseline')
         result = json.loads(self.manifest_path.read_bytes())['grant_diff']
         self.assertEqual(result['counts'], {'modifications': 0, 'insertions': 0, 'deletions': 0})
-        self.assertEqual(result['grants'], [])
+        self.assertIsNone(result['grants'])
+        self.assertEqual(json.loads(details.read_bytes())['grants'], [])
+
+    def test_offline_build_only_reports_candidate_totals(self):
+        files = diff.prepare(self.root / 'candidate', self.release, self.root, self.outputs('candidate'))
+        result = json.loads(self.manifest_path.read_bytes())['grant_diff']
+        self.assertEqual(result['totals']['after']['NIH']['current']['grants'], 1)
+        self.assertEqual(result['status'], 'not_available')
+        self.assertNotIn('snapshot_sha256', result)
+        self.assertNotIn('details_sha256', result)
+        self.assertFalse(files)
+        self.assertFalse(list(self.root.glob('grant-*.json')))
 
     def test_future_restoration_is_not_counted_at_earlier_cutoff(self):
         old = self.snapshot('baseline', '2026-10-10', '2026-10-09')
@@ -183,7 +201,7 @@ class GrantDiffTests(unittest.TestCase):
     def test_missing_candidate_data_does_not_become_zero(self):
         (self.root / 'candidate' / diff.FIELDS[0].filename).unlink()
         (self.release / 'downloads' / 'terminations_org.csv').unlink()
-        self.assertIsNone(self.prepare(self.snapshot()))
+        self.assertFalse(self.prepare(self.snapshot()))
         result = json.loads(self.manifest_path.read_bytes())['grant_diff']
         self.assertEqual(result['reason'], 'candidate_snapshot_unavailable')
         self.assertIsNone(result['counts'])
@@ -202,7 +220,7 @@ class GrantDiffTests(unittest.TestCase):
         path.write_text(path.read_text().splitlines()[0] + '\n')
         with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
             diff.snapshot(path.parent, self.cutoff, self.week, outputs)
-        self.assertIsNone(self.prepare(self.snapshot()))
+        self.assertFalse(self.prepare(self.snapshot()))
         self.assertIsNone(json.loads(self.manifest_path.read_bytes())['grant_diff']['counts'])
 
 
