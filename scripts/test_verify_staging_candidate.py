@@ -10,6 +10,13 @@ from unittest.mock import patch
 
 import verify_staging_candidate as gate
 
+MAPS = 'scienceimpacts/SciMap_Maps'
+WEBSITE = 'clvcooke/scimap'
+SITE = 'https://scienceimpacts.org/termination-selection.json'
+DATA = 'https://data.scienceimpacts.org/terminations'
+PRODUCTION = DATA + '/website-release.json'
+LATEST = DATA + '/latest-validated.json'
+
 
 def digest(data):
     return sha256(data).hexdigest()
@@ -25,17 +32,17 @@ class StagingGateTests(unittest.TestCase):
         self.responses = {}
         self.calls = []
         self.receipt = {
-            gate.MAPS: 'a' * 40, gate.WEBSITE: 'b' * 40, 'main_sha': 'd' * 40,
+            MAPS: 'a' * 40, WEBSITE: 'b' * 40, 'main_sha': 'd' * 40,
             'channel': '#scimap-alerts-staging', 'operations': 'https://scimap-release-approval-staging.scimap.workers.dev',
             'private_import_verified': True, 'diff_sha256': digest(b'private diff'),
             'preview_verified': True, 'deployment': '1234abcd', 'expires': int(time.time()) + 600,
-            'live_url': gate.SITE, 'grants_sha256': digest(b'grants'), 'review_sha256': digest(b'review'),
+            'live_url': SITE, 'grants_sha256': digest(b'grants'), 'review_sha256': digest(b'review'),
         }
-        for repo in (gate.MAPS, gate.WEBSITE):
+        for repo in (MAPS, WEBSITE):
             revision = self.receipt[repo]
             self.responses[f'https://api.github.com/repos/{repo}/commits/{revision}'] = encode({'sha': revision})
         for key, name in (('baseline', 'live'), ('candidate', 'new')):
-            base = f'{gate.PUBLIC_BASE}/releases/{name}/'
+            base = f'{DATA}/releases/{name}/'
             code = {'revision': 'a' * 40, 'dirty': False}
             report = encode({'code': code, 'status': 'passed', 'outputs': {
                 f'{agency}_terminations_clean.csv': {'sha256': digest((name + agency).encode())}
@@ -52,12 +59,12 @@ class StagingGateTests(unittest.TestCase):
             self.receipt[key] = {'release_id': name, 'manifest_sha256': digest(manifest),
                                  'nih_sha256': digest((name + 'nih').encode()),
                                  'nsf_sha256': digest((name + 'nsf').encode())}
-        self.responses[gate.SITE] = encode({'schema_version': 1, 'release_id': 'live',
-            'manifest_url': gate.PUBLIC_BASE + '/releases/live/manifest.json',
+        self.responses[SITE] = encode({'schema_version': 1, 'release_id': 'live',
+            'manifest_url': DATA + '/releases/live/manifest.json',
             'manifest_sha256': self.receipt['baseline']['manifest_sha256']})
-        self.responses[gate.PRODUCTION] = b'different production selection'
-        self.responses[gate.LATEST] = b'latest'
-        for url, key in ((gate.SITE, 'site'), (gate.PRODUCTION, 'production'), (gate.LATEST, 'latest')):
+        self.responses[PRODUCTION] = b'different production selection'
+        self.responses[LATEST] = b'latest'
+        for url, key in ((SITE, 'site'), (PRODUCTION, 'production'), (LATEST, 'latest')):
             self.receipt[key + '_sha256'] = digest(self.responses[url])
         self.responses['https://1234abcd.scimap.pages.dev/grants?release=new'] = b'grants'
         self.responses['https://1234abcd.scimap.pages.dev/review/new'] = b'review'
@@ -90,7 +97,7 @@ class StagingGateTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()) as log, contextlib.chdir(work):
                 opener.return_value.open.side_effect = request
                 gate.main()
-                self.assertEqual(set(self.calls), set(self.responses))
+                self.assertCountEqual(self.calls, [*self.responses, SITE, PRODUCTION, LATEST])
                 self.assertEqual(log.getvalue().strip(), 'Staging preflight passed for receipt SHA-256: ' + env['APPROVED_SHA256'])
                 opener.return_value.open.side_effect = ValueError('restricted grant row')
                 with self.assertRaises(SystemExit) as error:
@@ -111,7 +118,7 @@ class StagingGateTests(unittest.TestCase):
 
     def test_even_approved_invalid_handoffs_fail(self):
         for field, value in [('channel', '#scimap-alerts'), ('operations', 'https://production.example'),
-                             ('main_sha', 'e' * 40), ('deployment', 'main'), ('live_url', gate.LATEST), ('expires', 1),
+                             ('main_sha', 'e' * 40), ('deployment', 'main'), ('live_url', LATEST), ('expires', 1),
                              ('private_import_verified', False), ('preview_verified', False),
                              ('baseline', {**self.receipt['baseline'], 'release_id': 'other'}),
                              ('candidate', {**self.receipt['candidate'], 'nih_sha256': '0' * 64})]:
@@ -119,7 +126,7 @@ class StagingGateTests(unittest.TestCase):
                 gate.verify(self.approval(), self.inputs, self.fetch)
 
     def test_valid_manifest_digest_does_not_excuse_wrong_provenance(self):
-        url = gate.PUBLIC_BASE + '/releases/new/manifest.json'
+        url = DATA + '/releases/new/manifest.json'
         manifest = json.loads(self.responses[url])
         for change in ({'dirty': True}, {'revision': 'c' * 40}):
             with patch.dict(manifest['code']['scimap'], change), self.assertRaises(ValueError):
@@ -136,8 +143,8 @@ class StagingGateTests(unittest.TestCase):
     def test_selection_changes_during_verification(self):
         def race(url):
             data = self.fetch(url)
-            if url.startswith(gate.PRODUCTION):
-                self.responses[gate.PRODUCTION] = b'changed'
+            if url.startswith(PRODUCTION):
+                self.responses[PRODUCTION] = b'changed'
             return data
         with self.assertRaises(ValueError):
             gate.verify(self.approval(), self.inputs, race)
