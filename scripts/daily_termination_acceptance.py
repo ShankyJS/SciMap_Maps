@@ -134,6 +134,37 @@ def private_inputs(step, env):
                             'scimap-private-inputs', '--key', 'inputs/county_commute_NIH.csv']]
 
 
+def fallback_alert(step, env):
+    if ('if' in step or env.get('SCIMAP_ALERT_WEBHOOK_URL') != '${{ secrets.SCIMAP_ALERT_WEBHOOK_URL }}'
+            or env.get('CANDIDATE_RESULT') != '${{ needs.candidate.result }}'
+            or env.get('PREFLIGHT_RESULT') != '${{ needs.preflight.result }}'):
+        return False
+    webhook = 'https://hooks.slack.com/offline'
+    transport = '''
+message=$("$PYTHON" -c '
+import alerts, sys
+from unittest.mock import patch
+with patch.object(alerts, "send", return_value=True) as send:
+    exec(sys.stdin.read())
+send.assert_called_once()
+url, text = send.call_args.args
+assert url == alerts.webhook_from_env()
+print(text)
+') || exit 1
+set -- "$message"
+'''
+    for candidate, preflight, expected in (('failure', 'success', 'ended early'),
+                                           ('cancelled', 'success', 'was cancelled'),
+                                           ('skipped', 'failure', 'setting up the run')):
+        code, calls = run_steps([step], {
+            'PYTHON': sys.executable, 'PYTHONPATH': str(ROOT / 'scripts'), 'SCIMAP_ALERT_WEBHOOK_URL': webhook,
+            'CANDIDATE_RESULT': candidate, 'PREFLIGHT_RESULT': preflight,
+        }, tools={'python3': transport})
+        if code or len(calls) != 1 or len(calls[0]) != 1 or expected not in calls[0][0] or 'Hold publication' not in calls[0][0]:
+            return False
+    return True
+
+
 def workflow_checks(text):
     workflow = load_workflow(text)
     jobs = workflow.get('jobs', {})
@@ -225,8 +256,7 @@ def workflow_checks(text):
             set(alert.get('needs', [])) == {'preflight', 'candidate'}
             and alert.get('if') == "(failure() || cancelled()) && needs.candidate.outputs.slack_reported != 'true'"
             and candidate.get('outputs', {}).get('slack_reported') == '${{ steps.daily.outputs.slack_reported || steps.early_alert.outputs.slack_reported }}'
-            and any(step_env(alert, step).get('SCIMAP_ALERT_WEBHOOK_URL') == '${{ secrets.SCIMAP_ALERT_WEBHOOK_URL }}'
-                    and step.get('run') and 'if' not in step for step in alert.get('steps', [])),
+            and any(fallback_alert(step, step_env(alert, step)) for step in alert.get('steps', [])),
             'a fresh runner alerts only when the candidate died without reporting',
         ),
         'private_inputs': check(

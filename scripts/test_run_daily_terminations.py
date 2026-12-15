@@ -521,6 +521,8 @@ class DailyTests(unittest.TestCase):
             return change
 
         for check, job, step_key, change in (
+            ('unalerted_failure', 'report-unalerted-failure', 'Alert when the candidate job died without reporting',
+             lambda step: step.update(run='true')),
             ('private_inputs', 'candidate', 'inputs',
              lambda step: step['env'].update(SCIMAP_OSF_DISTRICT_URL='https://wrong.invalid/')),
             ('private_inputs', 'candidate', 'inputs',
@@ -542,21 +544,6 @@ class DailyTests(unittest.TestCase):
         ):
             with self.subTest(check=check, step=step_key):
                 self.assertEqual(mutated(job, step_key, change)[check]['status'], 'failed')
-
-    def test_workflow_pins_publisher_and_private_inputs(self):
-        workflow = acceptance.load_workflow(acceptance.WORKFLOW.read_text())
-        jobs = workflow['jobs']
-        self.assertEqual({job['runs-on'] for job in jobs.values()}, {'ubuntu-latest'})
-        self.assertEqual(jobs['candidate']['timeout-minutes'], 180)
-        self.assertEqual(workflow['permissions']['actions'], 'write')
-        self.assertEqual(jobs['report-unalerted-failure']['if'],
-                         "(failure() || cancelled()) && needs.candidate.outputs.slack_reported != 'true'")
-        steps = jobs['candidate']['steps']
-        website, = [step['with'] for step in steps if step.get('with', {}).get('repository') == 'clvcooke/scimap']
-        self.assertEqual(website['ref'], '9c138a1c69db053a6492606fb70d1b43191a5cbb')
-        inputs = next(step for step in steps if step.get('id') == 'inputs')['env']
-        self.assertEqual(inputs['SCIMAP_PRIVATE_BUCKET'], 'scimap-private-inputs')
-        self.assertEqual(inputs['SCIMAP_PRIVATE_KEY'], 'inputs/county_commute_NIH.csv')
 
     def test_hosted_public_artifact_allowlist_and_private_capture(self):
         workflow = acceptance.load_workflow(acceptance.WORKFLOW.read_text())

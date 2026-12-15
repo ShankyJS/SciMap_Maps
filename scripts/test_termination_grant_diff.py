@@ -15,6 +15,13 @@ def encode(value):
     return json.dumps(value).encode()
 
 
+EXPECTED_TOTALS = {
+    'NIH': {'current': {'grants': 1, 'dollars': '100.00'}, 'cumulative': {'grants': 2, 'dollars': '200.00'}},
+    'NSF': {'current': {'grants': 3, 'dollars': '325.50'}, 'cumulative': {'grants': 5, 'dollars': '590.75'}},
+    'combined': {'current': {'grants': 4, 'dollars': '425.50'}, 'cumulative': {'grants': 7, 'dollars': '790.75'}},
+}
+
+
 class GrantDiffTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -42,12 +49,16 @@ class GrantDiffTests(unittest.TestCase):
         self.release.mkdir()
         (self.release / 'downloads').mkdir()
         downloads = {}
-        for agency, (filename, suffix) in diff.ORG_DOWNLOADS.items():
+        agency_header = 'week,current_loss,current_grant_loss,overall_loss,overall_grant_loss'
+        combined_header = ('week,current_loss.combined,current_grant_loss.combined,'
+                           'overall_loss.combined,overall_grant_loss.combined')
+        for filename, header, rows in (
+            ('terminations_org.csv', agency_header, ['100,1,200,2']),
+            ('terminations_org_nsf.csv', agency_header, ['125.25,1,250.50,2', '200.25,2,340.25,3']),
+            ('terminations_org_combined.csv', combined_header, ['225.25,2,450.50,4', '200.25,2,340.25,3']),
+        ):
             path = f'downloads/{filename}'
-            multiplier = 2 if agency == 'combined' else 1
-            body = (f'week,current_loss{suffix},current_grant_loss{suffix},overall_loss{suffix},overall_grant_loss{suffix}\n'
-                    f'2026-10-09,999,9,999,9\n'
-                    f'{self.week},{100 * multiplier},{multiplier},{200 * multiplier},{2 * multiplier}\n').encode()
+            body = (header + '\n2026-10-09,999,9,999,9\n' + ''.join(f'{self.week},{row}\n' for row in rows)).encode()
             (self.release / path).write_bytes(body)
             downloads[filename] = {'path': path, 'sha256': sha256(body).hexdigest()}
         self.manifest = {'schema_version': 1, 'release_id': 'synthetic-candidate', 'as_of': self.cutoff,
@@ -77,8 +88,7 @@ class GrantDiffTests(unittest.TestCase):
         self.assertEqual(result['snapshot_sha256'], sha256(snapshot.read_bytes()).hexdigest())
         self.assertNotIn('not review data', self.manifest_path.read_text() + snapshot.read_text())
         self.assertEqual(result['counts'], {'modifications': 11, 'insertions': 1, 'deletions': 2})
-        self.assertEqual(result['totals']['after']['combined'], {
-            'current': {'grants': 2, 'dollars': '200.00'}, 'cumulative': {'grants': 4, 'dollars': '400.00'}})
+        self.assertEqual(result['totals']['after'], EXPECTED_TOTALS)
         self.assertIsNone(result['grants'])
         self.assertNotIn('SYN-', self.manifest_path.read_text())
         self.assertNotIn('Synthetic University', self.manifest_path.read_text())
@@ -159,7 +169,7 @@ class GrantDiffTests(unittest.TestCase):
         selected, digest, totals, records = diff.load_baseline(urls.__getitem__, read_private)
         self.assertEqual(digest, sha256(urls[manifest_url]).hexdigest())
         self.assertEqual(selected, release_id)
-        self.assertEqual(totals['NIH']['current'], {'grants': 1, 'dollars': '100.00'})
+        self.assertEqual(totals, EXPECTED_TOTALS)
         self.assertEqual(records, json.loads(snapshot))
         _, _, _, corrupted = diff.load_baseline(urls.__getitem__, lambda _: b'{}')
         self.assertIsNone(corrupted)
@@ -197,14 +207,13 @@ class GrantDiffTests(unittest.TestCase):
         self.assertIsNone(result['counts'])
 
     def test_missing_baseline_does_not_claim_no_changes(self):
-        totals = diff.org_totals(self.manifest, lambda p: (self.release / p).read_bytes())
-        self.prepare(None, totals=totals)
+        self.prepare(None, totals=EXPECTED_TOTALS)
         result = json.loads(self.manifest_path.read_bytes())['grant_diff']
         self.assertEqual(result['baseline_release_id'], 'synthetic-baseline')
         self.assertEqual(result['status'], 'not_available')
         self.assertIsNone(result['counts'])
         self.assertIsNone(result['grants'])
-        self.assertEqual(result['totals']['before'], totals)
+        self.assertEqual(result['totals']['before'], EXPECTED_TOTALS)
 
     def test_incomplete_private_input_does_not_create_insertions(self):
         old = self.snapshot()
@@ -225,7 +234,7 @@ class GrantDiffTests(unittest.TestCase):
     def test_offline_build_only_reports_candidate_totals(self):
         files = diff.prepare(self.root / 'candidate', self.release, self.root, self.outputs('candidate'))
         result = json.loads(self.manifest_path.read_bytes())['grant_diff']
-        self.assertEqual(result['totals']['after']['NIH']['current']['grants'], 1)
+        self.assertEqual(result['totals']['after'], EXPECTED_TOTALS)
         self.assertEqual(result['status'], 'not_available')
         self.assertNotIn('snapshot_sha256', result)
         self.assertNotIn('details_sha256', result)
