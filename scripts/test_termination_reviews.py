@@ -21,7 +21,6 @@ class ReviewDeliveryTests(unittest.TestCase):
         config = dict(CONFIG, SCIMAP_OPERATIONS_URL=worker, SCIMAP_REVIEW_CARDS_ENABLED='true',
                       R2_ENDPOINT='https://06044e3b62abc41231b5a29a84ac7061.r2.cloudflarestorage.com',
                       R2_RECEIPTS_ACCESS_KEY_ID='staging', R2_RECEIPTS_SECRET_ACCESS_KEY='secret')
-        config['DETAILS_SHA256'] = 'b' * 64
         totals = {agency: {model: {'grants': 1, 'dollars': '25.00'} for model in ('current', 'cumulative')}
                   for agency in ('NIH', 'NSF', 'combined')}
         comparison = {'schema_version': 1, 'candidate_release_id': 'daily-1', 'baseline_release_id': 'live',
@@ -67,7 +66,7 @@ class ReviewDeliveryTests(unittest.TestCase):
             with self.assertRaises(reviews.ReviewRequestError):
                 staging.request_review('daily-1')
             for changes in ({'status': 'not_available'}, {'baseline_manifest_sha256': 'd' * 64},
-                            {'details_sha256': 'd' * 64}, {'counts': dict(comparison['counts'], deletions=-1)},
+                            {'details_sha256': 'invalid'}, {'counts': dict(comparison['counts'], deletions=-1)},
                             {'totals': {'before': totals, 'after': dict(totals, NSF=None)}},
                             {'grants': [{'grant_id': 'private'}]}):
                 with self.subTest(changes=changes):

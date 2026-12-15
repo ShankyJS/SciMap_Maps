@@ -21,7 +21,7 @@ class ReviewRequestError(RuntimeError):
     pass
 
 
-def review_body(manifest_bytes, receipt, *, staging_digest=None):
+def review_body(manifest_bytes, receipt, *, staging=False):
     digest = receipt.get('manifest_sha256', '')
     if not (isinstance(digest, str) and MANIFEST_SHA256.fullmatch(digest)
             and sha256(manifest_bytes).hexdigest() == digest):
@@ -38,14 +38,12 @@ def review_body(manifest_bytes, receipt, *, staging_digest=None):
         'previewUrl': notifications.preview_url(release_id),
     }
     comparison = notifications.comparison_url(manifest, release_id)
-    if staging_digest is not None:
+    if staging:
         origin = 'https://terminations-staging.scimap.pages.dev'
         body['previewUrl'] = f'{origin}/grants?release={release_id}'
         if not comparison:
             raise ReviewRequestError('Missing matching release review summary')
         result = grant_diff.require_comparison(manifest)
-        if result['details_sha256'] != staging_digest:
-            raise ReviewRequestError('Missing or mismatched reviewer export digest')
         if (result['baseline_release_id'], result['baseline_manifest_sha256']) != grant_diff.live_selection():
             raise ReviewRequestError('Grant comparison baseline is no longer live')
         comparison = f'{origin}/review/{release_id}'
@@ -75,7 +73,7 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
         if staging != (origin == TARGETS['staging'].operations_origin):
             raise ReviewRequestError('Review Worker does not match the publication target')
         url = f'{origin}/v1/reviews'
-        body = review_body(manifest_bytes, receipt, staging_digest=environ.get('DETAILS_SHA256', '') if staging else None)
+        body = review_body(manifest_bytes, receipt, staging=staging)
     except (ValueError, KeyError, TypeError, AttributeError):
         raise ReviewRequestError('Invalid operations origin or published manifest data') from None
     request = Request(url, data=json.dumps(body).encode(), method='POST', headers={

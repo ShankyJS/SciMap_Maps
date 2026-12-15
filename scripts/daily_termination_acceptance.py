@@ -7,6 +7,8 @@ docs/daily-terminations-runbook.md. They stay unrun until an operator executes
 them outside this script.
 """
 import argparse
+from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -14,6 +16,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import fetch_daily_inputs
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / '.github' / 'workflows' / 'daily-terminations.yml'
@@ -43,25 +48,34 @@ def load_workflow(text):
     return json.loads(result.stdout)
 
 
-def run_steps(steps, env, *, private_log=None):
+def run_steps(steps, env, *, private_log=None, tools=None):
     """Run workflow steps as Actions would, with python3 stubbed. Returns (exit code, recorded python3 argv lists)."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         stub = tmp / 'bin' / 'python3'
         stub.parent.mkdir()
-        stub.write_text('#!/bin/sh\nprintf \'%s\\0\' "$@" > "$STUB_ARGV.$$"\n')
+        scripts = {'python3': ''} | (tools or {})
+        scripts['python3'] += '\nprintf \'%s\\0\' "$@" > "$STUB_ARGV.$$"\n'
         if private_log:
-            with stub.open('a') as script:
-                script.write('echo private-output\necho private-error >&2\n')
-        stub.chmod(0o755)
+            scripts['python3'] += 'echo private-output\necho private-error >&2\n'
+        for name, body in scripts.items():
+            tool = stub.parent / name
+            tool.write_text('#!/bin/sh\n' + body)
+            tool.chmod(0o755)
         base = {'PATH': f"{stub.parent}{os.pathsep}{os.environ.get('PATH', '')}", 'STUB_ARGV': str(tmp / 'argv'),
                 'RUNNER_TEMP': str(tmp), 'GITHUB_RUN_ID': '1', 'GITHUB_RUN_ATTEMPT': '1'}
         code = 0
         for step in steps:
             shell = (['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c'] if step.get('shell') == 'bash'
                      else ['bash', '-e', '-c'])
-            code = subprocess.run([*shell, step.get('run', '')], cwd=tmp, env=base | env,
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+            with tempfile.TemporaryFile() as public:
+                code = subprocess.run([*shell, step.get('run', '')], cwd=tmp, env=base | env,
+                                      stdin=subprocess.DEVNULL, stdout=public, stderr=subprocess.STDOUT).returncode
+                if private_log:
+                    public.seek(0)
+                    output = public.read()
+                    if b'private-output' in output or b'private-error' in output:
+                        raise AssertionError('Private diagnostics reached the public log')
             if code:
                 break
         if private_log and (tmp / private_log).read_text().splitlines() != ['private-output', 'private-error']:
@@ -70,7 +84,57 @@ def run_steps(steps, env, *, private_log=None):
     return code, calls
 
 
-def workflow_checks(text, fetch_text):
+def aws_gate(step):
+    tools = {'Rscript': 'exit 0', 'tippecanoe': 'echo tippecanoe v2.79.0', 'aws': '''
+case "$*" in
+    --version) echo "$VERSION" ;;
+    's3api put-object help') echo "$PUT" ;;
+    's3api list-objects-v2 help') echo "$LIST" ;;
+    *) exit 1 ;;
+esac
+'''}
+    capabilities = {'VERSION': 'aws-cli/2.40.0', 'PUT': '--if-none-match', 'LIST': '--no-paginate'}
+    return (not {'if', 'continue-on-error'} & step.keys()
+            and run_steps([step], capabilities, tools=tools)[0] == 0
+            and all(run_steps([step], capabilities | missing, tools=tools)[0] != 0
+                    for missing in ({'VERSION': 'aws-cli/1.0'}, {'PUT': ''}, {'LIST': ''})))
+
+
+def private_inputs(step, env):
+    if {'if', 'continue-on-error'} & step.keys():
+        return False
+    requests = []
+
+    def district(request, timeout):
+        requests.append(request.full_url)
+        return io.BytesIO(b'district')
+
+    def county(command, **kwargs):
+        requests.append(command[1:7])
+        Path(command[-1]).write_bytes(b'county')
+        return subprocess.CompletedProcess(command, 0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        settings = dict(env, INPUT_DIR=tmp, R2_ENDPOINT=ENDPOINT)
+        code, calls = run_steps([step], settings, tools={'python3': 'env > "$INPUT_DIR/env"'})
+        if code or calls != [['scripts/fetch_daily_inputs.py', '--output', tmp]]:
+            return False
+        effective = dict(line.split('=', 1) for line in (Path(tmp) / 'env').read_text().splitlines())
+        lock = Path(tmp) / 'lock.csv'
+        lock.write_text('Input,Bytes,SHA256\n'
+                        f'home_119_workTR.csv,8,{sha256(b"district").hexdigest()}\n'
+                        f'county_commute_NIH.csv,6,{sha256(b"county").hexdigest()}\n')
+        with patch.dict(os.environ, effective, clear=True):
+            args = fetch_daily_inputs.parse_args(calls[0][1:])
+            try:
+                fetch_daily_inputs.fetch(args.output, lock, args.bucket, args.key, args.district_url, district, county)
+            except RuntimeError:
+                return False
+        return requests == ['https://osf.io/m5kb6/download', ['s3api', 'get-object', '--bucket',
+                            'scimap-private-inputs', '--key', 'inputs/county_commute_NIH.csv']]
+
+
+def workflow_checks(text):
     workflow = load_workflow(text)
     jobs = workflow.get('jobs', {})
     candidate = jobs.get('candidate', {})
@@ -102,8 +166,15 @@ def workflow_checks(text, fetch_text):
     daily_env = steps.get('daily', {})
     inputs = (workflow.get('on', {}).get('workflow_dispatch') or {}).get('inputs', {})
     publish = inputs.get('publish', {})
+    alert = jobs.get('report-unalerted-failure', {})
+    website = [step for step in candidate_steps if step.get('with', {}).get('path') == 'website']
+    runtime = 'Check pinned runtime'
     return {
-        'website_pin': check(f'ref: {WEBSITE_PIN}' in text and 'dd191eb' not in text, WEBSITE_PIN),
+        'website_pin': check(
+            len(website) == 1 and website[0].get('uses', '').partition('@')[0] == 'actions/checkout'
+            and not {'if', 'continue-on-error'} & website[0].keys()
+            and website[0]['with'].get('repository') == 'clvcooke/scimap'
+            and website[0]['with'].get('ref') == WEBSITE_PIN, WEBSITE_PIN),
         'r2_env': check(
             candidate.get('environment') == 'scimap-candidates'
             and all(all(steps.get(step, {}).get(key) == binding for key, binding in R2_ENV.items())
@@ -144,27 +215,25 @@ def workflow_checks(text, fetch_text):
             'diagnostics retention runs whenever the input fetch started',
         ),
         'hosted_runner': check(
-            text.count('runs-on: ubuntu-latest') == 3
-            and 'self-hosted' not in text
-            and 'timeout-minutes: 180' in text
-            and 'actions: write' in text,
+            set(jobs) == {'preflight', 'candidate', 'report-unalerted-failure'}
+            and all(job.get('runs-on') == 'ubuntu-latest' for job in jobs.values())
+            and candidate.get('timeout-minutes') == 180
+            and candidate.get('permissions', workflow.get('permissions', {})).get('actions') == 'write',
             'hosted jobs use ubuntu-latest; candidate keeps the 180 minute timeout and cache permission',
         ),
         'unalerted_failure': check(
-            'report-unalerted-failure:' in text
-            and 'failure() || cancelled()' in text
-            and "needs.candidate.outputs.slack_reported != 'true'" in text
-            and 'website-release' not in text,
+            set(alert.get('needs', [])) == {'preflight', 'candidate'}
+            and alert.get('if') == "(failure() || cancelled()) && needs.candidate.outputs.slack_reported != 'true'"
+            and candidate.get('outputs', {}).get('slack_reported') == '${{ steps.daily.outputs.slack_reported || steps.early_alert.outputs.slack_reported }}'
+            and any(step_env(alert, step).get('SCIMAP_ALERT_WEBHOOK_URL') == '${{ secrets.SCIMAP_ALERT_WEBHOOK_URL }}'
+                    and step.get('run') and 'if' not in step for step in alert.get('steps', [])),
             'a fresh runner alerts only when the candidate died without reporting',
         ),
         'private_inputs': check(
-            'scimap-private-inputs' in text
-            and 'inputs/county_commute_NIH.csv' in text
-            and 'fetch_daily_inputs.py' in text
-            and 'scimap-data' not in text
-            and "PUBLIC_BUCKET = 'scimap-data'" in fetch_text
-            and 'https://osf.io/m5kb6/download' in fetch_text,
-            'district file comes from OSF; county file comes from scimap-private-inputs and the workflow never names scimap-data',
+            'inputs' in order and 'daily' in order and order.index('inputs') < order.index('daily')
+            and steps['inputs'].get('INPUT_DIR') == daily_env.get('INPUT_DIR') == '${{ runner.temp }}/daily-inputs'
+            and private_inputs(raw_steps['inputs'], steps['inputs']),
+            'district file comes from OSF; county file comes from scimap-private-inputs',
         ),
         'publish_default_off': check(
             publish.get('type') == 'boolean' and publish.get('default') is False
@@ -174,7 +243,8 @@ def workflow_checks(text, fetch_text):
             'manual publish defaults to false and omits --publish; scheduled runs publish',
         ),
         'aws_cli_check': check(
-            'aws --version' in text and '--if-none-match' in text and '--no-paginate' in text,
+            runtime in order and 'inputs' in order and order.index(runtime) < order.index('inputs')
+            and aws_gate(raw_steps[runtime]),
             'runtime check requires the AWS CLI publisher flags',
         ),
         'historical_input': check(
@@ -231,10 +301,9 @@ def main(argv=None):
     os.chdir(ROOT)
     sys.path.insert(0, str(ROOT / 'scripts'))
     text = WORKFLOW.read_text()
-    fetch_text = (ROOT / 'scripts' / 'fetch_daily_inputs.py').read_text()
     report = {
         'website_pin': WEBSITE_PIN,
-        'workflow': workflow_checks(text, fetch_text),
+        'workflow': workflow_checks(text),
         'tools': tool_check(),
         'tests': safety_tests(),
         'live_steps_not_run': [

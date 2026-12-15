@@ -486,8 +486,9 @@ class DailyTests(unittest.TestCase):
         self.assertIn('The public website selection stayed the same.', message)
 
     def test_workflow_accepts_candidate_environment_bindings_and_gates(self):
-        checks = acceptance.workflow_checks(acceptance.WORKFLOW.read_text(), '')
-        for name in ('r2_env', 'r2_endpoint_pin', 'review_gate', 'schedule_gate', 'runtime_gate',
+        checks = acceptance.workflow_checks(acceptance.WORKFLOW.read_text())
+        for name in ('website_pin', 'hosted_runner', 'unalerted_failure', 'private_inputs', 'aws_cli_check',
+                     'r2_env', 'r2_endpoint_pin', 'review_gate', 'schedule_gate', 'runtime_gate',
                      'diagnostics_retention', 'publish_default_off', 'historical_input'):
             with self.subTest(name=name):
                 self.assertEqual(checks[name]['status'], 'passed', checks[name]['detail'])
@@ -503,7 +504,7 @@ class DailyTests(unittest.TestCase):
                 workflow = acceptance.load_workflow(text)
                 step = next(step for step in workflow['jobs']['candidate']['steps'] if step.get('name') == step_name)
                 step['env'][key] = wrong_binding
-                checks = acceptance.workflow_checks(json.dumps(workflow), '')
+                checks = acceptance.workflow_checks(json.dumps(workflow))
                 self.assertEqual(checks['r2_env']['status'], 'failed')
 
     def test_workflow_checks_reject_unenforced_gates(self):
@@ -511,7 +512,7 @@ class DailyTests(unittest.TestCase):
             workflow = acceptance.load_workflow(acceptance.WORKFLOW.read_text())
             step = next(step for step in workflow['jobs'][job]['steps'] if step_key in (step.get('id'), step.get('name')))
             change(step)
-            return acceptance.workflow_checks(json.dumps(workflow), '')
+            return acceptance.workflow_checks(json.dumps(workflow))
 
         def replace_run(old, new):
             def change(step):
@@ -520,6 +521,12 @@ class DailyTests(unittest.TestCase):
             return change
 
         for check, job, step_key, change in (
+            ('private_inputs', 'candidate', 'inputs',
+             lambda step: step['env'].update(SCIMAP_OSF_DISTRICT_URL='https://wrong.invalid/')),
+            ('private_inputs', 'candidate', 'inputs',
+             lambda step: step['env'].update(SCIMAP_PRIVATE_BUCKET='scimap-data')),
+            ('aws_cli_check', 'candidate', 'Check pinned runtime',
+             replace_run('aws s3api put-object help', '# aws s3api put-object help')),
             ('runtime_gate', 'preflight', 'Require operations acceptance before a hosted run',
              replace_run('test "$READY" = true', 'true')),
             ('publish_default_off', 'candidate', 'daily',
@@ -566,6 +573,12 @@ class DailyTests(unittest.TestCase):
                                                private_log=f'daily-{stage}-1-1.log')
             self.assertEqual(code, 0)
             self.assertEqual(len(calls), 1)
+
+    def test_private_log_cannot_also_be_streamed_to_actions(self):
+        for stream in ('', '>&2'):
+            step = {'run': f'python3 fetch 2>&1 | tee "$RUNNER_TEMP/private.log" {stream}'}
+            with self.subTest(stream=stream), self.assertRaisesRegex(AssertionError, 'public log'):
+                acceptance.run_steps([step], {}, private_log='private.log')
 
     def test_failed_validation_does_not_publish_or_move_pointers(self):
         calls = []
