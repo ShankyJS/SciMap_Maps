@@ -24,11 +24,12 @@ class ReviewDeliveryTests(unittest.TestCase):
         totals = {agency: {model: {'grants': 1, 'dollars': '25.00'} for model in ('current', 'cumulative')}
                   for agency in ('NIH', 'NSF', 'combined')}
         comparison = {'schema_version': 1, 'candidate_release_id': 'daily-1', 'baseline_release_id': 'live',
-                      'baseline_manifest_sha256': 'a' * 64, 'details_sha256': 'b' * 64, 'snapshot_sha256': 'c' * 64,
-                      'status': 'compared', 'reason': None, 'grants': None,
+                      'baseline_manifest_sha256': 'a' * 64, 'status': 'compared', 'reason': None,
+                      'grants': [{'agency': 'NIH', 'grant_id': 'demo', 'category': 'insertion'}],
                       'counts': {'insertions': 1, 'deletions': 0, 'modifications': 0},
                       'totals': {'before': totals, 'after': totals}}
         manifest = dict(json.loads(MANIFEST), schema_version=1, grant_diff=comparison,
+                        artifacts={'tables': {'grant_review': {'path': 'tables/grant_review.json', 'sha256': 'c' * 64}}},
                         review_summary={'schema_version': 1, 'release_id': 'daily-1'})
         body = json.dumps(manifest).encode()
         receipt = dict(RECEIPT, status='published', transport='aws-cli', manifest_sha256=sha256(body).hexdigest())
@@ -66,9 +67,9 @@ class ReviewDeliveryTests(unittest.TestCase):
             with self.assertRaises(reviews.ReviewRequestError):
                 staging.request_review('daily-1')
             for changes in ({'status': 'not_available'}, {'baseline_manifest_sha256': 'd' * 64},
-                            {'details_sha256': 'invalid'}, {'counts': dict(comparison['counts'], deletions=-1)},
+                            {'grants': None}, {'counts': dict(comparison['counts'], deletions=-1)},
                             {'totals': {'before': totals, 'after': dict(totals, NSF=None)}},
-                            {'grants': [{'grant_id': 'private'}]}):
+                            {'grants': []}, {'grants': comparison['grants'] * 2, 'counts': dict(comparison['counts'], insertions=2)}):
                 with self.subTest(changes=changes):
                     read.return_value = json.dumps(dict(manifest, grant_diff=comparison | changes)).encode()
                     receipt['manifest_sha256'] = sha256(read.return_value).hexdigest()

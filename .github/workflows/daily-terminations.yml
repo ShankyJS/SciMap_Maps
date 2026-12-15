@@ -125,7 +125,6 @@ jobs:
           AS_OF: ${{ inputs.as_of }}
           PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
           HISTORICAL: ${{ inputs.historical }}
-          SCIMAP_LEGACY_GRANT_PIN: ${{ vars.SCIMAP_LEGACY_GRANT_PIN }}
           SCIMAP_ALERT_WEBHOOK_URL: ${{ secrets.SCIMAP_ALERT_WEBHOOK_URL }}
           SCIMAP_OPERATIONS_URL: ${{ vars.SCIMAP_OPERATIONS_URL }}
           SCIMAP_REVIEW_CARDS_ENABLED: ${{ vars.SCIMAP_REVIEW_CARDS_ENABLED }}

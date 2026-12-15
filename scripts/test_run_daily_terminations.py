@@ -65,6 +65,7 @@ class DailyTests(unittest.TestCase):
                     'release_id': RELEASE_ID,
                     'as_of': '2026-10-26',
                     'reporting_week': '2026-10-23',
+                    'artifacts': {'tables': {}},
                     'sources': {'freshness': {
                         'nih_v3_terminations.csv': {'latest_event_on_or_before_as_of': '2026-10-22', 'rows': 5736},
                         'nsf_terminations.csv': {'latest_event_on_or_before_as_of': '2026-05-13', 'rows': 2018},
@@ -139,52 +140,26 @@ class DailyTests(unittest.TestCase):
                                         {field.name: None for field in spec.fields}]]
                           for spec in diff.FIELDS}).encode()
         manifest = json.dumps({'schema_version': 1, 'release_id': 'live', 'reporting_week': '2026-10-23',
-                               'grant_diff': {'schema_version': 1, 'candidate_release_id': 'live',
-                                              'snapshot_sha256': sha256(old).hexdigest()}}).encode()
-        url = 'https://data.scienceimpacts.org/terminations/releases/live/manifest.json'
-        selection = json.dumps({'schema_version': 1, 'release_id': 'live', 'manifest_url': url,
+                               'grant_diff': {'schema_version': 1}, 'artifacts': {'tables': {'grant_review': {
+                                   'path': 'tables/grant_review.json', 'sha256': sha256(old).hexdigest()}}}}).encode()
+        base = 'https://data.scienceimpacts.org/terminations/releases/live'
+        selection = json.dumps({'schema_version': 1, 'release_id': 'live', 'manifest_url': f'{base}/manifest.json',
                                 'manifest_sha256': sha256(manifest).hexdigest()}).encode()
         self.public_read = lambda request, timeout: io.BytesIO({
-            'https://scienceimpacts.org/termination-selection.json': selection, url: manifest}[request.full_url])
-        endpoint = 'https://abc123.r2.cloudflarestorage.com'
-
-        def get(command, **kwargs):
-            self.assertEqual(command[2:5], ['get-object', '--bucket', 'scimap-private-inputs'])
-            self.assertEqual(command[command.index('--endpoint-url') + 1], endpoint)
-            self.assertEqual(command[-2], 'records/releases/live/grant-review-v1.json')
-            Path(command[-1]).write_bytes(old)
-            return argparse.Namespace(returncode=0, stdout='{}')
-
-        with patch('subprocess.run', side_effect=get):
-            calls, commands, _ = self.exercise(historical=True, grant_snapshot=True,
-                                               review_config={'R2_ENDPOINT': '', 'R2_ACCOUNT_ID': 'abc123'})
+            'https://scienceimpacts.org/termination-selection.json': selection, f'{base}/manifest.json': manifest,
+            f'{base}/tables/grant_review.json': old}[request.full_url])
+        calls, commands, _ = self.exercise(historical=True, grant_snapshot=True,
+                                           review_config={'R2_ENDPOINT': '', 'R2_ACCOUNT_ID': 'abc123'})
         self.assertNotIn(('latest', True), calls)
         self.assertFalse(self.requests)
-        retain = dict(commands)['retain-grant-diff']
-        self.assertEqual(retain[3:7], ['--bucket', 'scimap-private-inputs', '--key',
-                                      f'records/releases/{RELEASE_ID}/grant-diff-v1.json'])
-        self.assertIn(endpoint, retain)
-        self.assertEqual(len(json.loads(Path(retain[8]).read_bytes())['grants']), 4)
-        public = json.loads((Path(dict(commands)['publish'][2]) / 'manifest.json').read_bytes())['grant_diff']
+        self.assertIn('https://abc123.r2.cloudflarestorage.com', dict(commands)['retain-upload-record'])
+        release = Path(dict(commands)['publish'][2])
+        manifest = json.loads((release / 'manifest.json').read_bytes())
+        public = manifest['grant_diff']
         self.assertEqual(public['counts'], {'insertions': 2, 'deletions': 2, 'modifications': 0})
-        self.assertIsNone(public['grants'])
-
-    def test_grant_snapshot_is_retained_privately_before_publication(self):
-        calls, commands, _ = self.exercise(grant_snapshot=True)
-        self.assertEqual(calls[3:5], [('retain-grant-review', True), ('publish', True)])
-        retain = dict(commands)['retain-grant-review']
-        self.assertEqual(retain[3:7], ['--bucket', 'scimap-private-inputs', '--key',
-                                      f'records/releases/{RELEASE_ID}/grant-review-v1.json'])
-        manifest_path = Path(dict(commands)['publish'][2]) / 'manifest.json'
-        diff = json.loads(manifest_path.read_text())['grant_diff']
-        self.assertEqual(diff['status'], 'not_available')
-        self.assertEqual(diff['snapshot_sha256'], sha256(Path(retain[8]).read_bytes()).hexdigest())
-        self.assertFalse((manifest_path.parent / 'grant-review-v1.json').exists())
-
-    def test_private_snapshot_failure_prevents_publication(self):
-        calls, _, report = self.exercise(grant_snapshot=True, fail='retain-grant-review')
-        self.assertEqual(report['failed_stage'], 'retain-grant-review')
-        self.assertNotIn(('publish', True), calls)
+        self.assertEqual(len(public['grants']), 4)
+        self.assertEqual(manifest['artifacts']['tables']['grant_review']['sha256'],
+                         sha256((release / 'tables/grant_review.json').read_bytes()).hexdigest())
 
     def run_with(self, executor, publish_env, publish=True):
         tmp = tempfile.TemporaryDirectory()

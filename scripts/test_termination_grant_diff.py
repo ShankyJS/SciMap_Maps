@@ -4,11 +4,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from compare_termination_rows import DEMO_DIR
 import termination_grant_diff as diff
-import export_grant_review as reviewer
 
 
 def encode(value):
@@ -62,7 +61,7 @@ class GrantDiffTests(unittest.TestCase):
             (self.release / path).write_bytes(body)
             downloads[filename] = {'path': path, 'sha256': sha256(body).hexdigest()}
         self.manifest = {'schema_version': 1, 'release_id': 'synthetic-candidate', 'as_of': self.cutoff,
-                         'reporting_week': self.week, 'artifacts': {'downloads': downloads},
+                         'reporting_week': self.week, 'artifacts': {'downloads': downloads, 'tables': {}},
                          'review_summary': {'schema_version': 1}}
         self.manifest_path = self.release / 'manifest.json'
         self.manifest_path.write_bytes(encode(self.manifest))
@@ -76,27 +75,25 @@ class GrantDiffTests(unittest.TestCase):
 
     def prepare(self, old, side='candidate', totals=None):
         with patch.object(diff, 'load_baseline', return_value=('synthetic-baseline', 'a' * 64, totals, old)):
-            return diff.prepare(self.root / side, self.release, self.root, self.outputs(side), online=True)
+            diff.prepare(self.root / side, self.release, self.outputs(side), online=True)
 
     def test_report_groups_grants_but_matches_composite_records(self):
-        snapshot, details = self.prepare(self.snapshot())
+        self.prepare(self.snapshot(), totals=EXPECTED_TOTALS)
         body = json.loads(self.manifest_path.read_bytes())
         self.assertEqual(body['review_summary'], self.manifest['review_summary'])
         result = body['grant_diff']
         self.assertEqual(result['baseline_release_id'], 'synthetic-baseline')
         self.assertEqual(result['candidate_release_id'], 'synthetic-candidate')
-        self.assertEqual(result['snapshot_sha256'], sha256(snapshot.read_bytes()).hexdigest())
-        self.assertNotIn('not review data', self.manifest_path.read_text() + snapshot.read_text())
+        snapshot = (self.release / 'tables/grant_review.json').read_bytes()
+        self.assertEqual(body['artifacts']['tables']['grant_review'], {
+            'path': 'tables/grant_review.json', 'bytes': len(snapshot), 'sha256': sha256(snapshot).hexdigest()})
+        self.assertEqual(json.loads(snapshot), self.snapshot('candidate'))
+        self.assertNotIn('not review data', self.manifest_path.read_text() + snapshot.decode())
+        self.assertIs(diff.require_comparison(body), result)
         self.assertEqual(result['counts'], {'modifications': 11, 'insertions': 1, 'deletions': 2})
         self.assertEqual(result['totals']['after'], EXPECTED_TOTALS)
-        self.assertIsNone(result['grants'])
-        self.assertNotIn('SYN-', self.manifest_path.read_text())
-        self.assertNotIn('Synthetic University', self.manifest_path.read_text())
-        self.assertEqual(details.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(result['details_sha256'], sha256(details.read_bytes()).hexdigest())
-        private = json.loads(details.read_bytes())
-        self.assertEqual(private['baseline_release_id'], 'synthetic-baseline')
-        grants = {grant['grant_id']: grant for grant in private['grants']}
+        grants = {grant['grant_id']: grant for grant in result['grants']}
+        self.assertEqual(len(grants), 14)
         self.assertNotIn('SYN-NSF-0001', grants)
         self.assertNotIn('SYN-NIH-0012', grants)  # sub-cent noise
         for agency in ('NIH', 'NSF'):
@@ -119,78 +116,52 @@ class GrantDiffTests(unittest.TestCase):
         self.assertEqual(insertion['category'], 'insertion')
         self.assertIsNone(insertion['before'])
 
-    def test_reviewer_export_binds_private_rows_to_published_candidate(self):
-        totals = diff.org_totals(self.manifest, lambda p: (self.release / p).read_bytes())
-        _, details = self.prepare(self.snapshot(), totals=totals)
-        body = self.manifest_path.read_bytes()
-        receipt = encode({'release_id': 'synthetic-candidate', 'status': 'published', 'transport': 'aws-cli',
-                          'manifest_sha256': sha256(body).hexdigest()})
-        objects = {'records/releases/synthetic-candidate/upload-record.json': receipt,
-                   'records/releases/synthetic-candidate/grant-diff-v1.json': details.read_bytes()}
-
-        def get(command, **kwargs):
-            self.assertEqual(command[2:5], ['get-object', '--bucket', 'scimap-private-inputs'])
-            Path(command[-1]).write_bytes(objects[command[-2]])
-            return Mock(returncode=0, stdout='{}')
-
-        output = self.root / 'private-review.json'
-        with (patch.dict(diff.os.environ, R2_ENDPOINT=reviewer.PRODUCTION.endpoint,
-                         R2_RECEIPTS_ACCESS_KEY_ID='read', R2_RECEIPTS_SECRET_ACCESS_KEY='test'),
-              patch('subprocess.run', side_effect=get), patch.object(reviewer, 'fetch', return_value=body)):
-            digest = reviewer.export('synthetic-candidate', output)
-            self.assertEqual(digest, sha256(details.read_bytes()).hexdigest())
-            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(len(json.loads(output.read_bytes())['grants']), 14)
-            objects['records/releases/synthetic-candidate/grant-diff-v1.json'] += b' '
-            with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
-                reviewer.export('synthetic-candidate', self.root / 'invalid.json')
-            self.assertFalse((self.root / 'invalid.json').exists())
-
     def test_selected_manifest_and_inputs_are_pinned_by_digest(self):
         release_id = 'synthetic-selected'
         base = f'{diff.PUBLIC_BASE}/releases/{release_id}'
         snapshot = encode(self.snapshot())
-        manifest = dict(self.manifest, release_id=release_id, grant_diff={
-            'schema_version': 1, 'candidate_release_id': release_id, 'snapshot_sha256': sha256(snapshot).hexdigest()})
+        downloads = self.manifest['artifacts']['downloads']
+        manifest = dict(self.manifest, release_id=release_id, grant_diff={'schema_version': 1}, artifacts={
+            'downloads': downloads,
+            'tables': {'grant_review': {'path': 'tables/grant_review.json', 'sha256': sha256(snapshot).hexdigest()}}})
         manifest_url = f'{base}/manifest.json'
-        urls = {manifest_url: encode(manifest)}
+        urls = {manifest_url: encode(manifest), f'{base}/tables/grant_review.json': snapshot}
         pointer = 'https://scienceimpacts.org/termination-selection.json'
         urls[pointer] = encode({'schema_version': 1, 'manifest_url': manifest_url, 'release_id': release_id,
                                 'manifest_sha256': sha256(urls[manifest_url]).hexdigest()})
-        for entry in manifest['artifacts']['downloads'].values():
+        for entry in downloads.values():
             urls[f"{base}/{entry['path']}"] = (self.release / entry['path']).read_bytes()
-
-        def read_private(pinned_id):
-            self.assertEqual(pinned_id, release_id)
-            return snapshot
-
         rollback = f'{diff.PUBLIC_BASE}/website-release.json'
         urls[rollback] = encode(dict(json.loads(urls[pointer]), release_id='rollback-test'))
-        selected, digest, totals, records = diff.load_baseline(urls.__getitem__, read_private)
+        selected, digest, totals, records = diff.load_baseline(urls.__getitem__)
         self.assertEqual(digest, sha256(urls[manifest_url]).hexdigest())
         self.assertEqual(selected, release_id)
         self.assertEqual(totals, EXPECTED_TOTALS)
         self.assertEqual(records, json.loads(snapshot))
-        _, _, _, corrupted = diff.load_baseline(urls.__getitem__, lambda _: b'{}')
-        self.assertIsNone(corrupted)
+        self.assertIsNone(diff.load_baseline((urls | {f'{base}/tables/grant_review.json': b'{}'}).__getitem__)[3])
         urls[manifest_url] += b' '
         with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
-            diff.load_baseline(urls.__getitem__, read_private)
+            diff.load_baseline(urls.__getitem__)
 
-    def test_legacy_baseline_requires_independent_release_manifest_and_snapshot_pin(self):
-        manifest = encode(dict(self.manifest, release_id='legacy'))
-        url = 'https://data.scienceimpacts.org/terminations/releases/legacy/manifest.json'
-        digest = sha256(manifest).hexdigest()
-        selection = encode({'schema_version': 1, 'manifest_url': url, 'release_id': 'legacy', 'manifest_sha256': digest})
-        urls = {url: manifest, 'https://scienceimpacts.org/termination-selection.json': selection}
-        records = encode(self.snapshot())
-        pin = {'schema_version': 1, 'candidate_release_id': 'legacy', 'manifest_sha256': digest,
-               'snapshot_sha256': sha256(records).hexdigest()}
-        for wrong in ({'candidate_release_id': 'other'}, {'manifest_sha256': '0' * 64}, {'snapshot_sha256': '0' * 64}):
-            with patch.dict(diff.os.environ, SCIMAP_LEGACY_GRANT_PIN=json.dumps(pin | wrong)):
-                self.assertIsNone(diff.load_baseline(urls.__getitem__, lambda _: records)[3])
-        with patch.dict(diff.os.environ, SCIMAP_LEGACY_GRANT_PIN=json.dumps(pin)):
-            self.assertEqual(diff.load_baseline(urls.__getitem__, {'legacy': records}.__getitem__)[3], self.snapshot())
+    def test_committed_legacy_snapshot_only_serves_its_exact_release(self):
+        pin = diff.LEGACY_BASELINE
+        records = json.loads(diff.verified(diff.LEGACY_SNAPSHOT.read_bytes(), pin['snapshot_sha256']))
+        self.assertEqual({agency: len(rows) for agency, rows in records.items()}, {'NIH': 5557, 'NSF': 2338})
+        self.assertEqual(list(diff.changes(records, records)), [])  # also checks the allowlisted field set
+
+        def load(**legacy):
+            url = f"{diff.PUBLIC_BASE}/releases/{pin['release_id']}/manifest.json"
+            manifest = encode(dict(self.manifest, release_id=pin['release_id']))
+            digest = sha256(manifest).hexdigest()
+            selection = encode({'schema_version': 1, 'manifest_url': url, 'release_id': pin['release_id'],
+                                'manifest_sha256': digest})
+            with patch.dict(pin, {'manifest_sha256': digest} | legacy):
+                return diff.load_baseline({url: manifest, diff.PUBLIC_SELECTION: selection}.__getitem__)[3]
+
+        self.assertEqual(load(), records)
+        for wrong in ({'release_id': 'other'}, {'manifest_sha256': '0' * 64}, {'snapshot_sha256': '0' * 64}):
+            with self.subTest(wrong=wrong):
+                self.assertIsNone(load(**wrong))
 
     def test_no_fallback_to_rollback_pointer_when_live_pin_is_missing(self):
         def missing(url):
@@ -199,7 +170,7 @@ class GrantDiffTests(unittest.TestCase):
 
         load = diff.load_baseline
         with patch.object(diff, 'load_baseline', side_effect=lambda: load(get=missing)):
-            diff.prepare(self.root / 'candidate', self.release, self.root, self.outputs('candidate'), online=True)
+            diff.prepare(self.root / 'candidate', self.release, self.outputs('candidate'), online=True)
         result = json.loads(self.manifest_path.read_bytes())['grant_diff']
         self.assertEqual(result['reason'], 'public_baseline_unavailable')
         self.assertIsNone(result['baseline_release_id'])
@@ -215,7 +186,7 @@ class GrantDiffTests(unittest.TestCase):
         self.assertIsNone(result['grants'])
         self.assertEqual(result['totals']['before'], EXPECTED_TOTALS)
 
-    def test_incomplete_private_input_does_not_create_insertions(self):
+    def test_incomplete_baseline_does_not_create_insertions(self):
         old = self.snapshot()
         old['NSF'] = []
         self.prepare(old)
@@ -225,21 +196,20 @@ class GrantDiffTests(unittest.TestCase):
         self.assertIsNone(result['grants'])
 
     def test_unchanged_release_has_known_zero_counts(self):
-        _, details = self.prepare(self.snapshot(), side='baseline')
+        self.prepare(self.snapshot(), side='baseline')
         result = json.loads(self.manifest_path.read_bytes())['grant_diff']
         self.assertEqual(result['counts'], {'modifications': 0, 'insertions': 0, 'deletions': 0})
-        self.assertIsNone(result['grants'])
-        self.assertEqual(json.loads(details.read_bytes())['grants'], [])
+        self.assertEqual(result['grants'], [])
 
-    def test_offline_build_only_reports_candidate_totals(self):
-        files = diff.prepare(self.root / 'candidate', self.release, self.root, self.outputs('candidate'))
+    def test_offline_build_never_reads_the_public_baseline(self):
+        with patch.object(diff, 'load_baseline') as load:
+            diff.prepare(self.root / 'candidate', self.release, self.outputs('candidate'))
+        load.assert_not_called()
         result = json.loads(self.manifest_path.read_bytes())['grant_diff']
         self.assertEqual(result['totals']['after'], EXPECTED_TOTALS)
         self.assertEqual(result['status'], 'not_available')
-        self.assertNotIn('snapshot_sha256', result)
-        self.assertNotIn('details_sha256', result)
-        self.assertFalse(files)
-        self.assertFalse(list(self.root.glob('grant-*.json')))
+        self.assertEqual(result['reason'], 'public_baseline_unavailable')
+        self.assertTrue((self.release / 'tables/grant_review.json').is_file())
 
     def test_future_restoration_is_not_counted_at_earlier_cutoff(self):
         old = self.snapshot('baseline', '2026-10-10', '2026-10-09')
@@ -254,7 +224,8 @@ class GrantDiffTests(unittest.TestCase):
     def test_missing_candidate_data_does_not_become_zero(self):
         (self.root / 'candidate' / diff.FIELDS[0].filename).unlink()
         (self.release / 'downloads' / 'terminations_org.csv').unlink()
-        self.assertFalse(self.prepare(self.snapshot()))
+        self.prepare(self.snapshot())
+        self.assertFalse((self.release / 'tables/grant_review.json').exists())
         result = json.loads(self.manifest_path.read_bytes())['grant_diff']
         self.assertEqual(result['reason'], 'candidate_snapshot_unavailable')
         self.assertIsNone(result['counts'])
@@ -273,7 +244,8 @@ class GrantDiffTests(unittest.TestCase):
         path.write_text(path.read_text().splitlines()[0] + '\n')
         with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
             diff.snapshot(path.parent, self.cutoff, self.week, outputs)
-        self.assertFalse(self.prepare(self.snapshot()))
+        self.prepare(self.snapshot())
+        self.assertFalse((self.release / 'tables/grant_review.json').exists())
         self.assertIsNone(json.loads(self.manifest_path.read_bytes())['grant_diff']['counts'])
 
 

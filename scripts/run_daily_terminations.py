@@ -27,7 +27,6 @@ import termination_reviews as reviews
 ROOT = Path(__file__).resolve().parent.parent
 # The publisher's AWS CLI stand-in overlaps its puts in a per-run pool.
 PUBLISHER_AWS = Path(__file__).resolve().parent / 'publisher_aws'
-GRANT_STAGES = {'grant-review-v1.json': 'retain-grant-review', 'grant-diff-v1.json': 'retain-grant-diff'}
 PUBLICATION_NAMES = ('R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_ENDPOINT', 'R2_ACCOUNT_ID')
 
 
@@ -130,11 +129,10 @@ def execute(command, log, publish=False):
     pool_dir = None
     # Keep the publisher and its private receipt on the existing transport.
     # The selector runs against AWS CLI directly.
-    private_put = log.stem == 'retain-upload-record' or log.stem in GRANT_STAGES.values()
-    if publish and (log.stem == 'publish' or private_put):
+    if publish and log.stem in ('publish', 'retain-upload-record'):
         env['PATH'] = str(PUBLISHER_AWS) + os.pathsep + env.get('PATH', '')
-    if publish and private_put:
-        # Private puts call the S3 shim directly, which reads AWS_* names. The
+    if publish and log.stem == 'retain-upload-record':
+        # The receipt calls the S3 shim directly, which reads AWS_* names. The
         # publisher maps R2_* itself; no other child receives these names.
         _, access, secret, _ = publication_settings()
         env.update(AWS_ACCESS_KEY_ID=access, AWS_SECRET_ACCESS_KEY=secret)
@@ -245,21 +243,9 @@ def run(args, executor=execute):
             raise RuntimeError('Scientific run did not pass enforced validation')
         step('build', [args.release_python, scimap / 'scripts/build_termination_release.py', '--analysis-dir', analysis,
              '--release-id', release_id, '--output', release])
-        private_files = grant_diff.prepare(analysis, release, work, scientific.get('outputs', {}), online=args.publish)
+        grant_diff.prepare(analysis, release, scientific.get('outputs', {}), online=args.publish)
         manifest_bytes = (release / 'manifest.json').read_bytes()
         if args.publish:
-            _, _, _, endpoint = publication_settings()
-
-            def retain(name, key, path, body):
-                digest = md5(body, usedforsecurity=False).digest()
-                step(name, ['aws', 's3api', 'put-object', '--bucket', RECORDS_BUCKET,
-                     '--key', key, '--body', path, '--if-none-match', '*',
-                     '--content-md5', b64encode(digest).decode(),
-                     '--endpoint-url', endpoint, '--region', 'auto'], publish=True)
-
-            for path in private_files:
-                retain(GRANT_STAGES[path.name], grant_diff.review_key(release_id, path.name),
-                       path, path.read_bytes())
             upload_record = work / 'upload-record.json'
             # Flags match publish_termination_release.py at the pinned website
             # revision: positional release directory, --record, and R2_* in the
@@ -271,7 +257,11 @@ def run(args, executor=execute):
             record = json.loads(receipt)
             if record.get('status') != 'published' or record.get('release_id') != release_id:
                 raise RuntimeError('Publication not confirmed for the requested release; pointers preserved')
-            retain('retain-upload-record', receipt_key, upload_record, receipt)
+            _, _, _, endpoint = publication_settings()
+            step('retain-upload-record', ['aws', 's3api', 'put-object', '--bucket', RECORDS_BUCKET,
+                 '--key', receipt_key, '--body', upload_record, '--if-none-match', '*',
+                 '--content-md5', b64encode(md5(receipt, usedforsecurity=False).digest()).decode(),
+                 '--endpoint-url', endpoint, '--region', 'auto'], publish=True)
             if not args.historical:
                 step('latest', [args.release_python, scimap / 'scripts/select_termination_release.py', '--upload-record', upload_record,
                      '--pointer', 'latest-validated', '--apply', '--record', work / 'selection-record.json'], publish=True)
@@ -307,8 +297,7 @@ def run(args, executor=execute):
         if report['stages']:
             report['stages'][-1]['status'] = 'failed'
         # A publisher may have completed before a later pointer failure. Do not claim otherwise.
-        notice_stage = 'publish' if stage in GRANT_STAGES.values() else stage
-        if alerts.send(webhook, notifications.candidate_failed(notice_stage, release_id)):
+        if alerts.send(webhook, notifications.candidate_failed(stage, release_id)):
             mark_slack_reported()
         raise
     finally:

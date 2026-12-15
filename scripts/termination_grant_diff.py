@@ -7,22 +7,29 @@ import csv
 from hashlib import sha256
 import io
 import json
-import os
 import re
 from pathlib import Path
-import tempfile
 from http.client import HTTPException
 from urllib.request import ProxyHandler, Request, build_opener
 
 from compare_termination_rows import AGENCIES, Field, InputUnavailable, _parse_value, _render, read_rows
 from select_published_termination_release import (
-    MANIFEST_SHA256, PUBLIC_BASE, RECORDS_BUCKET, RefuseRedirects, aws_s3, upload_record_key,
+    MANIFEST_SHA256, PUBLIC_BASE, RefuseRedirects,
 )
 from termination_notifications import release_name
 
 SCHEMA_VERSION = 1
 # Match the live /grants default until VITE_TERMINATION_SELECTION_URL cuts over.
 PUBLIC_SELECTION = 'https://scienceimpacts.org/termination-selection.json'
+# The release that was live when grant_diff was introduced has no published snapshot.
+# Its review fields are committed here, pinned to that exact release and manifest.
+LEGACY_BASELINE = {
+    'release_id': '2026-10-23-s01-reviewed-20261118-guam-local',
+    'manifest_sha256': 'df3631b90a466bd1793d9b0cc3d9c71963ba806267b786abeb852092e4fcccd6',
+    'snapshot_sha256': 'a9da92b7ccb7a15b670d9885bd8f435e5b6087eacce9c63178af80b02e452ed7',
+}
+LEGACY_SNAPSHOT = Path(__file__).resolve().parent / 'baselines' / f"{LEGACY_BASELINE['release_id']}.json"
+SNAPSHOT_PATH = 'tables/grant_review.json'
 FIELDS = tuple(replace(spec, fields=spec.fields + (Field('org_name', 'text', 'institution'),))
                for spec in AGENCIES)
 ORG_DOWNLOADS = {'NIH': ('terminations_org.csv', ''), 'NSF': ('terminations_org_nsf.csv', ''),
@@ -32,7 +39,7 @@ INPUT_ERRORS = (OSError, ValueError, InputUnavailable, KeyError, TypeError, Attr
 
 
 def snapshot(analysis, as_of, reporting_week, outputs):
-    """Keep only grant review fields; never persist or publish the raw CSVs here."""
+    """Keep only the allowlisted review fields; the raw CSV columns are never published."""
     cutoff = min(date.fromisoformat(as_of), date.fromisoformat(reporting_week) + timedelta(days=6))
     result = {}
     for spec in FIELDS:
@@ -181,10 +188,6 @@ def org_totals(manifest, read):
     return results if any(value is not None for value in results.values()) else None
 
 
-def review_key(release_id, filename):
-    return upload_record_key(release_id).rsplit('/', 1)[0] + '/' + filename
-
-
 def fetch(url):
     request = Request(url, headers={'Cache-Control': 'no-cache', 'Accept': '*/*',
                                     'User-Agent': 'scimap-release-selector'})
@@ -195,13 +198,6 @@ def fetch(url):
         if len(body) > limit:
             raise ValueError('Release file exceeds the review read limit')
         return body
-
-
-def read_private(release_id):
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / 'grant-review-v1.json'
-        aws_s3('get-object', RECORDS_BUCKET, '--key', review_key(release_id, path.name), path)
-        return path.read_bytes()
 
 
 def live_selection(get=fetch):
@@ -218,7 +214,7 @@ def live_selection(get=fetch):
     return release_id, digest
 
 
-def load_baseline(get=fetch, private=read_private):
+def load_baseline(get=fetch):
     """Pin the public selection once, and verify both its manifest and artifacts."""
     release_id, digest = live_selection(get)
     base = f'{PUBLIC_BASE}/releases/{release_id}'
@@ -229,19 +225,25 @@ def load_baseline(get=fetch, private=read_private):
     records = None
     try:
         if 'grant_diff' in manifest:
-            projection = manifest['grant_diff']
-        else:
-            projection = json.loads(os.environ.get('SCIMAP_LEGACY_GRANT_PIN', '{}'))
-            if projection.get('manifest_sha256') != digest:
-                raise ValueError('Legacy snapshot does not match the selected manifest')
-        expected = projection.get('snapshot_sha256')
-        if (projection.get('schema_version') == SCHEMA_VERSION
-                and projection.get('candidate_release_id') == release_id
-                and isinstance(expected, str) and MANIFEST_SHA256.fullmatch(expected)):
-            records = json.loads(verified(private(release_id), expected))
-    except (*INPUT_ERRORS, RuntimeError):
+            if manifest['grant_diff']['schema_version'] == SCHEMA_VERSION:
+                records = json.loads(verified(get(f'{base}/{SNAPSHOT_PATH}'), snapshot_digest(manifest)))
+        elif (release_id, digest) == (LEGACY_BASELINE['release_id'], LEGACY_BASELINE['manifest_sha256']):
+            records = json.loads(verified(LEGACY_SNAPSHOT.read_bytes(), LEGACY_BASELINE['snapshot_sha256']))
+    except INPUT_ERRORS:
         pass
     return release_id, digest, totals, records
+
+
+def snapshot_digest(manifest):
+    entry = manifest['artifacts']['tables']['grant_review']
+    if entry['path'] != SNAPSHOT_PATH or not MANIFEST_SHA256.fullmatch(entry['sha256']):
+        raise ValueError('Invalid grant review snapshot entry')
+    return entry['sha256']
+
+
+def count_categories(grants):
+    return {category + 's': sum(row['category'] == category for row in grants)
+            for category in ('modification', 'insertion', 'deletion')}
 
 
 def require_comparison(manifest):
@@ -250,14 +252,14 @@ def require_comparison(manifest):
     if (manifest['schema_version'] != 1 or result['schema_version'] != SCHEMA_VERSION
             or result['candidate_release_id'] != manifest['release_id']
             or not release_name(baseline) or len(baseline) > 128 or baseline == manifest['release_id']
-            or result['status'] != 'compared' or result['reason'] is not None or result['grants'] is not None
-            or not all(MANIFEST_SHA256.fullmatch(result[key]) for key in
-                       ('baseline_manifest_sha256', 'snapshot_sha256', 'details_sha256'))):
+            or result['status'] != 'compared' or result['reason'] is not None or not isinstance(result['grants'], list)
+            or not MANIFEST_SHA256.fullmatch(result['baseline_manifest_sha256'])):
         raise ValueError('Incomplete grant comparison')
-    counts = result['counts']
-    for category in ('modifications', 'insertions', 'deletions'):
-        if type(counts[category]) is not int or counts[category] < 0:
-            raise ValueError('Invalid grant change counts')
+    snapshot_digest(manifest)
+    identities = {(row['agency'], row['grant_id']) for row in result['grants']}
+    if (len(identities) != len(result['grants']) or result['counts'] != count_categories(result['grants'])
+            or sum(result['counts'].values()) != len(result['grants'])):
+        raise ValueError('Invalid grant change counts')
     for side in ('before', 'after'):
         for agency in ORG_DOWNLOADS:
             for model in ('current', 'cumulative'):
@@ -268,53 +270,44 @@ def require_comparison(manifest):
     return result
 
 
-def prepare(analysis: Path, release: Path, work: Path, outputs, *, online=False):
+def prepare(analysis: Path, release: Path, outputs, *, online=False):
     """Augment the built manifest before the existing publisher hashes it."""
     path = release / 'manifest.json'
     manifest = json.loads(path.read_text())
     candidate = None
-    private_files = []
-
-    def retain(filename, data):
-        body = json.dumps(data, separators=(',', ':'), ensure_ascii=False).encode()
-        private_path = work / filename
-        fd = os.open(private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'wb') as handle:
-            handle.write(body)
-        private_files.append(private_path)
-        return sha256(body).hexdigest()
-
     old_id, old_digest, before_totals, before = None, None, None, None
     if online:
         try:
             old_id, old_digest, before_totals, before = load_baseline()
         except INPUT_ERRORS:
             pass
-        try:
-            candidate = snapshot(analysis, manifest['as_of'], manifest['reporting_week'], outputs)
-        except INPUT_ERRORS:
-            pass
+    try:
+        candidate = snapshot(analysis, manifest['as_of'], manifest['reporting_week'], outputs)
+    except INPUT_ERRORS:
+        pass
     result = {
         'schema_version': SCHEMA_VERSION, 'baseline_release_id': old_id,
         'baseline_manifest_sha256': old_digest,
         'candidate_release_id': manifest['release_id'], 'status': 'not_available',
-        'reason': ('candidate_snapshot_unavailable' if online and candidate is None else
+        'reason': ('candidate_snapshot_unavailable' if candidate is None else
                    'baseline_snapshot_unavailable' if old_id else 'public_baseline_unavailable'),
         'totals': {'before': before_totals, 'after': org_totals(manifest, lambda p: (release / p).read_bytes())},
         'counts': None, 'grants': None,
     }
     if candidate is not None:
-        result['snapshot_sha256'] = retain('grant-review-v1.json', candidate)
+        # The pinned publisher uploads and verifies every declared table; the next run compares against this one.
+        body = json.dumps(candidate, separators=(',', ':'), ensure_ascii=False).encode()
+        target = release / SNAPSHOT_PATH
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(body)
+        manifest['artifacts']['tables']['grant_review'] = {
+            'path': SNAPSHOT_PATH, 'bytes': len(body), 'sha256': sha256(body).hexdigest()}
     if before is not None and candidate is not None:
         try:
             grants = list(changes(before, candidate))
         except INPUT_ERRORS:
             result['reason'] = 'baseline_snapshot_unavailable'
         else:
-            counts = {category + 's': sum(row['category'] == category for row in grants)
-                      for category in ('modification', 'insertion', 'deletion')}
-            result.update(status='compared', reason=None, counts=counts)
-            result['details_sha256'] = retain('grant-diff-v1.json', dict(result, grants=grants))
+            result.update(status='compared', reason=None, counts=count_categories(grants), grants=grants)
     manifest['grant_diff'] = result
     path.write_text(json.dumps(manifest, separators=(',', ':'), ensure_ascii=False) + '\n')
-    return private_files

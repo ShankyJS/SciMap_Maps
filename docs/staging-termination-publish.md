@@ -28,24 +28,21 @@ for `scimap-candidates`; leave daily review cards off.
 
 ## Staging review handoff
 
-1. If needed, verify and provision the [legacy live selection](daily-termination-operations.md#legacy-live-selection)
-   before building. Use the [historical upload](daily-terminations-runbook.md#staging-release-only)
+1. Use the [historical upload](daily-terminations-runbook.md#staging-release-only)
    for the validated immutable candidate. This is the normal candidate publisher,
    not a staging credential grant. The comparison is pinned to the exact live
    website selection at build time, never the staging pointer. Verify the
    private receipt and unchanged shared pointers. Provision only the authorized
-   receipt in staging as above; do not transfer grant data or credentials.
+   receipt in staging as above; do not transfer credentials.
 2. Before enabling cards, confirm `terminations-staging.scimap.pages.dev` serves
    both `/grants?release=<id>` and `/review/<id>` for the exact release, is on
    the staging Worker's `ALLOWED_PREVIEW_HOSTS`, and the Worker routes only to
    staging Slack. In `scimap-staging-publish` set the dedicated environment
    secret `SCIMAP_STAGING_REVIEW_API_TOKEN` and variable
    `SCIMAP_STAGING_REVIEW_CARDS_ENABLED=true` only after authorization.
-3. Complete the [private reviewer export](daily-termination-operations.md#private-reviewer-export)
-   outside staging. Confirm the paired website renders the verified local file
-   without transmitting it; stop if import is unavailable. Dispatch **Staging
-   termination review** on upstream `main` with `release_id`. The sender checks
-   the staging receipt, public manifest, comparison totals, counts and current
+3. Confirm `/review/<id>` shows the [grant comparison](daily-termination-operations.md#grant-comparison-for-release-review-s01-57-t06-t08-t10)
+   from the public manifest. Dispatch **Staging termination review** on
+   upstream `main` with `release_id`. The sender checks the staging receipt, public manifest, comparison totals, counts and current
    live selection ID and manifest hash before posting to the staging Worker.
    Rebuild if the live baseline moved. Check the card and both previews.
    This action neither selects a release nor grants approval. The selector's

@@ -53,8 +53,8 @@ The daily publisher reads `https://scienceimpacts.org/termination-selection.json
 once before publication, matching the live `/grants` site. It verifies the
 selected manifest and its organization downloads by SHA-256. Neither the
 separate `website-release.json` rollback/test marker nor `latest-validated`
-is a fallback. A local build does not fetch the public pointer or access private
-storage, create a review snapshot, or advertise private file hashes.
+is a fallback. A local build does not fetch the public pointer, so it reports
+candidate totals only.
 
 **At website cutover:** update `PUBLIC_SELECTION` in `scripts/termination_grant_diff.py`
 and its selection test together with production `VITE_TERMINATION_SELECTION_URL`.
@@ -67,7 +67,7 @@ next candidate. An existing comparison always names its original baseline.
   scientific counts, including the existing NIH subaward rules, not a sum of
   changed awards. Dollars are USD decimal strings. An unavailable side or
   agency is `null`, distinct from a verified zero.
-- Public `counts` and private `grants` count each `(agency, grant_id)` once. NIH records match
+- `counts` and `grants` include each changed `(agency, grant_id)` once. NIH records match
   `(grant_id, subgrant_id)`; NSF events match `(grant_id, date_status)`. A
   restoration that adds an NSF event or changes a NIH date modifies the grant;
   it does not insert a second grant. Insertions/deletions describe membership
@@ -76,46 +76,29 @@ next candidate. An existing comparison always names its original baseline.
   Source status labels are separate from Current and Cumulative membership
   at the release cutoff. Current is a subset of Cumulative.
 - `status: not_available` has a reason code and null `counts` and `grants`.
-  This includes a legacy selected release without its exact private grant
-  snapshot. Verified totals can still be shown independently. A complete
-  comparison with no changes has zero counts and an empty private grant list.
-  Public `grants` is always null, including when `status` is `compared`.
+  This includes a selected release without a verified grant snapshot. Verified
+  totals can still be shown independently. A complete comparison with no
+  changes has zero counts and an empty `grants` list.
 
-On a publish run, only the allowlisted review fields are retained before
-publication at `scimap-private-inputs/records/releases/<release-id>/grant-review-v1.json`,
-using the same authority as the private upload receipt and a create-only write.
-The manifest binds that input by SHA-256. A completed comparison also retains
-`grant-diff-v1.json` alongside it, with the same summary plus the `grants` list.
-Never copy these files to staging, public artifacts, or Slack.
+The comparison is public, like the rest of the release. Each release also
+publishes its own review fields at `tables/grant_review.json`, declared in the
+manifest as `artifacts.tables.grant_review`, so the existing publisher uploads
+and verifies it. The next run uses the selected release's copy as its baseline
+after checking its SHA-256. It holds only the fields listed in `FIELDS` in
+`scripts/termination_grant_diff.py`. Never add raw source columns, run
+diagnostics or the private county input.
 
-### Legacy live selection
+### First comparison
 
-Only when the selected manifest predates `grant_diff`, an authorized custodian
-can provision `grant-review-v1.json` at the same private create-only key above.
-Use `termination_grant_diff.snapshot` with the original enforced run's cleaned
-outputs, its `run-report.json` outputs hashes and the selected manifest's `as_of`
-and `reporting_week`. Independently verify that run against the original release
-and receipt, and hash the exact serialized snapshot bytes before upload. In the
-protected `scimap-candidates` environment set `SCIMAP_LEGACY_GRANT_PIN` to
-`{"schema_version":1,"candidate_release_id":"<live-id>","manifest_sha256":"<live-manifest-sha256>","snapshot_sha256":"<private-file-sha256>"}`.
-Remove the pin after cutover. Missing originals or mismatched hashes mean no
-comparison; defer rehearsal rather than regenerating from today's inputs.
-
-### Private reviewer export
-
-With existing authorized read-only records credentials (`R2_RECEIPTS_ACCESS_KEY_ID`,
-`R2_RECEIPTS_SECRET_ACCESS_KEY`, production `R2_ENDPOINT`) on a private machine,
-run `python3 scripts/export_grant_review.py <id> /private/path/review.json`.
-It checks the published receipt, manifest, complete totals, details digest and
-category counts, creates a new owner-only file and prints only its SHA-256.
-The paired website must support local file import at `/review/<id>` before
-rehearsal. Verify raw bytes against `grant_diff.details_sha256` before parsing;
-require matching candidate ID, baseline ID and `baseline_manifest_sha256`,
-version, totals and counts. The file is the manifest comparison without
-`details_sha256`, with `grants` populated. Render in memory only; never upload,
-log, cache or include rows in analytics. Anonymous visitors see aggregates only. See the
-[staging review handoff](staging-termination-publish.md#staging-review-handoff)
-for rehearsal without advancing either shared pointer.
+The release selected when this was added,
+`2026-10-23-s01-reviewed-20261118-guam-local`, is immutable and has no grant
+snapshot. Its review fields are committed in `scripts/baselines/` and pinned in
+`LEGACY_BASELINE` to that release ID, its manifest SHA-256 and the file's own
+SHA-256. They come from a rerun of the original code and inputs whose cleaned
+NIH and NSF files match the hashes in that release's scientific report. Any
+other release without a snapshot gives totals but no grant comparison. Remove
+the file and the pin once a release with a snapshot is live and rollback to the
+October release is no longer needed.
 
 ## Workflow setup and enablement
 
