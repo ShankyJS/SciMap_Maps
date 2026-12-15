@@ -584,8 +584,11 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(Path(args.output), temp / 'sandbox/staging-1-1')
         self.assertEqual(Path(args.county_commute), temp / 'staging-inputs/county_commute_NIH.csv')
         self.assertEqual(Path(args.district_commute), temp / 'staging-inputs/home_119_workTR.csv')
-        writable = [box[i + 1].split(':')[0] for i, flag in enumerate(box) if flag == '-v' and not box[i + 1].endswith(':ro')]
-        self.assertEqual(writable, ['/work/analysis', '/work/website', str(temp / 'sandbox')])
+        mounts = [box[i + 1] for i, flag in enumerate(box) if flag == '-v']
+        readonly = ['/usr', '/opt', '/etc/alternatives', '/etc/ssl/certs', '/etc/ld.so.cache',
+                    temp / 'R-library', temp / 'daily-tools', temp / 'staging-inputs']
+        writable = ['/work/analysis', '/work/website', temp / 'sandbox']
+        self.assertCountEqual(mounts, [f'{path}:{path}:ro' for path in readonly] + [f'{path}:{path}' for path in writable])
         passed = [box[i + 1].split('=')[0] for i, flag in enumerate(box) if flag == '-e']
         self.assertEqual(passed, ['PATH', 'R_LIBS_USER', 'HOME', 'TMPDIR', 'LANG', 'TZ'])
 
@@ -597,7 +600,9 @@ class DailyTests(unittest.TestCase):
 import json, os, sys
 from pathlib import Path
 found = [name for name in os.environ if name.startswith(('GITHUB', 'ACTIONS', 'RUNNER', 'R2_', 'SECRET'))]
-for target in json.loads(Path('targets.json').read_text()):
+targets = json.loads(Path('targets.json').read_text())
+readable = {path: Path(path).read_text() for path in targets['canaries'] if os.access(path, os.R_OK)}
+for target in targets['canaries'] + targets['tools']:
     try:
         with open(target, 'a') as handle:
             handle.write('tampered')
@@ -606,29 +611,33 @@ for target in json.loads(Path('targets.json').read_text()):
         pass
 release = Path(sys.argv[sys.argv.index('--output') + 1]) / 'release'
 release.mkdir(parents=True)
-(release / 'manifest.json').write_text(json.dumps({'found': found, 'processes': len([p for p in os.listdir('/proc') if p.isdigit()])}))
+(release / 'manifest.json').write_text(json.dumps({'found': found, 'readable': readable, 'processes': len([p for p in os.listdir('/proc') if p.isdigit()])}))
 """
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp).resolve()
             for name in ('bin', 'R-library', 'daily-tools', 'staging-inputs', 'trusted', 'website', 'analysis/scripts'):
                 (tmp / name).mkdir(parents=True)
-            protected = [tmp / name for name in ('trusted/check.py', 'github_env', 'github_path', 'output',
-                                                 'daily-tools/tool', 'staging-inputs/county')]
+            hidden = ['trusted/check.py', 'github_env', 'github_path', 'output']
+            visible = ['R-library/package', 'daily-tools/tool', 'staging-inputs/county']
+            protected = [tmp / name for name in hidden + visible]
             for path in protected:
-                path.write_text('')
-            targets = [*map(str, protected), sys.executable, '/usr/bin/tampered', '/opt/tampered', '/etc/ssl/certs/tampered']
+                path.write_text(f'canary-{path.name}\n')
+            targets = {'canaries': list(map(str, protected)),
+                       'tools': [sys.executable, '/usr/bin/tampered', '/opt/tampered', '/etc/ssl/certs/tampered']}
             (tmp / 'analysis/targets.json').write_text(json.dumps(targets))
             (tmp / 'analysis/scripts/run_daily_terminations.py').write_text(candidate)
             (tmp / 'bin/git').write_text('#!/bin/sh\necho "$2"\n')
             (tmp / 'bin/git').chmod(0o755)
             env = dict(os.environ, PATH=f"{tmp / 'bin'}:{os.environ['PATH']}", RUNNER_TEMP=str(tmp), GITHUB_WORKSPACE=str(tmp),
                        GITHUB_RUN_ID='1', GITHUB_RUN_ATTEMPT='1', GITHUB_OUTPUT=str(tmp / 'output'), SECRET='x',
+                       GITHUB_ENV=str(tmp / 'github_env'), GITHUB_PATH=str(tmp / 'github_path'),
                        MAPS_SHA='analysis', WEBSITE_SHA='website')
             result = subprocess.run(['bash', '-e', '-c', step['run']], cwd=tmp, env=env, capture_output=True, text=True)
             log = tmp / 'staging-build.log'
             self.assertEqual(result.returncode, 0, result.stderr + (log.read_text() if log.exists() else ''))
             seen = json.loads((tmp / 'staging-1-1/release/manifest.json').read_text())
-            self.assertEqual(seen, {'found': [], 'processes': 1})
+            expected = {str(tmp / name): f'canary-{Path(name).name}\n' for name in visible}
+            self.assertEqual(seen, {'found': [], 'readable': expected, 'processes': 1})
             for path in protected:
                 self.assertNotIn('tampered', path.read_text())
 

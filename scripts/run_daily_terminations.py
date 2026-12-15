@@ -433,17 +433,12 @@ def staging_handoff(env, inputs):
         (root / path).rename(destination)
 
 
-def staging_put(flags):
-    sys.path.insert(0, str(PUBLISHER_AWS))
-    from r2_s3api import put_object
-    put_object(flags, set(), [])
-
-
-def staging_publish(env, inputs, fetch, put=staging_put):
+def staging_publish(env, inputs, fetch):
     """Upload the checked release under releases/ in the staging bucket, manifest last."""
     import verify_staging_candidate as gate
     from concurrent.futures import ThreadPoolExecutor
     from hashlib import sha256
+    from publisher_aws.r2_s3api import put_object
     from select_published_termination_release import TARGETS, r2_settings
 
     approved_revisions(env, inputs)
@@ -458,9 +453,9 @@ def staging_publish(env, inputs, fetch, put=staging_put):
 
     def upload(name):
         body = (root / name).read_bytes()
-        put({'--bucket': target.bucket, '--key': f'releases/{run}/{name}', '--body': str(root / name),
-             '--content-md5': b64encode(md5(body, usedforsecurity=False).digest()).decode(),
-             '--if-none-match': '*', '--endpoint-url': endpoint, '--region': 'auto'})
+        put_object({'--bucket': target.bucket, '--key': f'releases/{run}/{name}', '--body': str(root / name),
+                    '--content-md5': b64encode(md5(body, usedforsecurity=False).digest()).decode(),
+                    '--if-none-match': '*', '--endpoint-url': endpoint, '--region': 'auto'}, set(), [])
 
     def read_back(name):
         gate.checked(fetch(f'{gate.STAGING_RELEASES}/{run}/{name}?verify={uuid.uuid4().hex}'),

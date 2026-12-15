@@ -6,6 +6,7 @@ import time
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
+from compare_termination_rows import AGENCIES
 from select_published_termination_release import PUBLIC_BASE, RefuseRedirects, STAGING_PUBLIC_BASE, TARGETS
 from termination_notifications import release_name
 from termination_reviews import staging_links
@@ -26,11 +27,29 @@ DATE = r'\d{4}-\d{2}-\d{2}'
 NAME = '[A-Za-z0-9][A-Za-z0-9_.-]*'
 CHECK = r'[a-z][a-z0-9_]*(:[a-z0-9][a-z0-9_.-]*\.csv)?'
 FILE = {'bytes': int, 'sha256': SHA}
+MANIFEST_KEYS = set('approval_candidate artifacts as_of code created_at grant_diff institution_points limitations '
+                    'metrics release_id release_validation reporting_week schema_version sources status validation'.split())
+AGENCY = {spec.agency: spec for spec in AGENCIES}
+FIELDS = {spec.agency: {field.name for field in spec.fields} | {'org_name'} for spec in AGENCIES}
+TOTAL = {'grants': int, 'dollars': r'-?[0-9]+\.[0-9]{2}'}
+TOTALS = {agency: {'current': TOTAL, 'cumulative': TOTAL} for agency in (*AGENCY, 'combined')}
+
+
+def nullable_text(value):
+    return value is None or isinstance(value, str)
+
+
+def money(value):
+    return value is None or matches(value, r'-?[0-9]+(?:\.[0-9]+)?')
+
+
+IMPACT = {'institutions': [lambda value: isinstance(value, str)], 'current': bool, 'cumulative': bool,
+          'current_dollars': money, 'cumulative_dollars': money}
 PUBLIC_RUN = {
     'schema_version': int, 'report_sha256': SHA, 'status': 'passed', 'as_of': DATE,
     'code': {'revision': '[0-9a-f]{40}', 'dirty': bool},
-    'validation': {'mode': 'enforce', 'status': 'passed', 'errors': [CHECK], 'warnings': [CHECK],
-                   'checks': [{'name': CHECK, 'status': 'passed|info|warning|error', 'problem_count': int}]},
+    'validation': {'mode': 'enforce', 'status': 'passed', 'errors': lambda errors: errors == [], 'warnings': [CHECK],
+                   'checks': [{'name': CHECK, 'status': 'passed|info|warning', 'problem_count': int}]},
     'outputs': (NAME, FILE),
     'sources': {'snapshot_files': ('source-snapshot/' + NAME, FILE), 'freshness': (NAME, (
         'latest_event_on_or_before_as_of|events_after_as_of|rows|required_data_changed',
@@ -132,7 +151,7 @@ def verify(env, inputs, fetch=get):
     manifest, raw = release(candidate, fetch)
     diff = manifest['grant_diff']
     checked(json.dumps(diff, sort_keys=True, separators=(',', ':'), allow_nan=False).encode(), receipt['diff_sha256'])
-    require(diff['baseline_release_id'] == before)
+    require(diff['baseline_release_id'] == before and diff['baseline_manifest_sha256'] == baseline['manifest_sha256'])
     comparison(manifest, lambda path: fetch(f'{STAGING_RELEASES}/{after}/{path}'))
     check_code(manifest, inputs)
     links = staging_links(receipt['deployment'], after)
@@ -145,36 +164,81 @@ def verify(env, inputs, fetch=get):
 
 
 def check_release(manifest, release_id, read, *, baseline=False):
+    if not baseline:
+        require(manifest.keys() == MANIFEST_KEYS)
     require(manifest['release_id'] == release_id and manifest['approval_candidate'] is True
             and manifest['validation']['status'] == manifest['release_validation']['status'] == 'passed')
     run = manifest['artifacts']['inputs']['scientific_run']
     require(run['path'] == 'inputs/scientific-run.json'
             or (baseline and run['path'] == 'inputs/scientific-run-report.json'))
     report = parse(checked(read(run['path']), run['sha256']))
-    require(run['path'] != 'inputs/scientific-run.json' or matches(report, PUBLIC_RUN))
+    if run['path'] == 'inputs/scientific-run.json':
+        require(matches(report, PUBLIC_RUN) and report['as_of'] == manifest['as_of'])
+        require(all(spec.filename in report['outputs'] for spec in AGENCIES))
     require(report['status'] == 'passed' and report['code'] == manifest['code']['SciMap_Maps'])
     return report
+
+
+def component_ok(spec, component):
+    if spec.allowed_kinds is None:
+        return nullable_text(component)
+    return isinstance(component, str) and component in spec.allowed_kinds
+
+
+def check_snapshot(snapshot):
+    require(isinstance(snapshot, dict) and snapshot.keys() == AGENCY.keys())
+    for agency, rows in snapshot.items():
+        require(isinstance(rows, list) and rows)
+        seen = set()
+        for row in rows:
+            require(isinstance(row, list) and len(row) == 3)
+            grant, component, values = row
+            require(isinstance(grant, str) and grant.strip() and component_ok(AGENCY[agency], component)
+                    and (grant, component) not in seen)
+            seen.add((grant, component))
+            require(isinstance(values, dict) and values.keys() == FIELDS[agency]
+                    and all(nullable_text(value) for value in values.values()))
+        if agency == 'NSF':
+            require(all((grant, 'termination_date') in seen for grant, _ in seen))
+
+
+def check_records(agency, records):
+    spec = AGENCY[agency]
+    identity = spec.key[1]
+    require(isinstance(records, list) and records)
+    for record in records:
+        require(isinstance(record, dict) and record.keys() == {'identity', 'changes'}
+                and isinstance(record['identity'], dict) and record['identity'].keys() == {identity}
+                and component_ok(spec, record['identity'][identity]))
+        require(isinstance(record['changes'], list) and record['changes'])
+        for change in record['changes']:
+            require(isinstance(change, dict) and change.keys() == {'field', 'before', 'after', 'delta'}
+                    and isinstance(change['field'], str) and change['field'] in FIELDS[agency]
+                    and all(nullable_text(change[key]) for key in ('before', 'after', 'delta')))
 
 
 def comparison(manifest, read):
     """Require the public grant comparison: its pinned row file must agree with the manifest."""
     diff = manifest['grant_diff']
-    require(diff['schema_version'] == 1 and diff['status'] == 'compared' and 'grants' not in diff
+    require(diff.keys() == {'schema_version', 'baseline_release_id', 'baseline_manifest_sha256', 'candidate_release_id',
+                            'status', 'reason', 'counts', 'totals'}
+            and type(diff['schema_version']) is int and diff['schema_version'] == 1
+            and diff['status'] == 'compared' and diff['reason'] is None and matches(diff['baseline_manifest_sha256'], SHA)
+            and matches(diff['totals'], {'before': TOTALS, 'after': TOTALS})
             and release_name(diff['baseline_release_id'])
             and diff['baseline_release_id'] != diff['candidate_release_id'] == manifest['release_id'])
     files = {}
     for name in ('grant_changes', 'grant_review'):
         entry = manifest['artifacts']['tables'][name]
-        require(entry['path'] == f'tables/{name}.json')
+        require(matches(entry, {'path': re.escape(f'tables/{name}.json'), **FILE}))
         files[name] = checked(read(entry['path']), entry['sha256'])
         require(len(files[name]) == entry['bytes'])
+    check_snapshot(parse(files['grant_review']))
     for side in ('before', 'after'):
         for scope in ('current', 'cumulative'):
             totals = {}
             for agency in ('NIH', 'NSF', 'combined'):
                 total = diff['totals'][side][agency][scope]
-                require(type(total['grants']) is int and total['grants'] >= 0
-                        and re.fullmatch(r'-?[0-9]+\.[0-9]{2}', total['dollars']))
                 totals[agency] = total['grants'], int(total['dollars'].replace('.', ''))
             (nih, nih_cents), (nsf, nsf_cents), (grants, cents) = totals.values()
             # Each dollar total is rounded separately, so the sum may be one cent off.
@@ -184,14 +248,16 @@ def comparison(manifest, read):
     counts = {'insertions': 0, 'deletions': 0, 'modifications': 0}
     seen = set()
     for row in rows:
+        require(isinstance(row, dict) and row.keys() == {'agency', 'grant_id', 'category', 'before', 'after', 'records'})
         key = row['agency'], row['grant_id']
         require(key[0] in ('NIH', 'NSF') and isinstance(key[1], str) and key[1].strip() and key not in seen)
         seen.add(key)
+        check_records(key[0], row['records'])
         category = row['category']
         require(category + 's' in counts)
         counts[category + 's'] += 1
         for side, absent in (('before', 'insertion'), ('after', 'deletion')):
-            require(row[side] is None if category == absent else isinstance(row[side], dict) and row[side])
+            require(row[side] is None if category == absent else matches(row[side], IMPACT))
         # A title or date edit changes the records but not the impact summary in before/after.
         require(category != 'modification' or row['before'] != row['after'] or any(
             change['before'] != change['after'] for record in row['records'] for change in record['changes']))
