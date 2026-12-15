@@ -18,7 +18,8 @@ RELEASE_ID = '2026-10-26-daily-20261026T131500Z-1234abcd'
 class DailyTests(unittest.TestCase):
     def exercise(self, fail=None, publish=True, historical=False, *, reference_match=False,
                  data_warning=False, coverage_warning=True, summary_release=RELEASE_ID,
-                 review_config=None, review_response=201, alert_delivered=True, grant_snapshot=False):
+                 review_config=None, review_response=201, alert_delivered=True, grant_snapshot=False,
+                 compare_live=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -26,10 +27,13 @@ class DailyTests(unittest.TestCase):
         website.mkdir(parents=True)
         for name in ('build_termination_release.py', 'publish_termination_release.py', 'select_termination_release.py'):
             (website / name).touch()
-        args = argparse.Namespace(as_of='2026-10-26', scimap=website.parent, output=root / 'run',
-            notify=True, release_id=RELEASE_ID, source_snapshot=None, source_baseline=root,
-            county_commute=root / 'county', district_commute=root / 'district', reference_output=root,
-            release_python='python', publish=publish, historical=historical)
+        flags = [flag for flag, enabled in (('--publish', publish), ('--historical', historical),
+                                            ('--compare-live', compare_live)) if enabled]
+        args = daily.parse_args(['--as-of', '2026-10-26', '--scimap', str(website.parent),
+            '--output', str(root / 'run'), '--notify', '--release-id', RELEASE_ID,
+            '--source-baseline', str(root), '--county-commute', str(root / 'county'),
+            '--district-commute', str(root / 'district'), '--reference-output', str(root),
+            '--release-python', 'python', *flags])
         calls = []
         commands = []
 
@@ -123,7 +127,7 @@ class DailyTests(unittest.TestCase):
                     daily.run(args, executor)
             else:
                 daily.run(args, executor)
-            if not publish:
+            if not publish and not compare_live:
                 baseline.assert_not_called()
             self.messages = [call.args[1] for call in send.call_args_list if call.args[1]]
             if fail:
@@ -135,7 +139,7 @@ class DailyTests(unittest.TestCase):
             self.manifest_sha = sha256((root / 'run/release/manifest.json').read_bytes()).hexdigest()
         return calls, commands, report
 
-    def test_account_only_historical_upload_compares_live_snapshot_without_selecting(self):
+    def use_public_snapshot(self):
         diff = daily.grant_diff
         old = json.dumps({spec.agency: [['old', 'termination_date' if spec.agency == 'NSF' else None,
                                         {field.name: None for field in spec.fields}]]
@@ -150,12 +154,26 @@ class DailyTests(unittest.TestCase):
         self.public_read = lambda request, timeout: io.BytesIO({
             'https://scienceimpacts.org/termination-selection.json': selection, f'{base}/manifest.json': manifest,
             f'{base}/tables/grant_review.json': old}[request.full_url])
+
+    def test_compare_live_builds_public_tables_without_publishing(self):
+        self.use_public_snapshot()
+        calls, commands, report = self.exercise(publish=False, compare_live=True, grant_snapshot=True)
+        self.assertEqual(calls, [('capture', False), ('science', False), ('build', False)])
+        self.assertFalse(report['publish'])
+        self.assertFalse(self.requests)
+        self.assertIn('test build finished', self.messages[-1])
+        self.assert_grant_tables(Path(dict(commands)['build'][-1]))
+
+    def test_account_only_historical_upload_compares_live_snapshot_without_selecting(self):
+        self.use_public_snapshot()
         calls, commands, _ = self.exercise(historical=True, grant_snapshot=True,
                                            review_config={'R2_ENDPOINT': '', 'R2_ACCOUNT_ID': 'abc123'})
         self.assertNotIn(('latest', True), calls)
         self.assertFalse(self.requests)
         self.assertIn('https://abc123.r2.cloudflarestorage.com', dict(commands)['retain-upload-record'])
-        release = Path(dict(commands)['publish'][2])
+        self.assert_grant_tables(Path(dict(commands)['publish'][2]))
+
+    def assert_grant_tables(self, release):
         manifest = json.loads((release / 'manifest.json').read_bytes())
         public = manifest['grant_diff']
         self.assertEqual(public['counts'], {'insertions': 2, 'deletions': 2, 'modifications': 0})
@@ -174,7 +192,7 @@ class DailyTests(unittest.TestCase):
         args = argparse.Namespace(as_of='2026-10-26', scimap=website.parent, output=root / 'run',
             notify=True, release_id='test', source_snapshot=None, source_baseline=root,
             county_commute=root / 'county', district_commute=root / 'district', reference_output=root,
-            release_python='python', publish=publish, historical=False)
+            release_python='python', publish=publish, historical=False, compare_live=False)
         with patch.dict(daily.os.environ, publish_env), patch.object(daily.alerts, 'webhook_from_env', return_value='test'), patch.object(daily.alerts, 'send') as send:
             with self.assertRaises(RuntimeError):
                 daily.run(args, executor)
@@ -247,7 +265,10 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(self.messages, [])
 
     def test_local_default_never_publishes(self):
-        calls, _, _ = self.exercise(publish=False)
+        calls, commands, _ = self.exercise(publish=False, grant_snapshot=True)
+        tables = Path(dict(commands)['build'][-1]) / 'tables'
+        for name in ('grant_changes.json', 'grant_review.json'):
+            self.assertFalse((tables / name).exists())
         self.assertEqual(calls[-1][0], 'build')
         self.assertIn('test build finished', self.messages[-1])
         self.assertNotIn('/review/', '\n'.join(self.messages))

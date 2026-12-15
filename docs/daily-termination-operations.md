@@ -55,8 +55,10 @@ selected manifest and its organization downloads by SHA-256. Neither the
 separate `website-release.json` rollback/test marker nor `latest-validated`
 is a fallback. Brief network failures are retried. If a part of the comparison
 is still unavailable, the private run log names the part and the exception type.
-A local build does not fetch the public pointer, so it reports candidate totals
-only and writes neither grant table.
+By default a local build reports candidate totals only and writes neither grant
+table. Pass `--compare-live` to read the public selection and build the same
+grant tables as `--publish` without credentials, uploads or pointer changes.
+`--publish` implies the comparison. Notification settings are unchanged.
 
 **At website cutover:** update `PUBLIC_SELECTION` in `scripts/termination_grant_diff.py`
 and its selection test together with production `VITE_TERMINATION_SELECTION_URL`.

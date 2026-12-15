@@ -246,7 +246,7 @@ def run(args, executor=execute):
             raise RuntimeError('Scientific run did not pass enforced validation')
         step('build', [args.release_python, scimap / 'scripts/build_termination_release.py', '--analysis-dir', analysis,
              '--release-id', release_id, '--output', release])
-        grant_diff.prepare(analysis, release, scientific.get('outputs', {}), online=args.publish)
+        grant_diff.prepare(analysis, release, scientific.get('outputs', {}), online=args.publish or args.compare_live)
         manifest_bytes = (release / 'manifest.json').read_bytes()
         if args.publish:
             upload_record = work / 'upload-record.json'
@@ -317,6 +317,8 @@ def parse_args(argv=None):
     p.add_argument('--source-snapshot', help='Saved inputs; skip live capture')
     p.add_argument('--release-id')
     p.add_argument('--release-python', default=sys.executable)
+    p.add_argument('--compare-live', action='store_true',
+                   help='Compare against the public selection without publishing (implied by --publish)')
     p.add_argument('--publish', action='store_true')
     p.add_argument('--historical', action='store_true', help='Never advance latest-validated')
     p.add_argument('--notify', action='store_true')
