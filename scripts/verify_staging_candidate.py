@@ -1,0 +1,123 @@
+"""Read-only check of an independently approved staging review receipt."""
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+from urllib.request import ProxyHandler, Request, build_opener
+from uuid import uuid4
+
+from select_published_termination_release import PUBLIC_BASE, RefuseRedirects, TARGETS
+from termination_notifications import release_name
+
+MAPS = 'scienceimpacts/SciMap_Maps'
+WEBSITE = 'clvcooke/scimap'
+SITE = 'https://scienceimpacts.org/termination-selection.json'
+PRODUCTION = f'{PUBLIC_BASE}/website-release.json'
+LATEST = f'{PUBLIC_BASE}/latest-validated.json'
+
+
+def require(condition):
+    if not condition:
+        raise ValueError('Staging verification failed')
+
+
+def get(url):
+    request = Request(url, headers={'Cache-Control': 'no-cache', 'User-Agent': 'scimap-staging-verifier'})
+    with build_opener(ProxyHandler({}), RefuseRedirects()).open(request, timeout=20) as response:
+        require(response.status == 200)
+        data = response.read(8_388_609)
+        require(0 < len(data) <= 8_388_608)
+        return data
+
+
+def checked(data, digest):
+    require(hashlib.sha256(data).hexdigest() == digest)
+    return data
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs))
+    return result
+
+
+def parse(data):
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def release(record, fetch):
+    require(set(record) == {'release_id', 'manifest_sha256', 'nih_sha256', 'nsf_sha256'})
+    release_id = record['release_id']
+    require(release_name(release_id) and len(release_id) <= 128)
+    base = f'{PUBLIC_BASE}/releases/{release_id}/'
+    manifest = parse(checked(fetch(base + 'manifest.json'), record['manifest_sha256']))
+    require(manifest['release_id'] == release_id and manifest['approval_candidate'] is True
+            and manifest['validation']['status'] == manifest['release_validation']['status'] == 'passed')
+    run = manifest['artifacts']['inputs']['scientific_run']
+    require(run['path'] == 'inputs/scientific-run.json')
+    report = parse(checked(fetch(base + run['path']), run['sha256']))
+    require(report['status'] == 'passed' and report['code'] == manifest['code']['SciMap_Maps'])
+    for agency in ('nih', 'nsf'):
+        digest = report['outputs'][f'{agency}_terminations_clean.csv']['sha256']
+        require(re.fullmatch('[0-9a-f]{64}', digest) and digest == record[f'{agency}_sha256'])
+    return manifest
+
+
+def verify(env, inputs, fetch=get):
+    require(set(inputs) == {'maps_sha', 'website_sha'})
+    receipt = parse(checked(env['STAGING_RECEIPT'].encode(), env['APPROVED_SHA256']))
+    require(set(receipt) == {MAPS, WEBSITE, 'main_sha', 'channel', 'operations', 'private_import_verified',
+                             'preview_verified', 'live_url', 'diff_sha256', 'deployment', 'expires',
+                             'site_sha256', 'production_sha256', 'latest_sha256', 'baseline',
+                             'candidate', 'grants_sha256', 'review_sha256'})
+    require(receipt['main_sha'] == env['GITHUB_SHA']
+            and receipt['channel'] == '#scimap-alerts-staging'
+            and receipt['operations'] == TARGETS['staging'].operations_origin
+            and receipt['private_import_verified'] is True and receipt['preview_verified'] is True
+            and receipt['live_url'] in (SITE, PRODUCTION)
+            and re.fullmatch('[0-9a-f]{64}', receipt['diff_sha256'])
+            and re.fullmatch('[0-9a-f]{8}', receipt['deployment']))
+    for repo, revision in ((MAPS, inputs['maps_sha']), (WEBSITE, inputs['website_sha'])):
+        require(re.fullmatch('[0-9a-f]{40}', revision) and revision == receipt[repo])
+        require(parse(fetch(f'https://api.github.com/repos/{repo}/commits/{revision}'))['sha'] == revision)
+
+    def selections():
+        values = {}
+        for url, key in ((SITE, 'site_sha256'), (PRODUCTION, 'production_sha256'), (LATEST, 'latest_sha256')):
+            values[url] = checked(fetch(f'{url}?verify={uuid4().hex}'), receipt[key])
+        return parse(values[receipt['live_url']])
+
+    live = selections()
+    baseline = receipt['baseline']
+    candidate = receipt['candidate']
+    before, after = baseline['release_id'], candidate['release_id']
+    require(live['schema_version'] == 1 and live['release_id'] == before != after
+            and live['manifest_url'] == f'{PUBLIC_BASE}/releases/{before}/manifest.json'
+            and live['manifest_sha256'] == baseline['manifest_sha256'])
+    release(baseline, fetch)
+    manifest = release(candidate, fetch)
+    for name, key in (('SciMap_Maps', 'maps_sha'), ('scimap', 'website_sha')):
+        code = manifest['code'][name]
+        require(code['revision'] == inputs[key] and code['dirty'] is False)
+    preview = f"https://{receipt['deployment']}.scimap.pages.dev"
+    checked(fetch(f'{preview}/grants?release={after}'), receipt['grants_sha256'])
+    checked(fetch(f'{preview}/review/{after}'), receipt['review_sha256'])
+    selections()
+    now = time.time()
+    require(type(receipt['expires']) is int and now < receipt['expires'] <= now + 86400)
+
+
+def main():
+    try:
+        with open(os.environ['GITHUB_EVENT_PATH'], 'rb') as event:
+            verify(os.environ, parse(event.read())['inputs'])
+    except Exception:
+        # Never print response bodies, candidate-controlled errors or private receipt fields.
+        sys.exit('Staging handoff refused. Check approval, provenance, live selections and preview readiness.')
+    print('Staging preflight passed for receipt SHA-256:', os.environ['APPROVED_SHA256'])
+
+
+if __name__ == '__main__':
+    main()

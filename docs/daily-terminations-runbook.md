@@ -157,6 +157,8 @@ If `retain-upload-record` fails, the release may already exist publicly. The
 daily run fails before moving `latest-validated`. Check private diagnostics and
 private `PutObject` access; don't try to overwrite the immutable release.
 
+For read-only verification of an approved revision pair, see [Verify a staging candidate](staging-candidate.md). It does not publish or post to Slack.
+
 To rehearse Slack approval and website selection for an uploaded release, follow the [isolated staging publication runbook](staging-termination-publish.md).
 
 ## Enable daily Slack review cards
