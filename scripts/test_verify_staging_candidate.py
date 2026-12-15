@@ -48,8 +48,8 @@ class StagingGateTests(unittest.TestCase):
                                        for scope in ('current', 'cumulative')}
                               for agency, (count, amount) in totals.items()} for side in ('before', 'after')},
         }
-        nih = dict(full_award_number='B', current_status='terminated', earliest_date_impacted=None,
-                   latest_date_impacted=None, date_reinstated=None, obligated_at_disruption=None,
+        nih = dict(full_award_number='B', current_status='terminated', earliest_date_impacted='2026-01-01',
+                   latest_date_impacted='2026-01-01', date_reinstated=None, obligated_at_disruption=None,
                    spent_at_disruption=None, current_loss='5.00', org_name='University')
         nsf = dict(date='2026-01-01', status='terminated', total_loss='7.00', org_name='University')
         self.snapshot = {'NIH': [['insertion', None, nih], ['modification', '1', dict(nih, current_loss='5.01')]],
@@ -84,7 +84,7 @@ class StagingGateTests(unittest.TestCase):
                 'outputs': {f'{agency}_terminations_clean.csv': {'bytes': 1, 'sha256': digest((name + agency).encode())}
                             for agency in ('nih', 'nsf')},
                 'sources': {'snapshot_files': {'source-snapshot/nsf.csv': {'bytes': 1, 'sha256': '2' * 64}},
-                            'freshness': {'nsf.csv': {'rows': 1, 'latest_event_on_or_before_as_of': None}}}})
+                            'freshness': {'nsf.csv': {'rows': 1, 'events_after_as_of': 0, 'latest_event_on_or_before_as_of': None}}}})
             self.responses[base + 'inputs/scientific-run.json'] = report
             if key == 'candidate':
                 self.diff['baseline_manifest_sha256'] = self.receipt['baseline']['manifest_sha256']
@@ -396,8 +396,27 @@ class StagingGateTests(unittest.TestCase):
             (root / 'downloads').mkdir()
             downloads = [f'terminations_{area}{suffix}.csv' for area in ('state', 'county', 'district', 'org')
                          for suffix in ('', '_nsf')] + ['terminations_org_combined.csv']
-            manifest['artifacts']['downloads'] = {name: artifact('downloads/' + name, b'csv') for name in downloads}
-            index = {name: dict(bytes=3, sha256=digest(b'csv')) for name in downloads}
+            nih = '10.01,2,0,0,10.01,2,0,0'
+            nsf = '20.09,3,0,0,20.09,3,0,0'
+            organizations = {'terminations_org.csv': nih, 'terminations_org_nsf.csv': nsf,
+                             'terminations_org_combined.csv': f'{nih},{nsf},30.10,5,0,0,30.10,5,0,0'}
+            index = {}
+            manifest['artifacts']['downloads'] = {}
+            for name in downloads:
+                with (Path(__file__).resolve().parents[1] / 'output' / name).open() as reference:
+                    header = reference.readline()
+                if name in organizations:
+                    row = 'University,College Park,MD,39,-77,2026-12-11,' + organizations[name]
+                else:
+                    location = {'state': 'MD', 'county': '24033', 'district': '2405'}[name.split('_')[1].split('.')[0]]
+                    row = f'{location},2026-12-11,1,0,0,1,0,0'
+                data = (header + row + '\n').encode()
+                manifest['artifacts']['downloads'][name] = artifact('downloads/' + name, data)
+                index[name] = dict(bytes=len(data), sha256=digest(data))
+            projection = json.loads((root / report).read_bytes())
+            projection['outputs'].update(index)
+            (root / report).write_bytes(encode(projection))
+            manifest['artifacts']['inputs']['scientific_run']['sha256'] = digest(encode(projection))
             manifest['artifacts']['inputs']['analysis_files'] = artifact('inputs/analysis-files.json', encode(index))
             tree = sha256()  # The website's digest_tree: path order, not string order.
             for tile in ('2/1/1', '10/1/1'):
@@ -431,7 +450,49 @@ class StagingGateTests(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     daily.staging_handoff(env, inputs)
                 path.write_bytes(data)
-            projection = json.loads((root / report).read_bytes())
+            for name in ('extra.pbf', 'extra.parquet', 'extra.pmtiles', 'extra.csv', 'downloads/extra.csv'):
+                path = root / name
+                path.write_bytes(b'private')
+                value = encode(dict(manifest, artifacts={**manifest['artifacts'], 'extra': dict(path=name, sha256=digest(b'private'))}))
+                (root / 'manifest.json').write_bytes(value)
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    daily.staging_handoff({**env, 'BUILT_MANIFEST_SHA256': digest(value),
+                                           'PUBLIC_RELEASE_PATHS': json.dumps(json.loads(env['PUBLIC_RELEASE_PATHS']) + [name])}, inputs)
+                path.unlink()
+            for name in downloads:
+                path = root / 'downloads' / name
+                original = path.read_bytes()
+                for data, bind in [(original.replace(b'\n', b'\r\n'), False), (b'county,commuters\r\n1,2\r\n', True),
+                                   (original.replace(b'\n', b',private\n'), True)]:
+                    modified = deepcopy(manifest)
+                    entry = dict(bytes=len(data), sha256=digest(data))
+                    path.write_bytes(data)
+                    modified['artifacts']['downloads'][name].update(entry)
+                    updated = encode({**index, name: entry})
+                    (root / 'inputs/analysis-files.json').write_bytes(updated)
+                    modified['artifacts']['inputs']['analysis_files'].update(bytes=len(updated), sha256=digest(updated))
+                    if bind:
+                        run = encode(dict(projection, outputs={**projection['outputs'], name: entry}))
+                        (root / report).write_bytes(run)
+                        modified['artifacts']['inputs']['scientific_run']['sha256'] = digest(run)
+                    value = encode(modified)
+                    (root / 'manifest.json').write_bytes(value)
+                    with self.subTest(download=name, bind=bind), self.assertRaises(ValueError):
+                        daily.staging_handoff({**env, 'BUILT_MANIFEST_SHA256': digest(value)}, inputs)
+                    self.assertFalse((root.parent / 'public').exists())
+                    (root / report).write_bytes(encode(projection))
+                path.write_bytes(original)
+                (root / 'inputs/analysis-files.json').write_bytes(encode(index))
+            for scope in ('current', 'cumulative'):
+                for field, nsf_value, combined in [('grants', 2, 4), ('dollars', '120.09', '130.10')]:
+                    modified = deepcopy(manifest)
+                    for totals in modified['grant_diff']['totals'].values():
+                        totals['NSF'][scope][field] = nsf_value
+                        totals['combined'][scope][field] = combined
+                    value = encode(modified)
+                    (root / 'manifest.json').write_bytes(value)
+                    with self.subTest(scope=scope, field=field), self.assertRaises(ValueError):
+                        daily.staging_handoff({**env, 'BUILT_MANIFEST_SHA256': digest(value)}, inputs)
             private = encode(dict(projection, comparison={'files': {}}))
             cases = [('inputs', 'scientific_run', encode(bad)) for bad in self.invalid_reports(projection)]
             cases.extend(('tables', name, private) for name in ('grant_review', 'grant_changes'))
@@ -589,10 +650,38 @@ class StagingGateTests(unittest.TestCase):
                 with patch.dict(row[side], {scope: '100.00'}):
                     self.rejected()
 
+    def test_impacts_match_each_id_even_if_the_total_is_unchanged(self):
+        first, second = [row['after'] for row in self.grants[:2]]
+        for field in ('current_dollars', 'cumulative_dollars'):
+            with patch.dict(first, {field: '5.01'}), patch.dict(second, {field: '5.00'}):
+                self.rejected()
+        for field, value in [('institutions', ['Other']), ('current', False), ('cumulative', False)]:
+            with patch.dict(first, {field: value}):
+                self.rejected()
+        self.snapshot['NIH'][0][2]['date_reinstated'] = '2026-12-16'
+        self.set_diff()
+        gate.verify(self.approval(), self.inputs, self.fetch)
+        self.snapshot['NIH'][0][2]['date_reinstated'] = '2026-12-15'
+        self.rejected()
+
+    def test_unknown_component_loss_is_not_zero(self):
+        self.snapshot['NIH'][0][2]['current_loss'] = None
+        row = self.grants[0]
+        row['records'][0]['changes'][0]['after'] = None
+        row['after'].update(current_dollars=None, cumulative_dollars=None)
+        self.set_diff()
+        gate.verify(self.approval(), self.inputs, self.fetch)
+        row['after']['current_dollars'] = '0.00'
+        self.rejected()
+
     def test_insertions_cover_all_components_but_edits_may_be_partial(self):
         values = dict(self.snapshot['NIH'][0][2], current_loss='-0.00')
         self.snapshot['NIH'].append(['insertion', 'second', values])
         self.snapshot['NIH'].append(['modification', 'unchanged', values])
+        for side, count in [('before', 3), ('after', 4)]:
+            for scope in ('current', 'cumulative'):
+                self.diff['totals'][side]['NIH'][scope]['grants'] = count
+                self.diff['totals'][side]['combined'][scope]['grants'] = count + 3
         self.rejected()
         self.grants[0]['records'].append(dict(identity={'subgrant_id': 'second'}, changes=[
             dict(field='current_loss', before=None, after='0.00', delta=None)]))
@@ -611,7 +700,7 @@ class StagingGateTests(unittest.TestCase):
         after['NSF']['current']['dollars'] = '21.09'
         after['combined']['current']['dollars'] = '31.10'
         after['NSF']['cumulative'].update(grants=4, dollars='22.09')
-        after['combined']['cumulative'].update(grants=6, dollars='32.10')
+        after['combined']['cumulative'].update(grants=8, dollars='32.10')
         self.set_diff()
         gate.verify(self.approval(), self.inputs, self.fetch)
         records.pop()
@@ -740,7 +829,22 @@ class StagingGateTests(unittest.TestCase):
         yield dict(report, validation=dict(validation, checks=[dict(validation['checks'][0], problem_count=0)]))
         yield dict(report, validation=dict(validation, warnings=['unrelated']))
         yield dict(report, validation=dict(validation, checks=[dict(validation['checks'][0], status='error')]))
-        yield dict(report, sources=dict(report['sources'], freshness={'nsf.csv': {'rows': 'free text'}}))
+        for field, value in [('rows', True), ('rows', -1), ('rows', 'text'), ('events_after_as_of', False),
+                             ('events_after_as_of', -1), ('required_data_changed', 1),
+                             ('latest_event_on_or_before_as_of', '2026-02-30'),
+                             ('latest_event_on_or_before_as_of', '2027-01-01')]:
+            bad = deepcopy(report)
+            bad['sources']['freshness']['nsf.csv'][field] = value
+            yield bad
+
+    def test_manifest_freshness_cannot_substitute_booleans_for_counts(self):
+        url = STAGING + 'new/inputs/scientific-run.json'
+        manifest = json.loads(self.responses[STAGING + 'new/manifest.json'])
+        manifest['sources'] = json.loads(self.responses[url])['sources']
+        manifest['sources']['freshness']['nsf.csv']['rows'] = True
+        self.set_manifest('candidate', manifest)
+        with self.assertRaises(ValueError):
+            gate.verify(self.approval(), self.inputs, self.fetch)
 
     def test_public_projection_accepts_producer_warning_and_info(self):
         from validate_termination_outputs import Report

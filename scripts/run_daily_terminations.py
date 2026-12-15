@@ -374,7 +374,7 @@ def staging_handoff(env, inputs):
     root = Path(env['RUNNER_TEMP']) / run / 'release'
     gate.require(not root.parent.is_symlink() and not root.is_symlink())
     paths = gate.parse(env['PUBLIC_RELEASE_PATHS'])
-    gate.require(isinstance(paths, list) and 'inputs/scientific-run.json' in paths and len(set(paths)) == len(paths))
+    gate.require(isinstance(paths, list) and gate.PUBLIC_FILES < set(paths) and len(set(paths)) == len(paths))
     digests = {}
     for path in root.rglob('*'):
         gate.require(not path.is_symlink())
@@ -392,9 +392,7 @@ def staging_handoff(env, inputs):
     members = {}
     for name in paths:
         tiles = re.fullmatch(r'(tiles/[a-z]+/)\{z\}/\{x\}/\{y\}\.pbf', name)
-        gate.require(tiles or name in ('inputs/scientific-run.json', 'inputs/analysis-files.json') or (
-            not name.startswith('inputs/') and re.fullmatch(
-                r'(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(?:parquet|json|csv|pmtiles|pbf)', name)))
+        gate.require(tiles or name in gate.PUBLIC_FILES)
         pattern = re.escape(tiles[1]) + r'\d+/\d+/\d+\.pbf' if tiles else re.escape(name)
         members[name] = sorted(path for path in digests if re.fullmatch(pattern, path.as_posix()))
     allowed = [Path('manifest.json'), *(path for matched in members.values() for path in matched)]
@@ -406,9 +404,9 @@ def staging_handoff(env, inputs):
     private = {sources.read_lock(sources.LOCK)[sources.COUNTY_NAME][1], report['report_sha256']}
     gate.require(all(digest.hexdigest() not in private for digest in digests.values()))
     gate.comparison(manifest, lambda name: (root / name).read_bytes())
-    for name in paths:
-        if name.endswith('.json') and name not in ('inputs/scientific-run.json', 'tables/grant_review.json', 'tables/grant_changes.json'):
-            gate.check_public_json(name, gate.parse((root / name).read_bytes()), manifest['artifacts'])
+    for name in gate.PUBLIC_JSON - {'inputs/scientific-run.json', 'inputs/analysis-files.json',
+                                    'tables/grant_review.json', 'tables/grant_changes.json'}:
+        gate.check_public_json(name, gate.parse((root / name).read_bytes()))
     pinned = set()
 
     for entry in gate.artifact_entries(manifest):
@@ -426,6 +424,7 @@ def staging_handoff(env, inputs):
         gate.require(tree.hexdigest() == entry['sha256'])
         pinned.add(name)
     gate.require(pinned == set(paths))
+    gate.check_downloads(root, manifest, report)
     ready = root.parent / 'public'
     ready.mkdir()
     for path in allowed:
