@@ -69,6 +69,9 @@ Receipt fields (see synthetic fixture in `scripts/test_verify_staging_candidate.
   before and after, with cache-busting GETs.
 - `baseline`, `candidate`: each has `release_id`, `manifest_sha256`, `nih_sha256`
   and `nsf_sha256` (cleaned CSV digests from the verified scientific report).
+  Use the exact manifest-pinned `inputs/scientific-run.json` or, only for the
+  live baseline, the older `inputs/scientific-run-report.json`. Both require
+  matching report digests. Never retry a different path or publish a full report.
 - `diff_sha256`: verified private diff digest for exactly those two records.
   `private_import_verified` and `preview_verified`: both true, attested by the
   owners above. This gate checks the approved receipt hash, not private bytes.

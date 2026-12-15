@@ -47,7 +47,7 @@ def parse(data):
     return json.loads(data, object_pairs_hook=unique)
 
 
-def release(record, fetch):
+def release(record, fetch, *, baseline=False):
     require(set(record) == {'release_id', 'manifest_sha256', 'nih_sha256', 'nsf_sha256'})
     release_id = record['release_id']
     require(release_name(release_id) and len(release_id) <= 128)
@@ -56,7 +56,8 @@ def release(record, fetch):
     require(manifest['release_id'] == release_id and manifest['approval_candidate'] is True
             and manifest['validation']['status'] == manifest['release_validation']['status'] == 'passed')
     run = manifest['artifacts']['inputs']['scientific_run']
-    require(run['path'] == 'inputs/scientific-run.json')
+    require(run['path'] == 'inputs/scientific-run.json'
+            or (baseline and run['path'] == 'inputs/scientific-run-report.json'))
     report = parse(checked(fetch(base + run['path']), run['sha256']))
     require(report['status'] == 'passed' and report['code'] == manifest['code']['SciMap_Maps'])
     for agency in ('nih', 'nsf'):
@@ -96,7 +97,7 @@ def verify(env, inputs, fetch=get):
     require(live['schema_version'] == 1 and live['release_id'] == before != after
             and live['manifest_url'] == f'{PUBLIC_BASE}/releases/{before}/manifest.json'
             and live['manifest_sha256'] == baseline['manifest_sha256'])
-    release(baseline, fetch)
+    release(baseline, fetch, baseline=True)
     manifest = release(candidate, fetch)
     for name, key in (('SciMap_Maps', 'maps_sha'), ('scimap', 'website_sha')):
         code = manifest['code'][name]

@@ -140,6 +140,38 @@ class StagingGateTests(unittest.TestCase):
                 self.receipt['candidate']['manifest_sha256'] = digest(self.responses[url])
                 gate.verify(self.approval(), self.inputs, self.fetch)
 
+    def set_report_path(self, key, path):
+        release = self.receipt[key]
+        url = f"{DATA}/releases/{release['release_id']}/manifest.json"
+        manifest = json.loads(self.responses[url])
+        manifest['artifacts']['inputs']['scientific_run']['path'] = path
+        self.responses[url] = encode(manifest)
+        release['manifest_sha256'] = digest(self.responses[url])
+        if key == 'baseline':
+            self.responses[SITE] = encode({**json.loads(self.responses[SITE]),
+                                           'manifest_sha256': release['manifest_sha256']})
+            self.receipt['site_sha256'] = digest(self.responses[SITE])
+
+    def test_live_legacy_report_is_digest_bound(self):
+        base = DATA + '/releases/live/'
+        path = 'inputs/scientific-run-report.json'
+        self.set_report_path('baseline', path)
+        self.responses[base + path] = self.responses.pop(base + 'inputs/scientific-run.json')
+        gate.verify(self.approval(), self.inputs, self.fetch)
+        self.responses[base + path] += b' '
+        with self.assertRaises(ValueError):
+            gate.verify(self.approval(), self.inputs, self.fetch)
+
+    def test_no_report_path_fallback(self):
+        legacy = 'inputs/scientific-run-report.json'
+        for key, path in [('baseline', legacy + '?x'), ('baseline', 'inputs/../' + legacy),
+                          ('baseline', 'https://example.org/' + legacy), ('candidate', legacy)]:
+            with self.subTest(key=key, path=path):
+                self.set_report_path('baseline', 'inputs/scientific-run.json')
+                self.set_report_path(key, path)
+                with self.assertRaises(ValueError):
+                    gate.verify(self.approval(), self.inputs, self.fetch)
+
     def test_every_read_is_bound(self):
         for url, data in self.responses.items():
             changed = b'{"sha":"other"}' if url.startswith('https://api.github.com') else data + b' '
