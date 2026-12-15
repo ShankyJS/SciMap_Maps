@@ -39,8 +39,21 @@ approval and no repository or organization fallbacks. The full lowercase
 `maps_sha` and `website_sha` inputs must equal `SCIMAP_STAGING_MAPS_SHA` and
 `SCIMAP_STAGING_WEBSITE_SHA` respectively. Leave `as_of` blank, `publish` and
 `historical` false. The build receives no secrets, uses the existing daily
-runner with enforced validation and local output, and passes only the manifest
-SHA-256 to the fresh trusted review job. Treat this output as untrusted.
+runner with enforced validation and local output, and emits the manifest
+SHA-256. The release and one-day Actions artifact share the ID
+`staging-<run_id>-<run_attempt>`. Reruns are refused.
+
+Before dispatch, independently review both pins and configure the protected
+`SCIMAP_STAGING_PUBLIC_RELEASE_PATHS` variable as a JSON array of the exact
+public artifact paths relative to the release directory. Include the public
+projection `inputs/scientific-run.json`, not `manifest.json` (checked separately).
+Never derive this list from a candidate or include raw inputs, private reports,
+logs, secrets or code. An absent or mismatched inventory blocks transfer.
+Trusted main checks the inventory, validation statuses, revisions, run ID and
+file digests before upload and again on the fresh runner. Only checked files
+move to `$RUNNER_TEMP/staging-<run_id>-<run_attempt>/public`. This is the
+handoff for the still-missing isolated publisher, not publication evidence.
+The independent receipt and public readback must match the original digest.
 
 Before review, an independent owner must approve the exact UTF-8 bytes of
 `SCIMAP_STAGING_REVIEW_RECEIPT` (environment secret) with their SHA-256 in

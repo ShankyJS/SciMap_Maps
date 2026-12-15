@@ -1,9 +1,7 @@
 """Read-only check of an independently approved staging review receipt."""
 import hashlib
 import json
-import os
 import re
-import sys
 import time
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
@@ -55,13 +53,7 @@ def release(record, fetch, *, baseline=False):
     base = f'{PUBLIC_BASE}/releases/{release_id}/'
     raw = checked(fetch(base + 'manifest.json'), record['manifest_sha256'])
     manifest = parse(raw)
-    require(manifest['release_id'] == release_id and manifest['approval_candidate'] is True
-            and manifest['validation']['status'] == manifest['release_validation']['status'] == 'passed')
-    run = manifest['artifacts']['inputs']['scientific_run']
-    require(run['path'] == 'inputs/scientific-run.json'
-            or (baseline and run['path'] == 'inputs/scientific-run-report.json'))
-    report = parse(checked(fetch(base + run['path']), run['sha256']))
-    require(report['status'] == 'passed' and report['code'] == manifest['code']['SciMap_Maps'])
+    report = check_release(manifest, release_id, lambda path: fetch(base + path), baseline=baseline)
     for agency in ('nih', 'nsf'):
         digest = report['outputs'][f'{agency}_terminations_clean.csv']['sha256']
         require(re.fullmatch('[0-9a-f]{64}', digest) and digest == record[f'{agency}_sha256'])
@@ -107,11 +99,18 @@ def verify(env, inputs, fetch=get):
             and diff['baseline_release_id'] == before and diff['candidate_release_id'] == after
             and isinstance(diff['grants'], list))
     for side in ('before', 'after'):
-        for agency in ('NIH', 'NSF', 'combined'):
-            for scope in ('current', 'cumulative'):
+        for scope in ('current', 'cumulative'):
+            grants = cents = 0
+            for agency in ('NIH', 'NSF', 'combined'):
                 total = diff['totals'][side][agency][scope]
                 require(type(total['grants']) is int and total['grants'] >= 0
-                        and re.fullmatch(r'-?\d+\.\d{2}', total['dollars']))
+                        and re.fullmatch(r'-?[0-9]+\.[0-9]{2}', total['dollars']))
+                amount = int(total['dollars'].replace('.', ''))
+                if agency == 'combined':
+                    require((grants, cents) == (total['grants'], amount))
+                else:
+                    grants += total['grants']
+                    cents += amount
     counts = {'insertions': 0, 'deletions': 0, 'modifications': 0}
     seen = set()
     for row in diff['grants']:
@@ -124,9 +123,7 @@ def verify(env, inputs, fetch=get):
         for side, absent in (('before', 'insertion'), ('after', 'deletion')):
             require(row[side] is None if category == absent else isinstance(row[side], dict) and row[side])
     require(counts == diff['counts'])
-    for name, key in (('SciMap_Maps', 'maps_sha'), ('scimap', 'website_sha')):
-        code = manifest['code'][name]
-        require(code['revision'] == inputs[key] and code['dirty'] is False)
+    check_code(manifest, inputs)
     links = staging_links(receipt['deployment'], after)
     checked(fetch(links['previewUrl']), receipt['grants_sha256'])
     checked(fetch(links['comparisonUrl']), receipt['review_sha256'])
@@ -136,15 +133,18 @@ def verify(env, inputs, fetch=get):
     return raw, candidate, receipt['deployment']
 
 
-def main():
-    try:
-        with open(os.environ['GITHUB_EVENT_PATH'], 'rb') as event:
-            verify(os.environ, parse(event.read())['inputs'])
-    except Exception:
-        # Never print response bodies, candidate-controlled errors or private receipt fields.
-        sys.exit('Staging handoff refused. Check approval, provenance, live selections and preview readiness.')
-    print('Staging preflight passed for receipt SHA-256:', os.environ['APPROVED_SHA256'])
+def check_release(manifest, release_id, read, *, baseline=False):
+    require(manifest['release_id'] == release_id and manifest['approval_candidate'] is True
+            and manifest['validation']['status'] == manifest['release_validation']['status'] == 'passed')
+    run = manifest['artifacts']['inputs']['scientific_run']
+    require(run['path'] == 'inputs/scientific-run.json'
+            or (baseline and run['path'] == 'inputs/scientific-run-report.json'))
+    report = parse(checked(read(run['path']), run['sha256']))
+    require(report['status'] == 'passed' and report['code'] == manifest['code']['SciMap_Maps'])
+    return report
 
 
-if __name__ == '__main__':
-    main()
+def check_code(manifest, inputs):
+    for name, key in (('SciMap_Maps', 'maps_sha'), ('scimap', 'website_sha')):
+        code = manifest['code'][name]
+        require(code['revision'] == inputs[key] and code['dirty'] is False)

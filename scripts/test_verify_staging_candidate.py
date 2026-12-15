@@ -2,6 +2,8 @@ import contextlib
 import io
 import json
 import os
+import shutil
+import sys
 import tempfile
 import time
 import unittest
@@ -35,7 +37,7 @@ class StagingGateTests(unittest.TestCase):
         self.inputs = {'maps_sha': 'a' * 40, 'website_sha': 'b' * 40}
         self.responses = {}
         self.calls = []
-        total = {'grants': 2, 'dollars': '10.00'}
+        totals = {'NIH': (2, '10.01'), 'NSF': (3, '20.09'), 'combined': (5, '30.10')}
         self.diff = {
             'schema_version': 1, 'status': 'compared', 'baseline_release_id': 'live', 'candidate_release_id': 'new',
             'counts': {'modifications': 1, 'insertions': 1, 'deletions': 1},
@@ -43,8 +45,9 @@ class StagingGateTests(unittest.TestCase):
                         'before': None if kind == 'insertion' else {'current': True},
                         'after': None if kind == 'deletion' else {'current': False}}
                        for kind in ('insertion', 'modification', 'deletion')],
-            'totals': {side: {agency: {'current': total, 'cumulative': total} for agency in ('NIH', 'NSF', 'combined')}
-                       for side in ('before', 'after')},
+            'totals': {side: {agency: {scope: {'grants': count, 'dollars': amount}
+                                       for scope in ('current', 'cumulative')}
+                              for agency, (count, amount) in totals.items()} for side in ('before', 'after')},
         }
         self.receipt = {
             MAPS: 'a' * 40, WEBSITE: 'b' * 40, 'main_sha': 'd' * 40,
@@ -112,19 +115,24 @@ class StagingGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             event = os.path.join(work, 'event.json')
             with open(event, 'wb') as file:
-                file.write(encode({'inputs': self.inputs}))
-            env = self.approval()
+                file.write(encode({'inputs': dict(self.inputs, target='staging', publish='false', historical='false')}))
+            env = dict(self.approval(), GITHUB_RUN_ATTEMPT='1', SCIMAP_STAGING_REVIEW_CARDS_ENABLED='true',
+                       SCIMAP_STAGING_REVIEW_API_TOKEN='staging', BUILT_MANIFEST_SHA256=self.receipt['candidate']['manifest_sha256'])
             with patch.dict(os.environ, env, GITHUB_EVENT_PATH=event), patch.object(gate, 'build_opener') as opener, \
+                    patch.object(sys, 'argv', ['run_daily_terminations.py', '--staging-review']), \
+                    patch.object(daily.reviews, 'build_opener') as worker, \
                     contextlib.redirect_stdout(io.StringIO()) as log, contextlib.chdir(work):
                 opener.return_value.open.side_effect = request
-                gate.main()
+                worker.return_value.open.return_value.__enter__.return_value.status = 201
+                daily.main()
                 destinations = [url.partition('?verify=')[0] for url in self.calls]
                 self.assertCountEqual(destinations, [*self.responses, SITE, PRODUCTION, LATEST])
                 self.assertEqual(len(set(self.calls)), len(self.calls))
-                self.assertEqual(log.getvalue().strip(), 'Staging preflight passed for receipt SHA-256: ' + env['APPROVED_SHA256'])
+                self.assertEqual(log.getvalue(), '')
                 opener.return_value.open.side_effect = ValueError('restricted grant row')
                 with self.assertRaises(SystemExit) as error:
-                    gate.main()
+                    daily.main()
+                worker.return_value.open.assert_called_once()
                 self.assertNotIn('restricted', str(error.exception) + log.getvalue())
                 self.assertEqual(os.listdir(work), ['event.json'])
 
@@ -237,6 +245,60 @@ class StagingGateTests(unittest.TestCase):
                 daily.staging_inputs(env, inputs)
             private.assert_not_called()
 
+    def test_same_run_public_handoff_rechecks_bytes_pins_and_inventory(self):
+        inputs = dict(self.inputs, target='staging')
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work) / 'staging-1-1/release'
+            (root / 'inputs').mkdir(parents=True)
+            base = DATA + '/releases/new/'
+            report = 'inputs/scientific-run.json'
+            (root / report).write_bytes(self.responses[base + report])
+            manifest = json.loads(self.responses[base + 'manifest.json'])
+            manifest['release_id'] = manifest['grant_diff']['candidate_release_id'] = 'staging-1-1'
+            manifest['artifacts']['tables'] = [{'path': 'data.json', 'sha256': digest(b'[1]')}]
+            (root / 'data.json').write_bytes(b'[1]')
+            raw = encode(manifest)
+            (root / 'manifest.json').write_bytes(raw)
+            env = dict(RUNNER_TEMP=work, GITHUB_RUN_ID='1', GITHUB_RUN_ATTEMPT='1',
+                       APPROVED_MAPS_SHA=inputs['maps_sha'], APPROVED_WEBSITE_SHA=inputs['website_sha'],
+                       PUBLIC_RELEASE_PATHS=json.dumps([report, 'data.json']), BUILT_MANIFEST_SHA256=digest(raw))
+            daily.staging_handoff(env, inputs)
+            destination = Path(work) / 'review'
+            env['RUNNER_TEMP'] = str(destination)
+            root = Path(shutil.copytree(root.parent / 'public', destination / 'staging-1-1/release'))
+            (destination / 'staging-2-1').mkdir()
+            other = destination / 'staging-2-1/release'
+            root.rename(other)
+            with self.assertRaises(ValueError):
+                daily.staging_handoff({**env, 'GITHUB_RUN_ID': '2'}, inputs)
+            other.rename(root)
+            for name in ('manifest.json', report, 'data.json'):
+                path = root / name
+                data = path.read_bytes()
+                path.write_bytes(data + b' ')
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    daily.staging_handoff(env, inputs)
+                path.write_bytes(data)
+            for key in self.inputs:
+                with self.assertRaises(ValueError):
+                    daily.staging_handoff({**env, 'APPROVED_' + key.upper(): 'c' * 40}, {**inputs, key: 'c' * 40})
+            for name in ('inputs/county_commute_NIH.csv', 'diagnostics.log', 'script.py'):
+                (root / name).touch()
+                with self.assertRaises(ValueError):
+                    daily.staging_handoff(env, inputs)
+                (root / name).unlink()
+            (root / 'data.json').chmod(0o755)
+            with self.assertRaises(ValueError):
+                daily.staging_handoff(env, inputs)
+            (root / 'data.json').unlink()
+            (root / 'data.json').symlink_to(root / report)
+            with self.assertRaises(ValueError):
+                daily.staging_handoff(env, inputs)
+            (root / 'data.json').unlink()
+            (root / 'data.json').write_bytes(b'[1]')
+            daily.staging_handoff(env, inputs)
+            self.assertEqual((root.parent / 'public/manifest.json').read_bytes(), raw)
+
     def test_daily_staging_only_posts_after_both_links_and_final_readback(self):
         class Created(io.BytesIO):
             status = 201
@@ -276,6 +338,19 @@ class StagingGateTests(unittest.TestCase):
         with patch.object(Created, 'status', 200), self.assertRaises(daily.reviews.ReviewRequestError):
             daily.staging_review(env, inputs, self.fetch, send)
         self.assertEqual(len(posts), 2)  # No retry or acceptance of an existing review.
+
+    def test_approved_combined_totals_must_equal_both_agencies(self):
+        for side in ('before', 'after'):
+            for scope in ('current', 'cumulative'):
+                for field, wrong in [('grants', 4), ('dollars', '30.11')]:
+                    with self.subTest(side=side, scope=scope, field=field):
+                        diff = deepcopy(self.diff)
+                        diff['totals'][side]['combined'][scope][field] = wrong
+                        manifest = json.loads(self.responses[DATA + '/releases/new/manifest.json'])
+                        self.receipt['diff_sha256'] = digest(json.dumps(diff, sort_keys=True, separators=(',', ':')).encode())
+                        self.set_manifest('candidate', dict(manifest, grant_diff=diff))
+                        with self.assertRaises(ValueError):
+                            gate.verify(self.approval(), self.inputs, self.fetch)
 
     def test_public_diff_must_match_the_pair_even_if_approved(self):
         for field, value in [('baseline_release_id', 'wrong'), ('candidate_release_id', 'wrong'),

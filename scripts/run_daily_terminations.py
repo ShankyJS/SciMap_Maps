@@ -333,14 +333,20 @@ def staging_revisions(env, inputs):
     return revisions
 
 
-def staging_inputs(env, inputs):
-    import fetch_daily_inputs as sources
+def approved_revisions(env, inputs):
     import verify_staging_candidate as gate
-    from urllib.request import urlopen
 
     revisions = staging_revisions(env, inputs)
     for name, sha in revisions.items():
         gate.require(re.fullmatch('[0-9a-f]{40}', sha) and sha == env['APPROVED_' + name.upper()])
+    return revisions
+
+
+def staging_inputs(env, inputs):
+    import fetch_daily_inputs as sources
+    from urllib.request import urlopen
+
+    approved_revisions(env, inputs)
     locked = sources.read_lock(sources.LOCK)
     directory = Path(env['RUNNER_TEMP']) / 'public-inputs'
     county = directory / sources.COUNTY_NAME
@@ -353,6 +359,59 @@ def staging_inputs(env, inputs):
     sources.verify(district, *locked[district.name])
 
 
+def staging_handoff(env, inputs):
+    import verify_staging_candidate as gate
+    from hashlib import file_digest
+
+    revisions = approved_revisions(env, inputs)
+    run = f"staging-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
+    root = Path(env['RUNNER_TEMP']) / run / 'release'
+    gate.require(not root.parent.is_symlink() and not root.is_symlink())
+    paths = gate.parse(env['PUBLIC_RELEASE_PATHS'])
+    gate.require(isinstance(paths, list) and 'inputs/scientific-run.json' in paths)
+    allowed = {'manifest.json', *paths}
+    gate.require(len(allowed) == len(paths) + 1)
+    for name in paths:
+        gate.require(name == 'inputs/scientific-run.json' or (
+            not name.startswith('inputs/') and re.fullmatch(
+                r'(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(?:parquet|json|geojson|csv|pmtiles|pbf)', name)))
+    files = set()
+    for path in root.rglob('*'):
+        gate.require(not path.is_symlink())
+        if path.is_dir():
+            continue
+        info = path.stat()
+        gate.require(path.is_file() and info.st_nlink == 1 and not info.st_mode & 0o111)
+        files.add(path.relative_to(root).as_posix())
+    gate.require(files == allowed)
+    raw = gate.checked((root / 'manifest.json').read_bytes(), env['BUILT_MANIFEST_SHA256'])
+    manifest = gate.parse(raw)
+    gate.check_code(manifest, revisions)
+    gate.check_release(manifest, run, lambda name: (root / name).read_bytes())
+    gate.require(manifest['grant_diff']['candidate_release_id'] == run)
+
+    def check_artifacts(value):
+        if isinstance(value, dict) and 'path' in value:
+            name = value['path']
+            gate.require(name in paths)
+            with (root / name).open('rb') as stream:
+                gate.require(not stream.peek(4).startswith((b'#!', b'\x7fELF', b'MZ')))
+                gate.require(file_digest(stream, 'sha256').hexdigest() == value['sha256'])
+            files.discard(name)
+        elif isinstance(value, (dict, list)):
+            for item in value.values() if isinstance(value, dict) else value:
+                check_artifacts(item)
+
+    check_artifacts(manifest['artifacts'])
+    gate.require(files == {'manifest.json'})
+    ready = root.parent / 'public'
+    ready.mkdir()
+    for name in allowed:
+        destination = ready / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        (root / name).rename(destination)
+
+
 def staging_review(env, inputs, fetch, opener=None):
     import verify_staging_candidate as gate
 
@@ -362,17 +421,23 @@ def staging_review(env, inputs, fetch, opener=None):
     gate.require(reviews.send(manifest, candidate, environ=env, opener=opener, staging_deployment=deployment))
 
 
-if __name__ == '__main__':
-    alerts.raise_on_sigterm()
-    if sys.argv[1:] in (['--staging-inputs'], ['--staging-review']):
+def main():
+    if sys.argv[1:] in (['--staging-inputs'], ['--staging-handoff'], ['--staging-review']):
         import verify_staging_candidate as gate
         try:
             event = gate.parse(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
             if sys.argv[1] == '--staging-inputs':
                 staging_inputs(os.environ, event['inputs'])
+            elif sys.argv[1] == '--staging-handoff':
+                staging_handoff(os.environ, event['inputs'])
             else:
                 staging_review(os.environ, event['inputs'], gate.get)
         except Exception:
             sys.exit('Staging review failed. Check the candidate, both previews and staging Worker before retrying.')
     else:
         run(parse_args())
+
+
+if __name__ == '__main__':
+    alerts.raise_on_sigterm()
+    main()

@@ -7,6 +7,8 @@ docs/daily-terminations-runbook.md. They stay unrun until an operator executes
 them outside this script.
 """
 import argparse
+import re
+import fetch_daily_inputs as sources
 import json
 import os
 from pathlib import Path
@@ -43,16 +45,22 @@ def load_workflow(text):
     return json.loads(result.stdout)
 
 
-def run_steps(steps, env):
+def run_steps(steps, env, *, tools=None, expected_files=None):
     """Run workflow steps as Actions would, with python3 stubbed. Returns (exit code, recorded python3 argv lists)."""
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         stub = tmp / 'bin' / 'python3'
         stub.parent.mkdir()
-        stub.write_text('#!/bin/sh\nprintf \'%s\\0\' "$@" > "$STUB_ARGV.$$"\n')
-        stub.chmod(0o755)
+        record = '''printf '%s\\0' "$@" > "$STUB_ARGV.$$"
+        echo out
+        echo err >&2'''
+        for name, command in {'python3': record, **(tools or {})}.items():
+            tool = stub.parent / name
+            tool.write_text('#!/bin/sh\n' + command + '\n')
+            tool.chmod(0o755)
         base = {'PATH': f"{stub.parent}{os.pathsep}{os.environ.get('PATH', '')}", 'STUB_ARGV': str(tmp / 'argv'),
-                'RUNNER_TEMP': str(tmp), 'GITHUB_RUN_ID': '1', 'GITHUB_RUN_ATTEMPT': '1'}
+                'RUNNER_TEMP': str(tmp), 'GITHUB_RUN_ID': '1', 'GITHUB_RUN_ATTEMPT': '1',
+                'GITHUB_OUTPUT': str(tmp / 'output')}
         code = 0
         for step in steps:
             shell = (['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c'] if step.get('shell') == 'bash'
@@ -61,11 +69,63 @@ def run_steps(steps, env):
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
             if code:
                 break
+        for name, expected in (expected_files or {}).items():
+            path = tmp / name
+            if not path.is_file() or path.read_text() != expected:
+                raise AssertionError(f'Unexpected workflow output: {name}')
         calls = [path.read_text().split('\0')[:-1] for path in sorted(tmp.glob('argv.*'))]
     return code, calls
 
 
-def workflow_checks(text, fetch_text):
+def routed(job, event, target, *, result='success', enabled=False, reported=False,
+           maps='', website='', ref='refs/heads/main', repo='scienceimpacts/SciMap_Maps'):
+    values = {'github.event_name': event, 'github.ref': ref, 'github.repository': repo,
+              'inputs.target': target, 'inputs.maps_sha': maps, 'inputs.website_sha': website,
+              'vars.SCIMAP_DAILY_ENABLED': str(enabled).lower(),
+              'needs.candidate.outputs.slack_reported': str(reported).lower(),
+              'failure()': result == 'failure', 'cancelled()': result == 'cancelled',
+              'success()': result == 'success', 'always()': True, 'true': True, 'false': False}
+    condition = str(job.get('if', 'success()'))
+    if result != 'success' and not re.search(r'\b(?:failure|cancelled|always|success)\(', condition):
+        return False
+    tokens = re.findall(r"'[^']*'|[\w.]+(?:\(\))?|==|!=|&&|\|\||\S", condition)[::-1]
+
+    def expression(level=0):
+        token = tokens.pop()
+        if token == '(':
+            value = expression()
+            if tokens.pop() != ')':
+                raise ValueError(condition)
+        elif token == '!':
+            value = not expression(3)
+        else:
+            value = token[1:-1] if token.startswith("'") else values[token]
+        precedence = {'||': 1, '&&': 2, '==': 3, '!=': 3}
+        while tokens and precedence.get(tokens[-1], 0) > level:
+            op = tokens.pop()
+            rhs = expression(precedence[op])
+            value = {'||': value or rhs, '&&': value and rhs, '==': value == rhs, '!=': value != rhs}[op]
+        return value
+
+    result = expression()
+    if tokens:
+        raise ValueError(condition)
+    return bool(result)
+
+
+def runtime_checks(step):
+    tools = {'tippecanoe': 'echo tippecanoe v2.79.0', 'Rscript': ':',
+             'aws': '''case "$*" in
+              --version) echo "${VERSION:-aws-cli/2.40.0}" ;;
+              's3api put-object help') echo "${PUT:---if-none-match}" ;;
+              's3api list-objects-v2 help') echo "${LIST:---no-paginate}" ;;
+              *) exit 1 ;;
+             esac'''}
+    return run_steps([step], {}, tools=tools)[0] == 0 and all(
+        run_steps([step], {key: 'unsupported'}, tools=tools)[0] for key in ('VERSION', 'PUT', 'LIST'))
+
+
+def workflow_checks(text):
     workflow = load_workflow(text)
     jobs = workflow.get('jobs', {})
     candidate = jobs.get('candidate', {})
@@ -86,9 +146,9 @@ def workflow_checks(text, fetch_text):
     def preflight_passes(ready):
         return run_steps(preflight.get('steps', []), {} if ready is None else {'READY': ready})[0] == 0
 
-    def daily_argv(publish):
+    def daily_argv(publish, historical='false'):
         code, calls = run_steps([raw_steps.get('daily', {})], {
-            'INPUT_DIR': '/inputs', 'AS_OF': '2026-01-02', 'PUBLISH': publish, 'HISTORICAL': 'false'})
+            'INPUT_DIR': '/inputs', 'AS_OF': '2026-01-02', 'PUBLISH': publish, 'HISTORICAL': historical})
         return calls[0] if code == 0 and len(calls) == 1 else None
 
     off, on = daily_argv('false'), daily_argv('true')
@@ -96,8 +156,13 @@ def workflow_checks(text, fetch_text):
     daily_env = steps.get('daily', {})
     inputs = (workflow.get('on', {}).get('workflow_dispatch') or {}).get('inputs', {})
     publish = inputs.get('publish', {})
+    alert = jobs.get('report-unalerted-failure', {})
+    fetch = steps.get('inputs', {})
     return {
-        'website_pin': check(f'ref: {WEBSITE_PIN}' in text and 'dd191eb' not in text, WEBSITE_PIN),
+        'website_pin': check([s['with'].get('ref') for s in candidate_steps
+                              if s.get('uses', '').startswith('actions/checkout@')
+                              and s['with'].get('repository') == 'clvcooke/scimap'
+                              and s['with'].get('path') == 'website'] == [WEBSITE_PIN], WEBSITE_PIN),
         'r2_env': check(
             candidate.get('environment') == 'scimap-candidates'
             and all(all(steps.get(step, {}).get(key) == binding for key, binding in R2_ENV.items())
@@ -111,10 +176,11 @@ def workflow_checks(text, fetch_text):
             'daily review delivery uses the environment opt-in, Worker origin, and review token',
         ),
         'schedule_gate': check(
-            preflight.get('if') == ("(github.event_name == 'workflow_dispatch' && inputs.target == 'daily' "
-                                    "&& !inputs.maps_sha && !inputs.website_sha) || "
-                                    "(github.event_name == 'schedule' && vars.SCIMAP_DAILY_ENABLED == 'true')")
-            and inputs['target']['default'] == 'daily',
+            inputs['target']['default'] == 'daily' and inputs['target']['options'] == ['daily', 'staging']
+            and routed(preflight, 'workflow_dispatch', 'daily')
+            and not routed(preflight, 'workflow_dispatch', 'staging')
+            and not any(routed(preflight, 'workflow_dispatch', 'daily', **{key: 'pin'}) for key in ('maps', 'website'))
+            and not routed(preflight, 'schedule', '') and routed(preflight, 'schedule', '', enabled=True),
             'schedule stays behind SCIMAP_DAILY_ENABLED',
         ),
         'r2_endpoint_pin': check(
@@ -141,26 +207,30 @@ def workflow_checks(text, fetch_text):
             'diagnostics retention runs whenever the input fetch started',
         ),
         'hosted_runner': check(
-            text.count('runs-on: ubuntu-latest') == 5
-            and 'self-hosted' not in text
-            and 'timeout-minutes: 180' in text
-            and 'actions: write' in text,
+            set(jobs) == {'preflight', 'candidate', 'report-unalerted-failure', 'staging-build', 'staging'}
+            and all(job.get('runs-on') == 'ubuntu-latest' for job in jobs.values())
+            and candidate.get('timeout-minutes') == 180
+            and candidate.get('permissions', workflow.get('permissions')) == {'contents': 'read', 'actions': 'write'},
             'hosted jobs use ubuntu-latest; candidate keeps the 180 minute timeout and cache permission',
         ),
         'unalerted_failure': check(
-            'report-unalerted-failure:' in text
-            and 'failure() || cancelled()' in text
-            and "needs.candidate.outputs.slack_reported != 'true'" in text
-            and 'website-release' not in text,
+            set(alert.get('needs', [])) == {'preflight', 'candidate'}
+            and alert.get('environment') == 'scimap-candidates'
+            and all(routed(alert, event, target, result=status, reported=sent)
+                    == (target != 'staging' and status != 'success' and not sent)
+                    for event, target in [('schedule', ''), ('workflow_dispatch', 'daily'), ('workflow_dispatch', 'staging')]
+                    for status in ('success', 'failure', 'cancelled') for sent in (True, False))
+            and not any(routed(alert, 'workflow_dispatch', 'daily', result='failure', **{key: 'pin'})
+                        for key in ('maps', 'website')),
             'a fresh runner alerts only when the candidate died without reporting',
         ),
         'private_inputs': check(
-            'scimap-private-inputs' in text
-            and 'inputs/county_commute_NIH.csv' in text
-            and 'fetch_daily_inputs.py' in text
-            and 'scimap-data' not in text
-            and "PUBLIC_BUCKET = 'scimap-data'" in fetch_text
-            and 'https://osf.io/m5kb6/download' in fetch_text,
+            fetch.get('SCIMAP_PRIVATE_BUCKET') == 'scimap-private-inputs'
+            and fetch.get('SCIMAP_PRIVATE_KEY') == 'inputs/county_commute_NIH.csv'
+            and fetch.get('INPUT_DIR') == '${{ runner.temp }}/daily-inputs'
+            and run_steps([raw_steps['inputs']], {'INPUT_DIR': '/inputs'}) ==
+            (0, [['scripts/fetch_daily_inputs.py', '--output', '/inputs']])
+            and sources.PUBLIC_BUCKET == 'scimap-data' and sources.OSF_DISTRICT_URL == 'https://osf.io/m5kb6/download',
             'district file comes from OSF; county file comes from scimap-private-inputs and the workflow never names scimap-data',
         ),
         'publish_default_off': check(
@@ -171,10 +241,15 @@ def workflow_checks(text, fetch_text):
             'manual publish defaults to false and omits --publish; scheduled runs publish',
         ),
         'aws_cli_check': check(
-            'aws --version' in text and '--if-none-match' in text and '--no-paginate' in text,
+            runtime_checks(raw_steps.get('Check pinned runtime', {})),
             'runtime check requires the AWS CLI publisher flags',
         ),
-        'historical_input': check('historical:' in text and 'Historical replay: never advance latest-validated' in text, 'historical replay cannot be confused with promotion'),
+        'historical_input': check(inputs['historical'].get('type') == 'boolean'
+                                  and inputs['historical'].get('default') is False
+                                  and daily_env.get('HISTORICAL') == '${{ inputs.historical }}'
+                                  and '--historical' not in (on or [])
+                                  and '--historical' in (daily_argv('true', 'true') or []),
+                                  'historical replay cannot be confused with promotion'),
     }
 
 
@@ -221,10 +296,9 @@ def main(argv=None):
     os.chdir(ROOT)
     sys.path.insert(0, str(ROOT / 'scripts'))
     text = WORKFLOW.read_text()
-    fetch_text = (ROOT / 'scripts' / 'fetch_daily_inputs.py').read_text()
     report = {
         'website_pin': WEBSITE_PIN,
-        'workflow': workflow_checks(text, fetch_text),
+        'workflow': workflow_checks(text),
         'tools': tool_check(),
         'tests': safety_tests(),
         'live_steps_not_run': [

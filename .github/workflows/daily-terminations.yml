@@ -97,11 +97,27 @@ jobs:
           test "$(git -C ../website rev-parse HEAD)" = "$WEBSITE_SHA"
           output="$RUNNER_TEMP/staging-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           python3 scripts/run_daily_terminations.py --scimap ../website --as-of "$(date -u +%F)" \
+            --release-id "staging-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
             --county-commute "$RUNNER_TEMP/public-inputs/county_commute_NIH.csv" \
             --district-commute "$RUNNER_TEMP/public-inputs/home_119_workTR.csv" \
             --source-baseline data --reference-output output --output "$output" \
             > "$RUNNER_TEMP/staging-build.log" 2>&1
-          echo "manifest=$(sha256sum "$output/release/manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          digest=$(sha256sum "$output/release/manifest.json")
+          echo "manifest=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Validate public release inventory against trusted main
+        working-directory: trusted
+        env:
+          APPROVED_MAPS_SHA: ${{ vars.SCIMAP_STAGING_MAPS_SHA }}
+          APPROVED_WEBSITE_SHA: ${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}
+          PUBLIC_RELEASE_PATHS: ${{ vars.SCIMAP_STAGING_PUBLIC_RELEASE_PATHS }}
+          BUILT_MANIFEST_SHA256: ${{ steps.build.outputs.manifest }}
+        run: python3 -Es scripts/run_daily_terminations.py --staging-handoff
+      - uses: actions/upload-artifact@v4
+        with:
+          name: staging-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/staging-${{ github.run_id }}-${{ github.run_attempt }}/public
+          if-no-files-found: error
+          retention-days: 1
 
   staging:
     needs: staging-build
@@ -115,6 +131,17 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: scripts
+      - uses: actions/download-artifact@v4
+        with:
+          name: staging-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/staging-${{ github.run_id }}-${{ github.run_attempt }}/release
+      - name: Revalidate same-run release before staging review
+        env:
+          APPROVED_MAPS_SHA: ${{ vars.SCIMAP_STAGING_MAPS_SHA }}
+          APPROVED_WEBSITE_SHA: ${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}
+          PUBLIC_RELEASE_PATHS: ${{ vars.SCIMAP_STAGING_PUBLIC_RELEASE_PATHS }}
+          BUILT_MANIFEST_SHA256: ${{ needs.staging-build.outputs.manifest }}
+        run: python3 -Es scripts/run_daily_terminations.py --staging-handoff
       - name: Verify exact public candidate and request staging review
         env:
           BUILT_MANIFEST_SHA256: ${{ needs.staging-build.outputs.manifest }}
