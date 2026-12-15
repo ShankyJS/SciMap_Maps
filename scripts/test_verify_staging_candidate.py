@@ -5,6 +5,7 @@ import os
 import tempfile
 import time
 import unittest
+from functools import cache
 from hashlib import sha256
 from unittest.mock import patch
 
@@ -74,8 +75,11 @@ class StagingGateTests(unittest.TestCase):
         return {'STAGING_RECEIPT': raw.decode(), 'APPROVED_SHA256': digest(raw), 'GITHUB_SHA': 'd' * 40}
 
     def fetch(self, url):
-        url = url.split('?verify=')[0]
         self.calls.append(url)
+        base, _, token = url.partition('?verify=')
+        if base in (SITE, PRODUCTION, LATEST):
+            self.assertTrue(token, url)
+            return self.responses[base]
         return self.responses[url]
 
     def test_exact_gets_only_no_private_artifacts_or_logs(self):
@@ -97,7 +101,9 @@ class StagingGateTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()) as log, contextlib.chdir(work):
                 opener.return_value.open.side_effect = request
                 gate.main()
-                self.assertCountEqual(self.calls, [*self.responses, SITE, PRODUCTION, LATEST])
+                destinations = [url.partition('?verify=')[0] for url in self.calls]
+                self.assertCountEqual(destinations, [*self.responses, SITE, PRODUCTION, LATEST])
+                self.assertEqual(len(set(self.calls)), len(self.calls))
                 self.assertEqual(log.getvalue().strip(), 'Staging preflight passed for receipt SHA-256: ' + env['APPROVED_SHA256'])
                 opener.return_value.open.side_effect = ValueError('restricted grant row')
                 with self.assertRaises(SystemExit) as error:
@@ -141,6 +147,7 @@ class StagingGateTests(unittest.TestCase):
                 gate.verify(self.approval(), self.inputs, self.fetch)
 
     def test_selection_changes_during_verification(self):
+        @cache
         def race(url):
             data = self.fetch(url)
             if url.startswith(PRODUCTION):
