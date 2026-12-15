@@ -133,6 +133,19 @@ class GrantDiffTests(unittest.TestCase):
         self.assertEqual(insertion['category'], 'insertion')
         self.assertIsNone(insertion['before'])
 
+    def test_signed_zero_is_not_a_grant_or_field_change(self):
+        old, new = self.snapshot(), self.snapshot()
+        for side, zero in ((old, '-0.00'), (new, '0.00')):
+            side['NIH'][0][2].update(obligated_at_disruption=zero, spent_at_disruption=zero, current_loss=zero)
+            side['NSF'][0][2]['total_loss'] = zero
+        self.assertEqual(list(diff.changes(old, new)), [])
+        self.assertEqual(list(diff.changes(new, old)), [])
+
+        new['NIH'][0][2]['spent_at_disruption'] = None
+        grant, = diff.changes(old, new)
+        self.assertEqual(grant['records'][0]['changes'], [
+            {'field': 'spent_at_disruption', 'before': '0.00', 'after': None, 'delta': None}])
+
     def test_selected_manifest_and_inputs_are_pinned_by_digest(self):
         release_id = 'synthetic-selected'
         base = f'{diff.PUBLIC_BASE}/releases/{release_id}'

@@ -98,7 +98,10 @@ def _group(spec, records):
         components = awards.setdefault(grant_id, {})
         if component in components:
             raise InputUnavailable('Duplicate composite identity in snapshot')
-        components[component] = values
+        components[component] = {
+            field.name: '0.00' if field.kind == 'money' and values[field.name] == '-0.00' else values[field.name]
+            for field in spec.fields
+        }
     return awards
 
 
