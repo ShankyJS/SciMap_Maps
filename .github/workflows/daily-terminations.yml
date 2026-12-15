@@ -115,7 +115,7 @@ jobs:
             --release-id "$release" \
             --county-commute "$RUNNER_TEMP/staging-inputs/county_commute_NIH.csv" \
             --district-commute "$RUNNER_TEMP/staging-inputs/home_119_workTR.csv" \
-            --source-baseline data --reference-output output --output "$box/$release" \
+            --source-baseline data --reference-output output --output "$box/$release" --compare-live \
             > "$RUNNER_TEMP/staging-build.log" 2>&1
           mv "$box/$release" "$RUNNER_TEMP/$release"
           digest=$(sha256sum "$RUNNER_TEMP/$release/release/manifest.json")

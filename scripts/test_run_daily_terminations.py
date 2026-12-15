@@ -575,6 +575,8 @@ class DailyTests(unittest.TestCase):
         split = argv.index('python3')
         box, command = argv[:split], argv[split + 1:]
         self.assertEqual(command[0], 'scripts/run_daily_terminations.py')
+        self.assertIn('--compare-live', command)
+        command.remove('--compare-live')
         args = daily.parse_args(command[1:])
         self.assertFalse(args.notify or args.publish or args.historical)
         self.assertEqual(args.release_id, 'staging-1-1')

@@ -14,12 +14,15 @@ previous release or a parked validation checkout as a substitute.
 - The exact pair must build a release whose manifest has `grant_diff` with
   status `compared` against the actual live selection, plus the public files
   `tables/grant_changes.json` (the changed grants) and
-  `tables/grant_review.json` (the next baseline). The build runs without
-  `--publish`, so the Maps revision must read the public baseline in that mode.
+  `tables/grant_review.json` (the next baseline). The build passes
+  `--compare-live`, so the pinned Maps revision must support it.
   A missing comparison stops the run before upload.
 - The website preview must read the candidate from
   `https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/releases/<release-id>/`.
   The production site reads only `data.scienceimpacts.org`.
+- The website revision must load the manifest-pinned
+  `tables/grant_changes.json` for the grant comparison
+  (https://github.com/clvcooke/scimap/pull/59).
 - `scimap-staging-publish` needs required reviewers. The receipt below names
   the uploaded manifest and its previews, so it can only be written after
   `staging-publish` and before `staging` starts. Without that pause the review
@@ -49,8 +52,9 @@ approval and no repository or organization fallbacks. The full lowercase
    `staging-<run_id>-<run_attempt>`.
 2. `staging-publish`: a fresh runner repeats that check and uploads with the
    selection key to new keys under `releases/<release-id>/` in
-   `scimap-staging-selection`, manifest last, then reads the public copies
-   back. It never overwrites an object or writes a pointer.
+   `scimap-staging-selection`, manifest last. Map tiles are verified
+   only by R2's Content-MD5 check at upload; every other file is also read back
+   from its public URL. It never overwrites an object or writes a pointer.
 3. `staging`: verifies the public candidate, both previews and the receipt,
    then requests one review card. It has no storage key.
 
