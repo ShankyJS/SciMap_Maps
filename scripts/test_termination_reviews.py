@@ -21,15 +21,27 @@ class ReviewDeliveryTests(unittest.TestCase):
         config = dict(CONFIG, SCIMAP_OPERATIONS_URL=worker, SCIMAP_REVIEW_CARDS_ENABLED='true',
                       R2_ENDPOINT='https://06044e3b62abc41231b5a29a84ac7061.r2.cloudflarestorage.com',
                       R2_RECEIPTS_ACCESS_KEY_ID='staging', R2_RECEIPTS_SECRET_ACCESS_KEY='secret')
-        totals = {agency: {model: {'grants': 1, 'dollars': '25.00'} for model in ('current', 'cumulative')}
-                  for agency in ('NIH', 'NSF', 'combined')}
+        def organization_totals(combined_grants=2, combined_dollars='50.01'):
+            return {agency: {model: {'grants': grants, 'dollars': dollars} for model in ('current', 'cumulative')}
+                    for agency, grants, dollars in (('NIH', 1, '25.00'), ('NSF', 1, '25.00'),
+                                                    ('combined', combined_grants, combined_dollars))}
+
+        totals = organization_totals()
+        row = {'agency': 'NIH', 'grant_id': 'demo', 'category': 'insertion'}
+        rows = json.dumps([row]).encode()
+
+        def tables(rows):
+            return {'tables': {
+                'grant_review': {'path': 'tables/grant_review.json', 'bytes': 2, 'sha256': 'c' * 64},
+                'grant_changes': {'path': 'tables/grant_changes.json', 'bytes': len(rows),
+                                  'sha256': sha256(rows).hexdigest()}}}
+
         comparison = {'schema_version': 1, 'candidate_release_id': 'daily-1', 'baseline_release_id': 'live',
                       'baseline_manifest_sha256': 'a' * 64, 'status': 'compared', 'reason': None,
-                      'grants': [{'agency': 'NIH', 'grant_id': 'demo', 'category': 'insertion'}],
                       'counts': {'insertions': 1, 'deletions': 0, 'modifications': 0},
                       'totals': {'before': totals, 'after': totals}}
         manifest = dict(json.loads(MANIFEST), schema_version=1, grant_diff=comparison,
-                        artifacts={'tables': {'grant_review': {'path': 'tables/grant_review.json', 'sha256': 'c' * 64}}},
+                        artifacts=tables(rows),
                         review_summary={'schema_version': 1, 'release_id': 'daily-1'})
         body = json.dumps(manifest).encode()
         receipt = dict(RECEIPT, status='published', transport='aws-cli', manifest_sha256=sha256(body).hexdigest())
@@ -42,6 +54,7 @@ class ReviewDeliveryTests(unittest.TestCase):
 
         with (patch.dict(os.environ, config, clear=True), patch('subprocess.run', side_effect=get) as storage,
               patch.object(staging, 'fetch', return_value=body) as read,
+              patch.object(reviews.grant_diff, 'fetch', return_value=rows) as read_rows,
               patch.object(reviews.grant_diff, 'live_selection', return_value=('live', 'a' * 64)),
               patch.object(reviews, 'build_opener') as opener):
             post = opener.return_value.open
@@ -53,6 +66,8 @@ class ReviewDeliveryTests(unittest.TestCase):
             os.environ.update(config)
             staging.request_review('daily-1')
             read.assert_called_once_with('https://data.scienceimpacts.org/terminations/releases/daily-1/manifest.json')
+            read_rows.assert_called_once_with(
+                'https://data.scienceimpacts.org/terminations/releases/daily-1/tables/grant_changes.json')
             request = post.call_args.args[0]
             self.assertEqual(request.full_url, worker + '/v1/reviews')
             payload = json.loads(request.data)
@@ -67,14 +82,37 @@ class ReviewDeliveryTests(unittest.TestCase):
             with self.assertRaises(reviews.ReviewRequestError):
                 staging.request_review('daily-1')
             for changes in ({'status': 'not_available'}, {'baseline_manifest_sha256': 'd' * 64},
-                            {'grants': None}, {'counts': dict(comparison['counts'], deletions=-1)},
+                            {'grants': [row]}, {'counts': dict(comparison['counts'], deletions=-1)},
                             {'totals': {'before': totals, 'after': dict(totals, NSF=None)}},
-                            {'grants': []}, {'grants': comparison['grants'] * 2, 'counts': dict(comparison['counts'], insertions=2)}):
+                            {'totals': {'before': totals, 'after': organization_totals(combined_grants=3)}},
+                            {'totals': {'before': organization_totals(combined_dollars='50.02'), 'after': totals}}):
                 with self.subTest(changes=changes):
                     read.return_value = json.dumps(dict(manifest, grant_diff=comparison | changes)).encode()
                     receipt['manifest_sha256'] = sha256(read.return_value).hexdigest()
                     with self.assertRaises(reviews.ReviewRequestError):
                         staging.request_review('daily-1')
+            two = {'insertions': 2, 'deletions': 0, 'modifications': 0}
+            for served, declared, counts in (
+                (json.dumps([dict(row, grant_id='other')]).encode(), rows, comparison['counts']),
+                (b'[]', b'[]', comparison['counts']),
+                (b'{}', b'{}', {'insertions': 0, 'deletions': 0, 'modifications': 0}),
+                (*[json.dumps([row, row]).encode()] * 2, two),
+                (*[json.dumps([dict(row, agency='NASA')]).encode()] * 2, comparison['counts']),
+                (*[json.dumps([dict(row, grant_id=7)]).encode()] * 2, comparison['counts']),
+            ):
+                with self.subTest(served=served, declared=declared):
+                    read_rows.return_value = served
+                    read.return_value = json.dumps(dict(manifest, artifacts=tables(declared),
+                                                        grant_diff=dict(comparison, counts=counts))).encode()
+                    receipt['manifest_sha256'] = sha256(read.return_value).hexdigest()
+                    with self.assertRaises(reviews.ReviewRequestError):
+                        staging.request_review('daily-1')
+            read_rows.return_value = rows
+            without_rows = dict(manifest, artifacts={'tables': {'grant_review': tables(rows)['tables']['grant_review']}})
+            read.return_value = json.dumps(without_rows).encode()
+            receipt['manifest_sha256'] = sha256(read.return_value).hexdigest()
+            with self.assertRaises(reviews.ReviewRequestError):
+                staging.request_review('daily-1')
             post.assert_called_once()
 
     def test_retries_identical_bytes_until_service_returns_existing_review(self):

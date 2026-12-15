@@ -41,8 +41,8 @@ for `scimap-candidates`; leave daily review cards off.
    secret `SCIMAP_STAGING_REVIEW_API_TOKEN` and variable
    `SCIMAP_STAGING_REVIEW_CARDS_ENABLED=true` only after authorization.
 3. Confirm `/review/<id>` shows the [grant comparison](daily-termination-operations.md#grant-comparison-for-release-review-s01-57-t06-t08-t10)
-   from the public manifest. Dispatch **Staging termination review** on
-   upstream `main` with `release_id`. The sender checks the staging receipt, public manifest, comparison totals, counts and current
+   from the public manifest and its `grant_changes` table. Dispatch **Staging termination review** on
+   upstream `main` with `release_id`. The sender checks the staging receipt, public manifest, comparison totals, counts, published grant rows and current
    live selection ID and manifest hash before posting to the staging Worker.
    Rebuild if the live baseline moved. Check the card and both previews.
    This action neither selects a release nor grants approval. The selector's

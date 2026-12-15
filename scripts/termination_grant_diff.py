@@ -8,8 +8,11 @@ from hashlib import sha256
 import io
 import json
 import re
+import sys
 from pathlib import Path
 from http.client import HTTPException
+from time import sleep
+from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from compare_termination_rows import AGENCIES, Field, InputUnavailable, _parse_value, _render, read_rows
@@ -29,13 +32,17 @@ LEGACY_BASELINE = {
     'snapshot_sha256': 'a9da92b7ccb7a15b670d9885bd8f435e5b6087eacce9c63178af80b02e452ed7',
 }
 LEGACY_SNAPSHOT = Path(__file__).resolve().parent / 'baselines' / f"{LEGACY_BASELINE['release_id']}.json"
-SNAPSHOT_PATH = 'tables/grant_review.json'
 FIELDS = tuple(replace(spec, fields=spec.fields + (Field('org_name', 'text', 'institution'),))
                for spec in AGENCIES)
 ORG_DOWNLOADS = {'NIH': ('terminations_org.csv', ''), 'NSF': ('terminations_org_nsf.csv', ''),
                  'combined': ('terminations_org_combined.csv', '.combined')}
 INPUT_ERRORS = (OSError, ValueError, InputUnavailable, KeyError, TypeError, AttributeError,
                 DecimalException, csv.Error, HTTPException)
+
+
+def log_unavailable(what, error):
+    # The exception type only; the message may quote source data.
+    print(f'grant comparison: {what} unavailable ({type(error).__name__})', file=sys.stderr, flush=True)
 
 
 def snapshot(analysis, as_of, reporting_week, outputs):
@@ -183,7 +190,8 @@ def org_totals(manifest, read):
                     raise ValueError('Invalid organization totals')
                 results[agency][label] = {'grants': int(sum(counts)),
                                           'dollars': _render(_parse_value('money', str(sum(amounts))))}
-        except INPUT_ERRORS:
+        except INPUT_ERRORS as error:
+            log_unavailable(f'{agency} organization totals', error)
             results[agency] = None
     return results if any(value is not None for value in results.values()) else None
 
@@ -191,13 +199,20 @@ def org_totals(manifest, read):
 def fetch(url):
     request = Request(url, headers={'Cache-Control': 'no-cache', 'Accept': '*/*',
                                     'User-Agent': 'scimap-release-selector'})
-    with build_opener(ProxyHandler({}), RefuseRedirects()).open(request, timeout=20) as response:
-        # shortcut: bounded in memory, stream if releases outgrow this cap
-        limit = 64 * 1024 * 1024
-        body = response.read(limit + 1)
-        if len(body) > limit:
-            raise ValueError('Release file exceeds the review read limit')
-        return body
+    for attempt in range(1, 4):
+        try:
+            with build_opener(ProxyHandler({}), RefuseRedirects()).open(request, timeout=20) as response:
+                # shortcut: bounded in memory, stream if releases outgrow this cap
+                limit = 64 * 1024 * 1024
+                body = response.read(limit + 1)
+                if len(body) > limit:
+                    raise ValueError('Release file exceeds the review read limit')
+                return body
+        except (OSError, HTTPException) as error:
+            refused = isinstance(error, HTTPError) and error.code < 500 and error.code != 429
+            if refused or attempt == 3:
+                raise
+        sleep(attempt)
 
 
 def live_selection(get=fetch):
@@ -226,19 +241,37 @@ def load_baseline(get=fetch):
     try:
         if 'grant_diff' in manifest:
             if manifest['grant_diff']['schema_version'] == SCHEMA_VERSION:
-                records = json.loads(verified(get(f'{base}/{SNAPSHOT_PATH}'), snapshot_digest(manifest)))
+                records = read_table(manifest, 'grant_review', lambda path: get(f'{base}/{path}'))
         elif (release_id, digest) == (LEGACY_BASELINE['release_id'], LEGACY_BASELINE['manifest_sha256']):
             records = json.loads(verified(LEGACY_SNAPSHOT.read_bytes(), LEGACY_BASELINE['snapshot_sha256']))
-    except INPUT_ERRORS:
-        pass
+    except INPUT_ERRORS as error:
+        log_unavailable('baseline snapshot', error)
     return release_id, digest, totals, records
 
 
-def snapshot_digest(manifest):
-    entry = manifest['artifacts']['tables']['grant_review']
-    if entry['path'] != SNAPSHOT_PATH or not MANIFEST_SHA256.fullmatch(entry['sha256']):
-        raise ValueError('Invalid grant review snapshot entry')
-    return entry['sha256']
+def table_entry(manifest, name):
+    entry = manifest['artifacts']['tables'][name]
+    if entry['path'] != f'tables/{name}.json' or not MANIFEST_SHA256.fullmatch(entry['sha256']):
+        raise ValueError('Invalid grant table entry')
+    return entry
+
+
+def read_table(manifest, name, read):
+    entry = table_entry(manifest, name)
+    body = verified(read(entry['path']), entry['sha256'])
+    if entry['bytes'] != len(body):
+        raise ValueError('Grant table size mismatch')
+    return json.loads(body)
+
+
+def write_table(release, manifest, name, value):
+    # The pinned publisher uploads and verifies every declared table.
+    body = json.dumps(value, separators=(',', ':'), ensure_ascii=False).encode()
+    path = f'tables/{name}.json'
+    target = release / path
+    target.parent.mkdir(exist_ok=True)
+    target.write_bytes(body)
+    manifest['artifacts']['tables'][name] = {'path': path, 'bytes': len(body), 'sha256': sha256(body).hexdigest()}
 
 
 def count_categories(grants):
@@ -246,19 +279,25 @@ def count_categories(grants):
             for category in ('modification', 'insertion', 'deletion')}
 
 
-def require_comparison(manifest):
+def require_comparison(manifest, read):
+    """Verify the manifest summary and the published rows it declares."""
     result = manifest['grant_diff']
     baseline = result['baseline_release_id']
     if (manifest['schema_version'] != 1 or result['schema_version'] != SCHEMA_VERSION
             or result['candidate_release_id'] != manifest['release_id']
             or not release_name(baseline) or len(baseline) > 128 or baseline == manifest['release_id']
-            or result['status'] != 'compared' or result['reason'] is not None or not isinstance(result['grants'], list)
+            or result['status'] != 'compared' or result['reason'] is not None or 'grants' in result
             or not MANIFEST_SHA256.fullmatch(result['baseline_manifest_sha256'])):
         raise ValueError('Incomplete grant comparison')
-    snapshot_digest(manifest)
-    identities = {(row['agency'], row['grant_id']) for row in result['grants']}
-    if (len(identities) != len(result['grants']) or result['counts'] != count_categories(result['grants'])
-            or sum(result['counts'].values()) != len(result['grants'])):
+    table_entry(manifest, 'grant_review')
+    grants = read_table(manifest, 'grant_changes', read)
+    if (not isinstance(grants, list)
+            or any(row['agency'] not in ('NIH', 'NSF') or not isinstance(row['grant_id'], str) or not row['grant_id']
+                   for row in grants)):
+        raise ValueError('Invalid grant change rows')
+    identities = {(row['agency'], row['grant_id']) for row in grants}
+    if (len(identities) != len(grants) or result['counts'] != count_categories(grants)
+            or sum(result['counts'].values()) != len(grants)):
         raise ValueError('Invalid grant change counts')
     for side in ('before', 'after'):
         for agency in ORG_DOWNLOADS:
@@ -267,6 +306,13 @@ def require_comparison(manifest):
                 if (type(item['grants']) is not int or item['grants'] < 0
                         or not re.fullmatch(r'-?[0-9]+\.[0-9]{2}', item['dollars'])):
                     raise ValueError('Incomplete grant totals')
+        for model in ('current', 'cumulative'):
+            nih, nsf, combined = (result['totals'][side][agency][model] for agency in ('NIH', 'NSF', 'combined'))
+            # Each total is rounded separately, so dollars may differ by one cent.
+            if (combined['grants'] != nih['grants'] + nsf['grants']
+                    or abs(Decimal(combined['dollars']) - Decimal(nih['dollars']) - Decimal(nsf['dollars']))
+                    > Decimal('0.01')):
+                raise ValueError('Combined totals do not match NIH and NSF')
     return result
 
 
@@ -279,12 +325,12 @@ def prepare(analysis: Path, release: Path, outputs, *, online=False):
     if online:
         try:
             old_id, old_digest, before_totals, before = load_baseline()
-        except INPUT_ERRORS:
-            pass
+        except INPUT_ERRORS as error:
+            log_unavailable('public baseline', error)
     try:
         candidate = snapshot(analysis, manifest['as_of'], manifest['reporting_week'], outputs)
-    except INPUT_ERRORS:
-        pass
+    except INPUT_ERRORS as error:
+        log_unavailable('candidate snapshot', error)
     result = {
         'schema_version': SCHEMA_VERSION, 'baseline_release_id': old_id,
         'baseline_manifest_sha256': old_digest,
@@ -292,22 +338,18 @@ def prepare(analysis: Path, release: Path, outputs, *, online=False):
         'reason': ('candidate_snapshot_unavailable' if candidate is None else
                    'baseline_snapshot_unavailable' if old_id else 'public_baseline_unavailable'),
         'totals': {'before': before_totals, 'after': org_totals(manifest, lambda p: (release / p).read_bytes())},
-        'counts': None, 'grants': None,
+        'counts': None,
     }
-    if candidate is not None:
-        # The pinned publisher uploads and verifies every declared table; the next run compares against this one.
-        body = json.dumps(candidate, separators=(',', ':'), ensure_ascii=False).encode()
-        target = release / SNAPSHOT_PATH
-        target.parent.mkdir(exist_ok=True)
-        target.write_bytes(body)
-        manifest['artifacts']['tables']['grant_review'] = {
-            'path': SNAPSHOT_PATH, 'bytes': len(body), 'sha256': sha256(body).hexdigest()}
+    if online and candidate is not None:
+        write_table(release, manifest, 'grant_review', candidate)
     if before is not None and candidate is not None:
         try:
             grants = list(changes(before, candidate))
-        except INPUT_ERRORS:
+        except INPUT_ERRORS as error:
+            log_unavailable('row comparison', error)
             result['reason'] = 'baseline_snapshot_unavailable'
         else:
-            result.update(status='compared', reason=None, counts=count_categories(grants), grants=grants)
+            write_table(release, manifest, 'grant_changes', grants)
+            result.update(status='compared', reason=None, counts=count_categories(grants))
     manifest['grant_diff'] = result
     path.write_text(json.dumps(manifest, separators=(',', ':'), ensure_ascii=False) + '\n')

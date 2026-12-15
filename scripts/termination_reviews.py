@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from select_published_termination_release import (
-    MANIFEST_SHA256, OPERATIONS_URL_ENV, RefuseRedirects, TARGETS, operations_origin,
+    MANIFEST_SHA256, OPERATIONS_URL_ENV, PUBLIC_BASE, RefuseRedirects, TARGETS, operations_origin,
 )
 import termination_grant_diff as grant_diff
 import termination_notifications as notifications
@@ -43,7 +43,8 @@ def review_body(manifest_bytes, receipt, *, staging=False):
         body['previewUrl'] = f'{origin}/grants?release={release_id}'
         if not comparison:
             raise ReviewRequestError('Missing matching release review summary')
-        result = grant_diff.require_comparison(manifest)
+        result = grant_diff.require_comparison(
+            manifest, lambda path: grant_diff.fetch(f'{PUBLIC_BASE}/releases/{release_id}/{path}'))
         if (result['baseline_release_id'], result['baseline_manifest_sha256']) != grant_diff.live_selection():
             raise ReviewRequestError('Grant comparison baseline is no longer live')
         comparison = f'{origin}/review/{release_id}'

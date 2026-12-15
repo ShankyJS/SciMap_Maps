@@ -19,7 +19,7 @@ import time
 import uuid
 
 import alerts
-from select_published_termination_release import RECORDS_BUCKET, publication_endpoint, upload_record_key
+from select_published_termination_release import RECORDS_BUCKET, upload_record_key
 import termination_grant_diff as grant_diff
 import termination_notifications as notifications
 import termination_reviews as reviews
@@ -38,14 +38,17 @@ def publication_settings():
     """
     access = os.environ.get('R2_ACCESS_KEY_ID', '').strip()
     secret = os.environ.get('R2_SECRET_ACCESS_KEY', '').strip()
-    endpoint = publication_endpoint()
+    endpoint = os.environ.get('R2_ENDPOINT', '').strip()
+    account = os.environ.get('R2_ACCOUNT_ID', '').strip()
     missing = []
     if not access:
         missing.append('R2_ACCESS_KEY_ID')
     if not secret:
         missing.append('R2_SECRET_ACCESS_KEY')
-    if not endpoint:
+    if not endpoint and not account:
         missing.append('R2_ENDPOINT or R2_ACCOUNT_ID')
+    if not endpoint and account:
+        endpoint = f'https://{account}.r2.cloudflarestorage.com'
     return missing, access, secret, endpoint
 
 

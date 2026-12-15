@@ -97,6 +97,7 @@ class DailyTests(unittest.TestCase):
                            GITHUB_REPOSITORY='scienceimpacts/SciMap_Maps', GITHUB_RUN_ID='123')
         with (patch.dict(daily.os.environ, publish_env),
               patch.object(daily.grant_diff, 'build_opener') as baseline,
+              patch.object(daily.grant_diff, 'sleep'),
               patch.object(daily.alerts, 'webhook_from_env', return_value='test'),
               patch.object(daily.alerts, 'send', return_value=alert_delivered) as send,
               patch.object(daily.reviews, 'build_opener') as opener):
@@ -141,7 +142,8 @@ class DailyTests(unittest.TestCase):
                           for spec in diff.FIELDS}).encode()
         manifest = json.dumps({'schema_version': 1, 'release_id': 'live', 'reporting_week': '2026-10-23',
                                'grant_diff': {'schema_version': 1}, 'artifacts': {'tables': {'grant_review': {
-                                   'path': 'tables/grant_review.json', 'sha256': sha256(old).hexdigest()}}}}).encode()
+                                   'path': 'tables/grant_review.json', 'bytes': len(old),
+                                   'sha256': sha256(old).hexdigest()}}}}).encode()
         base = 'https://data.scienceimpacts.org/terminations/releases/live'
         selection = json.dumps({'schema_version': 1, 'release_id': 'live', 'manifest_url': f'{base}/manifest.json',
                                 'manifest_sha256': sha256(manifest).hexdigest()}).encode()
@@ -157,7 +159,7 @@ class DailyTests(unittest.TestCase):
         manifest = json.loads((release / 'manifest.json').read_bytes())
         public = manifest['grant_diff']
         self.assertEqual(public['counts'], {'insertions': 2, 'deletions': 2, 'modifications': 0})
-        self.assertEqual(len(public['grants']), 4)
+        self.assertEqual(len(json.loads((release / 'tables/grant_changes.json').read_bytes())), 4)
         self.assertEqual(manifest['artifacts']['tables']['grant_review']['sha256'],
                          sha256((release / 'tables/grant_review.json').read_bytes()).hexdigest())
 

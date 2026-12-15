@@ -1,10 +1,14 @@
+from contextlib import redirect_stderr
 import csv
 from hashlib import sha256
+from http.client import IncompleteRead
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 from compare_termination_rows import DEMO_DIR
 import termination_grant_diff as diff
@@ -77,6 +81,15 @@ class GrantDiffTests(unittest.TestCase):
         with patch.object(diff, 'load_baseline', return_value=('synthetic-baseline', 'a' * 64, totals, old)):
             diff.prepare(self.root / side, self.release, self.outputs(side), online=True)
 
+    def comparison(self):
+        manifest = json.loads(self.manifest_path.read_bytes())
+        return manifest, manifest['grant_diff']
+
+    def assert_no_rows(self, manifest):
+        self.assertNotIn('grants', manifest['grant_diff'])
+        self.assertNotIn('grant_changes', manifest['artifacts']['tables'])
+        self.assertFalse((self.release / 'tables/grant_changes.json').exists())
+
     def test_report_groups_grants_but_matches_composite_records(self):
         self.prepare(self.snapshot(), totals=EXPECTED_TOTALS)
         body = json.loads(self.manifest_path.read_bytes())
@@ -89,10 +102,14 @@ class GrantDiffTests(unittest.TestCase):
             'path': 'tables/grant_review.json', 'bytes': len(snapshot), 'sha256': sha256(snapshot).hexdigest()})
         self.assertEqual(json.loads(snapshot), self.snapshot('candidate'))
         self.assertNotIn('not review data', self.manifest_path.read_text() + snapshot.decode())
-        self.assertIs(diff.require_comparison(body), result)
+        rows = (self.release / 'tables/grant_changes.json').read_bytes()
+        self.assertEqual(body['artifacts']['tables']['grant_changes'], {
+            'path': 'tables/grant_changes.json', 'bytes': len(rows), 'sha256': sha256(rows).hexdigest()})
+        self.assertNotIn('grants', result)
+        self.assertIs(diff.require_comparison(body, lambda path: (self.release / path).read_bytes()), result)
         self.assertEqual(result['counts'], {'modifications': 11, 'insertions': 1, 'deletions': 2})
         self.assertEqual(result['totals']['after'], EXPECTED_TOTALS)
-        grants = {grant['grant_id']: grant for grant in result['grants']}
+        grants = {grant['grant_id']: grant for grant in json.loads(rows)}
         self.assertEqual(len(grants), 14)
         self.assertNotIn('SYN-NSF-0001', grants)
         self.assertNotIn('SYN-NIH-0012', grants)  # sub-cent noise
@@ -123,7 +140,8 @@ class GrantDiffTests(unittest.TestCase):
         downloads = self.manifest['artifacts']['downloads']
         manifest = dict(self.manifest, release_id=release_id, grant_diff={'schema_version': 1}, artifacts={
             'downloads': downloads,
-            'tables': {'grant_review': {'path': 'tables/grant_review.json', 'sha256': sha256(snapshot).hexdigest()}}})
+            'tables': {'grant_review': {'path': 'tables/grant_review.json', 'bytes': len(snapshot),
+                                        'sha256': sha256(snapshot).hexdigest()}}})
         manifest_url = f'{base}/manifest.json'
         urls = {manifest_url: encode(manifest), f'{base}/tables/grant_review.json': snapshot}
         pointer = 'https://scienceimpacts.org/termination-selection.json'
@@ -179,27 +197,30 @@ class GrantDiffTests(unittest.TestCase):
 
     def test_missing_baseline_does_not_claim_no_changes(self):
         self.prepare(None, totals=EXPECTED_TOTALS)
-        result = json.loads(self.manifest_path.read_bytes())['grant_diff']
+        manifest, result = self.comparison()
         self.assertEqual(result['baseline_release_id'], 'synthetic-baseline')
         self.assertEqual(result['status'], 'not_available')
         self.assertIsNone(result['counts'])
-        self.assertIsNone(result['grants'])
+        self.assert_no_rows(manifest)
         self.assertEqual(result['totals']['before'], EXPECTED_TOTALS)
 
     def test_incomplete_baseline_does_not_create_insertions(self):
         old = self.snapshot()
         old['NSF'] = []
-        self.prepare(old)
-        result = json.loads(self.manifest_path.read_bytes())['grant_diff']
+        log = io.StringIO()
+        with redirect_stderr(log):
+            self.prepare(old)
+        self.assertIn('row comparison unavailable (InputUnavailable)', log.getvalue())
+        manifest, result = self.comparison()
         self.assertEqual(result['reason'], 'baseline_snapshot_unavailable')
         self.assertIsNone(result['counts'])
-        self.assertIsNone(result['grants'])
+        self.assert_no_rows(manifest)
 
     def test_unchanged_release_has_known_zero_counts(self):
         self.prepare(self.snapshot(), side='baseline')
         result = json.loads(self.manifest_path.read_bytes())['grant_diff']
         self.assertEqual(result['counts'], {'modifications': 0, 'insertions': 0, 'deletions': 0})
-        self.assertEqual(result['grants'], [])
+        self.assertEqual(json.loads((self.release / 'tables/grant_changes.json').read_bytes()), [])
 
     def test_offline_build_never_reads_the_public_baseline(self):
         with patch.object(diff, 'load_baseline') as load:
@@ -209,7 +230,31 @@ class GrantDiffTests(unittest.TestCase):
         self.assertEqual(result['totals']['after'], EXPECTED_TOTALS)
         self.assertEqual(result['status'], 'not_available')
         self.assertEqual(result['reason'], 'public_baseline_unavailable')
-        self.assertTrue((self.release / 'tables/grant_review.json').is_file())
+        self.assertFalse((self.release / 'tables').exists())
+        self.assertEqual(json.loads(self.manifest_path.read_bytes())['artifacts']['tables'], {})
+
+    def test_public_reads_retry_only_transient_failures(self):
+        url = 'https://data.example.org/manifest.json'
+
+        def status(code):
+            error = HTTPError(url, code, 'private detail', {}, None)
+            self.addCleanup(error.close)
+            return error
+
+        for failures in ([URLError('reset'), status(503)], [IncompleteRead(b''), TimeoutError()]):
+            with (self.subTest(failures=failures), patch.object(diff, 'sleep'),
+                  patch.object(diff, 'build_opener') as opener):
+                opener.return_value.open.side_effect = [*failures, io.BytesIO(b'body')]
+                self.assertEqual(diff.fetch(url), b'body')
+        for error, attempts in ((status(404), 1), (status(503), 3)):
+            with (self.subTest(code=error.code), patch.object(diff, 'sleep'),
+                  patch.object(diff, 'build_opener') as opener):
+                opener.return_value.open.side_effect = error
+                log = io.StringIO()
+                with redirect_stderr(log):
+                    diff.prepare(self.root / 'candidate', self.release, self.outputs('candidate'), online=True)
+                self.assertEqual(opener.return_value.open.call_count, attempts)
+                self.assertEqual(log.getvalue(), 'grant comparison: public baseline unavailable (HTTPError)\n')
 
     def test_future_restoration_is_not_counted_at_earlier_cutoff(self):
         old = self.snapshot('baseline', '2026-10-10', '2026-10-09')

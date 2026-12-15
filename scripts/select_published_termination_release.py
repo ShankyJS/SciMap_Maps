@@ -145,16 +145,10 @@ def guarded_prepare(prepare, target, upload):
         return prepare(upload)
 
 
-def publication_endpoint(environ=os.environ):
-    account = environ.get('R2_ACCOUNT_ID', '').strip()
-    return environ.get('R2_ENDPOINT', '').strip() or (f'https://{account}.r2.cloudflarestorage.com' if account else '')
-
-
 def r2_settings(credential_prefix, endpoint, environ=os.environ):
     access, secret = (environ.get(credential_prefix + name, '').strip()
                       for name in ('ACCESS_KEY_ID', 'SECRET_ACCESS_KEY'))
-    configured_endpoint = (publication_endpoint(environ) if endpoint is None and credential_prefix == 'R2_'
-                           else environ.get('R2_ENDPOINT', '').strip())
+    configured_endpoint = environ.get('R2_ENDPOINT', '').strip()
     if not all((access, secret, configured_endpoint)):
         raise RuntimeError(f'{credential_prefix}ACCESS_KEY_ID, {credential_prefix}SECRET_ACCESS_KEY and R2_ENDPOINT are required')
     if endpoint is not None and configured_endpoint != endpoint:

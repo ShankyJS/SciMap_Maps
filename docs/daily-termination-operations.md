@@ -53,8 +53,10 @@ The daily publisher reads `https://scienceimpacts.org/termination-selection.json
 once before publication, matching the live `/grants` site. It verifies the
 selected manifest and its organization downloads by SHA-256. Neither the
 separate `website-release.json` rollback/test marker nor `latest-validated`
-is a fallback. A local build does not fetch the public pointer, so it reports
-candidate totals only.
+is a fallback. Brief network failures are retried. If a part of the comparison
+is still unavailable, the private run log names the part and the exception type.
+A local build does not fetch the public pointer, so it reports candidate totals
+only and writes neither grant table.
 
 **At website cutover:** update `PUBLIC_SELECTION` in `scripts/termination_grant_diff.py`
 and its selection test together with production `VITE_TERMINATION_SELECTION_URL`.
@@ -64,10 +66,16 @@ next candidate. An existing comparison always names its original baseline.
 - `totals.before` and `totals.after` use the respective release's verified
   organization tables at its reporting week. `NIH`, `NSF`, and `combined` each
   have `current` and `cumulative` values (`grants`, `dollars`). These are the
-  scientific counts, including the existing NIH subaward rules, not a sum of
-  changed awards. Dollars are USD decimal strings. An unavailable side or
+  published organization totals, the same numbers the live site shows. They
+  count records, including NIH subawards, so they are not a sum of the changed
+  grants and are not reconciled against the rows. Combined grants equal NIH plus
+  NSF. Combined dollars may differ from NIH plus NSF by one cent, because each
+  is rounded separately. Dollars are USD decimal strings. An unavailable side or
   agency is `null`, distinct from a verified zero.
-- `counts` and `grants` include each changed `(agency, grant_id)` once. NIH records match
+- `counts` covers each changed `(agency, grant_id)` once. The rows are a JSON array
+  in `tables/grant_changes.json`, declared as `artifacts.tables.grant_changes`
+  with `path`, `bytes` and `sha256`. Only the review page fetches it, after
+  checking the SHA-256. `/grants` never loads it. NIH records match
   `(grant_id, subgrant_id)`; NSF events match `(grant_id, date_status)`. A
   restoration that adds an NSF event or changes a NIH date modifies the grant;
   it does not insert a second grant. Insertions/deletions describe membership
@@ -75,10 +83,11 @@ next candidate. An existing comparison always names its original baseline.
   before/after institution and impact, plus changed fields by composite record.
   Source status labels are separate from Current and Cumulative membership
   at the release cutoff. Current is a subset of Cumulative.
-- `status: not_available` has a reason code and null `counts` and `grants`.
+- `status: not_available` has a reason code, null `counts` and no
+  `grant_changes` entry.
   This includes a selected release without a verified grant snapshot. Verified
   totals can still be shown independently. A complete comparison with no
-  changes has zero counts and an empty `grants` list.
+  changes has zero counts and an empty array in `grant_changes.json`.
 
 The comparison is public, like the rest of the release. Each release also
 publishes its own review fields at `tables/grant_review.json`, declared in the
