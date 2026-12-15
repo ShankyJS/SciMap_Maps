@@ -1,8 +1,11 @@
 """Read-only check of an independently approved staging review receipt."""
 import hashlib
 import json
+import math
 import re
 import time
+from datetime import date
+from decimal import Decimal
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
@@ -10,6 +13,7 @@ from compare_termination_rows import AGENCIES
 from select_published_termination_release import PUBLIC_BASE, RefuseRedirects, STAGING_PUBLIC_BASE, TARGETS
 from termination_notifications import release_name
 from termination_reviews import staging_links
+from validate_termination_outputs import reporting_week
 
 MAPS = 'scienceimpacts/SciMap_Maps'
 WEBSITE = 'clvcooke/scimap'
@@ -31,6 +35,7 @@ MANIFEST_KEYS = set('approval_candidate artifacts as_of code created_at grant_di
                     'metrics release_id release_validation reporting_week schema_version sources status validation'.split())
 AGENCY = {spec.agency: spec for spec in AGENCIES}
 FIELDS = {spec.agency: {field.name for field in spec.fields} | {'org_name'} for spec in AGENCIES}
+MONETARY = {spec.agency: {field.name for field in spec.fields if field.kind == 'money'} for spec in AGENCIES}
 TOTAL = {'grants': int, 'dollars': r'-?[0-9]+\.[0-9]{2}'}
 TOTALS = {agency: {'current': TOTAL, 'cumulative': TOTAL} for agency in (*AGENCY, 'combined')}
 
@@ -163,6 +168,38 @@ def verify(env, inputs, fetch=get):
     return raw, candidate, receipt['deployment']
 
 
+def finite(value):
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
+def nullable_number(value):
+    return value is None or finite(value)
+
+
+def check_public_json(name, data, artifacts):
+    if name == 'inputs/analysis-files.json':
+        downloads = artifacts['downloads']
+        expected = {entry['path'].split('/')[-1]: {key: entry[key] for key in FILE} for entry in downloads.values()}
+        require(len(downloads) == len(expected) == 9 and matches(data, (NAME, FILE)) and data == expected)
+    elif name == 'institutions.json':
+        require(matches(data, {'GRANT_LOSSES': [{
+            'org_name': lambda value: isinstance(value, str), 'lat': finite, 'lon': finite,
+            'terminated_loss': finite, 'terminated_loss_noself': finite, 'nih_loss': finite, 'nsf_loss': finite,
+            'terminated_num': int, 'nih_num': int, 'nsf_num': int}]}))
+    elif name == 'state-total-losses.json':
+        require(matches(data, {'STATE_LOSSES': (NAME, {
+            'state_code': NAME, 'term_loss': nullable_number, 'term_job_loss': nullable_number,
+            'idc_loss': lambda value: finite(value) and value == 0,
+            'idc_job_loss': lambda value: finite(value) and value == 0})}))
+        require(all(code == row['state_code'] for code, row in data['STATE_LOSSES'].items()))
+    else:
+        require(name in ('tables/states.json', 'tables/counties.json', 'tables/districts.json'))
+        columns = {f'{agency}_{kind}_loss': nullable_number for agency in ('nih', 'nsf', 'total')
+                   for kind in ('econ', 'funding', 'job')}
+        require(matches(data, [{'id': lambda value: isinstance(value, str),
+                                'name': lambda value: isinstance(value, str), **columns}]))
+
+
 def check_evidence(validation):
     checks = validation['checks']
     require(checks and validation.get('warnings', []) == [item['name'] for item in checks if item['status'] == 'warning'])
@@ -173,7 +210,8 @@ def check_evidence(validation):
 
 def check_manifest(manifest, report):
     require(manifest.keys() == MANIFEST_KEYS and manifest['status'] == 'validated')
-    require(type(manifest['schema_version']) is int and matches(manifest['reporting_week'], DATE)
+    require(type(manifest['schema_version']) is int
+            and manifest['reporting_week'] == reporting_week(date.fromisoformat(manifest['as_of'])).isoformat()
             and isinstance(manifest['created_at'], str))
     require(matches(manifest['code'], {repo: PUBLIC_RUN['code'] for repo in ('scimap', 'SciMap_Maps')}))
     validation = manifest['validation']
@@ -207,7 +245,7 @@ def artifact_entries(manifest):
 
 
 def metric(value):
-    return type(value) in (int, float) or (bool(value) and matches(value, (NAME, metric)))
+    return finite(value) or (bool(value) and matches(value, (NAME, metric)))
 
 
 def check_release(manifest, release_id, read, *, baseline=False):
@@ -248,6 +286,10 @@ def check_snapshot(snapshot):
             components[component] = values
             require(isinstance(values, dict) and values.keys() == FIELDS[agency]
                     and all(nullable_text(value) for value in values.values()))
+            for field in MONETARY[agency]:
+                require(money(values[field]))
+                if values[field] == '-0.00':
+                    values[field] = '0.00'
         if agency == 'NSF':
             require(all('termination_date' in components for components in index[agency].values()))
     return index
@@ -268,8 +310,6 @@ def check_records(row, components):
         require(component not in seen)
         seen.add(component)
         values = components.get(component, {})
-        if row['category'] == 'insertion':
-            require(values)
         require(isinstance(record['changes'], list) and record['changes'])
         fields = set()
         for change in record['changes']:
@@ -277,9 +317,18 @@ def check_records(row, components):
                     and isinstance(change['field'], str) and change['field'] in FIELDS[agency]
                     and all(nullable_text(change[key]) for key in ('before', 'after', 'delta')))
             field = change['field']
-            require(field not in fields and change['after'] == values.get(field))
-            require(row['category'] != 'insertion' or change['before'] is None)
+            before, after, delta = change['before'], change['after'], change['delta']
+            require(field not in fields and after == values.get(field))
+            require(row['category'] != 'insertion' or before is None)
+            monetary = field in MONETARY[agency]
+            require(not monetary or money(before))
+            if monetary and before is not None and after is not None:
+                require(delta is not None and money(delta) and Decimal(delta) == Decimal(after) - Decimal(before))
+            else:
+                require(delta is None)
             fields.add(field)
+    if row['category'] == 'insertion':
+        require(seen == components.keys())
 
 
 def comparison(manifest, read):
@@ -315,6 +364,8 @@ def comparison(manifest, read):
     unchanged = {agency: len(grants) for agency, grants in snapshot.items()}
     remaining = {side: {agency: {scope: total['grants'] for scope, total in totals[agency].items()}
                         for agency in AGENCY} for side, totals in diff['totals'].items()}
+    balances = {side: {agency: {scope: Decimal(total['dollars']) for scope, total in scopes.items()}
+                       for agency, scopes in totals.items()} for side, totals in diff['totals'].items()}
     for row in rows:
         require(isinstance(row, dict) and row.keys() == {'agency', 'grant_id', 'category', 'before', 'after', 'records'})
         key = row['agency'], row['grant_id']
@@ -332,6 +383,11 @@ def comparison(manifest, read):
             if row[side] is not None:
                 for scope in ('current', 'cumulative'):
                     remaining[side][agency][scope] -= row[side][scope]
+                    amount = row[side][scope + '_dollars']
+                    for group in (agency, 'combined'):
+                        balance = balances[side][group][scope]
+                        if balance is not None:
+                            balances[side][group][scope] = None if amount is None else balance - Decimal(amount)
         # A title or date edit changes the records but not the impact summary in before/after.
         require(category != 'modification' or row['before'] != row['after'] or any(
             change['before'] != change['after'] for record in row['records'] for change in record['changes']))
@@ -339,6 +395,15 @@ def comparison(manifest, read):
     require(remaining['before'] == remaining['after'])
     for agency, scopes in remaining['after'].items():
         require(all(0 <= count <= unchanged[agency] for count in scopes.values()))
+    unchanged['combined'] = sum(unchanged.values())
+    for agency in unchanged:
+        for scope in ('current', 'cumulative'):
+            before = balances['before'][agency][scope]
+            after = balances['after'][agency][scope]
+            if before is not None and after is not None:
+                require(abs(after - before) <= Decimal('0.01'))
+            if not unchanged[agency]:
+                require(all(value is None or abs(value) <= Decimal('0.01') for value in (before, after)))
 
 
 def check_code(manifest, inputs):

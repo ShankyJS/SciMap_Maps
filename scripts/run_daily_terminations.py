@@ -385,14 +385,8 @@ def staging_handoff(env, inputs):
         with path.open('rb') as stream:
             header = stream.peek()
             gate.require(not header.startswith((b'#!', b'\x7fELF', b'MZ')) and (not header or header.lstrip()))
-            relative = path.relative_to(root)
-            if header.lstrip().startswith(b'{') and relative.as_posix() not in (
-                    'manifest.json', 'inputs/scientific-run.json', 'inputs/analysis-files.json', 'tables/grant_review.json'):
-                gate.require(path.suffix in ('.json', '.geojson'))
-                data = gate.parse(stream.read())
-                gate.require(not {'comparison', 'inputs', 'validation', 'outputs'}.intersection(data))
-                stream.seek(0)
-            digests[relative] = file_digest(stream, 'sha256')
+            gate.require(path.suffix == '.json' or not header.lstrip().startswith((b'{', b'[')))
+            digests[path.relative_to(root)] = file_digest(stream, 'sha256')
 
     # A tile level is one approved path template, pinned by the digest of its whole tree.
     members = {}
@@ -400,7 +394,7 @@ def staging_handoff(env, inputs):
         tiles = re.fullmatch(r'(tiles/[a-z]+/)\{z\}/\{x\}/\{y\}\.pbf', name)
         gate.require(tiles or name in ('inputs/scientific-run.json', 'inputs/analysis-files.json') or (
             not name.startswith('inputs/') and re.fullmatch(
-                r'(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(?:parquet|json|geojson|csv|pmtiles|pbf)', name)))
+                r'(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(?:parquet|json|csv|pmtiles|pbf)', name)))
         pattern = re.escape(tiles[1]) + r'\d+/\d+/\d+\.pbf' if tiles else re.escape(name)
         members[name] = sorted(path for path in digests if re.fullmatch(pattern, path.as_posix()))
     allowed = [Path('manifest.json'), *(path for matched in members.values() for path in matched)]
@@ -412,9 +406,9 @@ def staging_handoff(env, inputs):
     private = {sources.read_lock(sources.LOCK)[sources.COUNTY_NAME][1], report['report_sha256']}
     gate.require(all(digest.hexdigest() not in private for digest in digests.values()))
     gate.comparison(manifest, lambda name: (root / name).read_bytes())
-    if 'inputs/analysis-files.json' in paths:
-        files = gate.parse((root / 'inputs/analysis-files.json').read_bytes())
-        gate.require(gate.matches(files, (gate.NAME, gate.FILE)))
+    for name in paths:
+        if name.endswith('.json') and name not in ('inputs/scientific-run.json', 'tables/grant_review.json', 'tables/grant_changes.json'):
+            gate.check_public_json(name, gate.parse((root / name).read_bytes()), manifest['artifacts'])
     pinned = set()
 
     for entry in gate.artifact_entries(manifest):
@@ -427,6 +421,8 @@ def staging_handoff(env, inputs):
             gate.require(len(matched) == entry['file_count'])
         else:
             tree = digests[matched[0]]
+            if 'bytes' in entry:
+                gate.require((root / name).stat().st_size == entry['bytes'])
         gate.require(tree.hexdigest() == entry['sha256'])
         pinned.add(name)
     gate.require(pinned == set(paths))

@@ -91,7 +91,7 @@ class StagingGateTests(unittest.TestCase):
                 self.receipt['diff_sha256'] = digest(json.dumps(self.diff, sort_keys=True, separators=(',', ':')).encode())
             manifest = encode({
                 'schema_version': 1, 'created_at': '2026-12-15T12:00:00Z', 'status': 'validated', 'metrics': {},
-                'sources': {}, 'reporting_week': '2026-12-15', 'institution_points': {}, 'limitations': [],
+                'sources': {}, 'reporting_week': '2026-12-11', 'institution_points': {}, 'limitations': [],
                 'release_id': name, 'approval_candidate': True, 'as_of': '2026-12-15',
                 **({'grant_diff': self.diff} if key == 'candidate' else {}),
                 'validation': {'status': 'passed'}, 'release_validation': {'status': 'passed'},
@@ -371,11 +371,34 @@ class StagingGateTests(unittest.TestCase):
             (root / report).write_bytes(self.responses[base + report])
             manifest = json.loads(self.responses[base + 'manifest.json'])
             manifest['release_id'] = manifest['grant_diff']['candidate_release_id'] = 'staging-1-1'
-            manifest['artifacts']['institutions'] = {'path': 'data.json', 'sha256': digest(b'[1]')}
-            (root / 'data.json').write_bytes(b'[1]')
+            institution = dict(org_name='University', lat=39.5, lon=-78, terminated_loss=10, terminated_loss_noself=9,
+                               nih_loss=8, nsf_loss=2, terminated_num=2, nih_num=1, nsf_num=1)
+            institutions = encode({'GRANT_LOSSES': [institution]})
+            manifest['artifacts']['institutions'] = {'path': 'institutions.json', 'sha256': digest(institutions)}
+            (root / 'institutions.json').write_bytes(institutions)
             (root / 'tables').mkdir()
             for entry in manifest['artifacts']['tables'].values():
                 (root / entry['path']).write_bytes(self.responses[base + entry['path']])
+            extra = []
+
+            def artifact(name, data):
+                (root / name).write_bytes(data)
+                extra.append(name)
+                return dict(path=name, bytes=len(data), sha256=digest(data))
+
+            state = dict(state_code='MD', term_loss=10, term_job_loss=None, idc_loss=0, idc_job_loss=0)
+            manifest['artifacts']['state_totals'] = artifact('state-total-losses.json', encode({'STATE_LOSSES': {'MD': state}}))
+            table = dict(id='24', name='Maryland', nih_econ_loss=5, nih_funding_loss=8, nih_job_loss=None,
+                         nsf_econ_loss=1, nsf_funding_loss=2, nsf_job_loss=None, total_econ_loss=6,
+                         total_funding_loss=10, total_job_loss=None)
+            for area in ('states', 'counties', 'districts'):
+                manifest['artifacts']['tables'][area] = artifact(f'tables/{area}.json', encode([table]))
+            (root / 'downloads').mkdir()
+            downloads = [f'terminations_{area}{suffix}.csv' for area in ('state', 'county', 'district', 'org')
+                         for suffix in ('', '_nsf')] + ['terminations_org_combined.csv']
+            manifest['artifacts']['downloads'] = {name: artifact('downloads/' + name, b'csv') for name in downloads}
+            index = {name: dict(bytes=3, sha256=digest(b'csv')) for name in downloads}
+            manifest['artifacts']['inputs']['analysis_files'] = artifact('inputs/analysis-files.json', encode(index))
             tree = sha256()  # The website's digest_tree: path order, not string order.
             for tile in ('2/1/1', '10/1/1'):
                 path = root / f'tiles/states/{tile}.pbf'
@@ -390,7 +413,7 @@ class StagingGateTests(unittest.TestCase):
             tables = ['tables/grant_changes.json', 'tables/grant_review.json']
             env = dict(RUNNER_TEMP=work, GITHUB_RUN_ID='1', GITHUB_RUN_ATTEMPT='1',
                        APPROVED_MAPS_SHA=inputs['maps_sha'], APPROVED_WEBSITE_SHA=inputs['website_sha'],
-                       PUBLIC_RELEASE_PATHS=json.dumps([report, 'data.json', tiles, *tables]), BUILT_MANIFEST_SHA256=digest(raw))
+                       PUBLIC_RELEASE_PATHS=json.dumps([report, 'institutions.json', tiles, *tables, *extra]), BUILT_MANIFEST_SHA256=digest(raw))
             daily.staging_handoff(env, inputs)
             destination = Path(work) / 'review'
             env['RUNNER_TEMP'] = str(destination)
@@ -401,7 +424,7 @@ class StagingGateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 daily.staging_handoff({**env, 'GITHUB_RUN_ID': '2'}, inputs)
             other.rename(root)
-            for name in ('manifest.json', report, 'data.json', 'tiles/states/2/1/1.pbf', *tables):
+            for name in ('manifest.json', report, 'institutions.json', 'tiles/states/2/1/1.pbf', *tables):
                 path = root / name
                 data = path.read_bytes()
                 path.write_bytes(data + b' ')
@@ -412,9 +435,21 @@ class StagingGateTests(unittest.TestCase):
             private = encode(dict(projection, comparison={'files': {}}))
             cases = [('inputs', 'scientific_run', encode(bad)) for bad in self.invalid_reports(projection)]
             cases.extend(('tables', name, private) for name in ('grant_review', 'grant_changes'))
+            diagnostic = json.loads(private)
+            cases.extend((None, 'institutions', encode(payload)) for payload in (
+                [diagnostic], {'wrapper': diagnostic}, {'GRANT_LOSSES': [dict(institution, extra=diagnostic)]},
+                {'GRANT_LOSSES': [dict(institution, lat=float('inf'))]}, {'GRANT_LOSSES': [dict(institution, nih_num=True)]}))
+            for area in ('states', 'counties', 'districts'):
+                cases.append(('tables', area, encode([dict(table, extra=diagnostic)])))
+                cases.append(('tables', area, encode([dict(table, total_job_loss=False)])))
+            for invalid in (dict(state, state_code='VA'), dict(state, idc_loss=1), dict(state, extra=diagnostic)):
+                cases.append((None, 'state_totals', encode({'STATE_LOSSES': {'MD': invalid}})))
+            cases.append(('inputs', 'analysis_files', encode({})))
+            cases.append(('inputs', 'analysis_files', encode({**index, downloads[0]: dict(bytes=3, sha256='0' * 64)})))
             for group, name, data in cases:
                 rehashed = deepcopy(manifest)
-                entry = rehashed['artifacts'][group][name]
+                artifacts = rehashed['artifacts']
+                entry = artifacts[group][name] if group else artifacts[name]
                 path = root / entry['path']
                 kept = path.read_bytes()
                 path.write_bytes(data)
@@ -428,13 +463,13 @@ class StagingGateTests(unittest.TestCase):
             import fetch_daily_inputs as sources
             county = b'county,commuters\n1,2\n'
             lock = {sources.COUNTY_NAME: (len(county), digest(county))}
-            for name in ('data.json', 'tiles/states/2/1/1.pbf'):
+            for name in ('institutions.json', 'tiles/states/2/1/1.pbf'):
                 path = root / name
                 kept = path.read_bytes()
                 for data in (private, county):
                     path.write_bytes(data)
                     rehashed = deepcopy(manifest)
-                    if name == 'data.json':
+                    if name == 'institutions.json':
                         rehashed['artifacts']['institutions']['sha256'] = digest(data)
                     else:
                         tree = sha256()
@@ -461,15 +496,16 @@ class StagingGateTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     daily.staging_handoff(env, inputs)
                 (root / name).unlink()
-            (root / 'data.json').chmod(0o755)
+            path = root / 'institutions.json'
+            path.chmod(0o755)
             with self.assertRaises(ValueError):
                 daily.staging_handoff(env, inputs)
-            (root / 'data.json').unlink()
-            (root / 'data.json').symlink_to(root / report)
+            path.unlink()
+            path.symlink_to(root / report)
             with self.assertRaises(ValueError):
                 daily.staging_handoff(env, inputs)
-            (root / 'data.json').unlink()
-            (root / 'data.json').write_bytes(b'[1]')
+            path.unlink()
+            path.write_bytes(institutions)
             daily.staging_handoff(env, inputs)
             self.assertEqual((root.parent / 'public/manifest.json').read_bytes(), raw)
 
@@ -535,6 +571,52 @@ class StagingGateTests(unittest.TestCase):
         self.set_diff()
         gate.verify(self.approval(), self.inputs, self.fetch)
 
+    def test_known_dollar_movements_and_field_deltas(self):
+        for agency, inflated in [('NIH', '110.01'), ('NSF', '120.09')]:
+            for side in ('before', 'after'):
+                for scope in ('current', 'cumulative'):
+                    totals = deepcopy(self.diff['totals'])
+                    totals[side][agency][scope]['dollars'] = inflated
+                    totals[side]['combined'][scope]['dollars'] = '130.10'
+                    with self.subTest(agency=agency, side=side, scope=scope):
+                        self.rejected(totals=totals)
+        insertion, modification, deletion = self.grants
+        for row, delta in [(insertion, '0.00'), (deletion, '0.00'), (modification, '999.00'), (modification, None)]:
+            with patch.dict(row['records'][0]['changes'][0], delta=delta):
+                self.rejected()
+        for row, side in [(insertion, 'after'), (modification, 'before'), (modification, 'after'), (deletion, 'before')]:
+            for scope in ('current_dollars', 'cumulative_dollars'):
+                with patch.dict(row[side], {scope: '100.00'}):
+                    self.rejected()
+
+    def test_insertions_cover_all_components_but_edits_may_be_partial(self):
+        values = dict(self.snapshot['NIH'][0][2], current_loss='-0.00')
+        self.snapshot['NIH'].append(['insertion', 'second', values])
+        self.snapshot['NIH'].append(['modification', 'unchanged', values])
+        self.rejected()
+        self.grants[0]['records'].append(dict(identity={'subgrant_id': 'second'}, changes=[
+            dict(field='current_loss', before=None, after='0.00', delta=None)]))
+        self.set_diff()
+        gate.verify(self.approval(), self.inputs, self.fetch)
+        nsf = self.snapshot['NSF'][0][2]
+        self.snapshot['NSF'].extend([['new', 'termination_date', dict(nsf, total_loss='2.00')],
+                                     ['new', 'reinstatement_date', dict(nsf, total_loss='-1.00')]])
+        impact = dict(institutions=['University'], current=False, current_dollars='1.00',
+                      cumulative=True, cumulative_dollars='2.00')
+        records = [dict(identity={'date_status': status}, changes=[dict(field='total_loss', before=None, after=value, delta=None)])
+                   for status, value in [('termination_date', '2.00'), ('reinstatement_date', '-1.00')]]
+        self.grants.append(dict(agency='NSF', grant_id='new', category='insertion', before=None, after=impact, records=records))
+        self.diff['counts']['insertions'] += 1
+        after = self.diff['totals']['after']
+        after['NSF']['current']['dollars'] = '21.09'
+        after['combined']['current']['dollars'] = '31.10'
+        after['NSF']['cumulative'].update(grants=4, dollars='22.09')
+        after['combined']['cumulative'].update(grants=6, dollars='32.10')
+        self.set_diff()
+        gate.verify(self.approval(), self.inputs, self.fetch)
+        records.pop()
+        self.rejected()
+
     def test_approved_combined_totals_must_equal_both_agencies(self):
         for side in ('before', 'after'):
             for scope in ('current', 'cumulative'):
@@ -567,6 +649,12 @@ class StagingGateTests(unittest.TestCase):
         renamed = deepcopy(unchanged)
         renamed[0]['changes'][0]['after'] = 'B'
         self.grants = [insertion, {**same, 'records': renamed}, deletion]
+        self.snapshot['NIH'][1][2]['current_loss'] = '5.00'
+        for scope in ('current', 'cumulative'):
+            self.diff['totals']['after']['NIH'][scope]['dollars'] = '10.00'
+            self.diff['totals']['after']['combined'][scope]['dollars'] = '30.09'
+        with patch.dict(renamed[0]['changes'][0], delta='1.00'):
+            self.rejected()
         self.set_diff()
         gate.verify(self.approval(), self.inputs, self.fetch)
 
@@ -618,6 +706,8 @@ class StagingGateTests(unittest.TestCase):
 
     def invalid_manifests(self, manifest):
         yield dict(manifest, status='failed')
+        yield dict(manifest, reporting_week='2026-12-04')
+        yield dict(manifest, reporting_week='2026-12-15')
         yield dict(manifest, comparison={})
         yield dict(manifest, grant_diff=dict(manifest['grant_diff'], status='not_available'))
         diagnostics = {'checks': [{'name': 'source_freshness', 'status': 'passed', 'problems': ['private']}]}
