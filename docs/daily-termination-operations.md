@@ -53,8 +53,8 @@ The daily publisher reads `https://scienceimpacts.org/termination-selection.json
 once before publication, matching the live `/grants` site. It verifies the
 selected manifest and its organization downloads by SHA-256. Neither the
 separate `website-release.json` rollback/test marker nor `latest-validated`
-is a fallback. Brief network failures are retried. If a part of the comparison
-is still unavailable, the private run log names the part and the exception type.
+is a fallback. Brief network failures are retried. For caught read or comparison
+errors, the private run log names the affected part and exception type.
 By default a local build reports candidate totals only and writes neither grant
 table. Pass `--compare-live` to read the public selection and build the same
 grant tables as `--publish` without credentials, uploads or pointer changes.
@@ -76,8 +76,8 @@ next candidate. An existing comparison always names its original baseline.
   agency is `null`, distinct from a verified zero.
 - `counts` covers each changed `(agency, grant_id)` once. The rows are a JSON array
   in `tables/grant_changes.json`, declared as `artifacts.tables.grant_changes`
-  with `path`, `bytes` and `sha256`. Only the review page fetches it, after
-  checking the SHA-256. `/grants` never loads it. NIH records match
+  with `path`, `bytes` and `sha256`. The review page and staging sender
+  fetch and verify the table; `/grants` does not need it. NIH records match
   `(grant_id, subgrant_id)`; NSF events match `(grant_id, date_status)`. A
   restoration that adds an NSF event or changes a NIH date modifies the grant;
   it does not insert a second grant. Insertions/deletions describe membership
@@ -91,8 +91,9 @@ next candidate. An existing comparison always names its original baseline.
   totals can still be shown independently. A complete comparison with no
   changes has zero counts and an empty array in `grant_changes.json`.
 
-The comparison is public, like the rest of the release. Each release also
-publishes its own review fields at `tables/grant_review.json`, declared in the
+The comparison is public, like the rest of the release. If the candidate
+snapshot fails validation, publication can proceed without either grant table.
+Otherwise the publisher includes `tables/grant_review.json`, declared in the
 manifest as `artifacts.tables.grant_review`, so the existing publisher uploads
 and verifies it. The next run uses the selected release's copy as its baseline
 after checking its SHA-256. It holds only the fields listed in `FIELDS` in

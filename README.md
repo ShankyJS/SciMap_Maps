@@ -51,7 +51,7 @@ python3 scripts/validate_termination_outputs.py /tmp/termination-run \
 
 ### Private row comparison (offline)
 
-`scripts/compare_termination_rows.py` compares the cleaned outputs of two runs (`nih_terminations_clean.csv`, `nsf_terminations_clean.csv`) row by row. This standalone command is a private review aid that the daily workflow does not run. Each published release has its own public comparison; see [Grant comparison for release review](docs/daily-termination-operations.md#grant-comparison-for-release-review-s01-57-t06-t08-t10). See a readable result on synthetic data with:
+`scripts/compare_termination_rows.py` compares the cleaned outputs of two runs (`nih_terminations_clean.csv`, `nsf_terminations_clean.csv`) row by row. This standalone command is a private review aid that the daily workflow does not run. For the public comparison and when it is available, see [Grant comparison for release review](docs/daily-termination-operations.md#grant-comparison-for-release-review-s01-57-t06-t08-t10). See a readable result on synthetic data with:
 
 ```bash
 python3 scripts/compare_termination_rows.py --demo
