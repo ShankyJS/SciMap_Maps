@@ -5,6 +5,7 @@ import os
 import tempfile
 import time
 import unittest
+from copy import deepcopy
 from functools import cache
 from hashlib import sha256
 from unittest.mock import patch
@@ -44,7 +45,8 @@ class StagingGateTests(unittest.TestCase):
             self.responses[f'https://api.github.com/repos/{repo}/commits/{revision}'] = encode({'sha': revision})
         for key, name in (('baseline', 'live'), ('candidate', 'new')):
             base = f'{DATA}/releases/{name}/'
-            code = {'revision': 'a' * 40, 'dirty': False}
+            code = {'revision': ('e' if key == 'baseline' else 'a') * 40, 'dirty': False}
+            website = {'revision': ('f' if key == 'baseline' else 'b') * 40, 'dirty': False}
             report = encode({'code': code, 'status': 'passed', 'outputs': {
                 f'{agency}_terminations_clean.csv': {'sha256': digest((name + agency).encode())}
                 for agency in ('nih', 'nsf')}})
@@ -52,7 +54,7 @@ class StagingGateTests(unittest.TestCase):
             manifest = encode({
                 'release_id': name, 'approval_candidate': True,
                 'validation': {'status': 'passed'}, 'release_validation': {'status': 'passed'},
-                'code': {'SciMap_Maps': code, 'scimap': {'revision': 'b' * 40, 'dirty': False}},
+                'code': {'SciMap_Maps': code, 'scimap': website},
                 'artifacts': {'inputs': {'scientific_run': {'path': 'inputs/scientific-run.json',
                                                            'sha256': digest(report)}}},
             })
@@ -132,25 +134,40 @@ class StagingGateTests(unittest.TestCase):
                 gate.verify(self.approval(), self.inputs, self.fetch)
 
     def test_valid_manifest_digest_does_not_excuse_wrong_provenance(self):
-        url = DATA + '/releases/new/manifest.json'
-        manifest = json.loads(self.responses[url])
-        for change in ({'dirty': True}, {'revision': 'c' * 40}):
-            with patch.dict(manifest['code']['scimap'], change), self.assertRaises(ValueError):
-                self.responses[url] = encode(manifest)
-                self.receipt['candidate']['manifest_sha256'] = digest(self.responses[url])
-                gate.verify(self.approval(), self.inputs, self.fetch)
+        for key, source in [('candidate', 'scimap'), ('candidate', 'SciMap_Maps'),
+                            ('candidate', 'report'), ('baseline', 'report')]:
+            for change in ({'dirty': True}, {'revision': 'c' * 40}):
+                with self.subTest(key=key, source=source, change=change), patch.dict(self.responses), \
+                        patch.object(self, 'receipt', deepcopy(self.receipt)):
+                    base = f"{DATA}/releases/{self.receipt[key]['release_id']}/"
+                    manifest = json.loads(self.responses[base + 'manifest.json'])
+                    run = manifest['artifacts']['inputs']['scientific_run']
+                    report = json.loads(self.responses[base + run['path']])
+                    if source != 'report':
+                        manifest['code'][source].update(change)
+                    if source != 'scimap':
+                        report['code'].update(change)
+                    self.responses[base + run['path']] = encode(report)
+                    run['sha256'] = digest(self.responses[base + run['path']])
+                    self.set_manifest(key, manifest)
+                    with self.assertRaises(ValueError):
+                        gate.verify(self.approval(), self.inputs, self.fetch)
 
-    def set_report_path(self, key, path):
+    def set_manifest(self, key, manifest):
         release = self.receipt[key]
         url = f"{DATA}/releases/{release['release_id']}/manifest.json"
-        manifest = json.loads(self.responses[url])
-        manifest['artifacts']['inputs']['scientific_run']['path'] = path
         self.responses[url] = encode(manifest)
         release['manifest_sha256'] = digest(self.responses[url])
         if key == 'baseline':
             self.responses[SITE] = encode({**json.loads(self.responses[SITE]),
                                            'manifest_sha256': release['manifest_sha256']})
             self.receipt['site_sha256'] = digest(self.responses[SITE])
+
+    def set_report_path(self, key, path):
+        url = f"{DATA}/releases/{self.receipt[key]['release_id']}/manifest.json"
+        manifest = json.loads(self.responses[url])
+        manifest['artifacts']['inputs']['scientific_run']['path'] = path
+        self.set_manifest(key, manifest)
 
     def test_live_legacy_report_is_digest_bound(self):
         base = DATA + '/releases/live/'
