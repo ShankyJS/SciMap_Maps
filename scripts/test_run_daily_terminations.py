@@ -151,9 +151,16 @@ class DailyTests(unittest.TestCase):
         base = 'https://data.scienceimpacts.org/terminations/releases/live'
         selection = json.dumps({'schema_version': 1, 'release_id': 'live', 'manifest_url': f'{base}/manifest.json',
                                 'manifest_sha256': sha256(manifest).hexdigest()}).encode()
-        self.public_read = lambda request, timeout: io.BytesIO({
-            'https://scienceimpacts.org/termination-selection.json': selection, f'{base}/manifest.json': manifest,
-            f'{base}/tables/grant_review.json': old}[request.full_url])
+        bodies = {'https://scienceimpacts.org/termination-selection.json': selection,
+                  f'{base}/manifest.json': manifest, f'{base}/tables/grant_review.json': old}
+
+        def public_read(request, timeout):
+            body = bodies[request.full_url]
+            response = io.BytesIO(body)
+            response.headers = {'Content-Length': str(len(body))}
+            return response
+
+        self.public_read = public_read
 
     def test_compare_live_builds_public_tables_without_publishing(self):
         self.use_public_snapshot()
