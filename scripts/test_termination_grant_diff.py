@@ -222,10 +222,12 @@ class GrantDiffTests(unittest.TestCase):
         self.assertEqual(result['counts'], {'modifications': 0, 'insertions': 0, 'deletions': 0})
         self.assertEqual(json.loads((self.release / 'tables/grant_changes.json').read_bytes()), [])
 
-    def test_offline_build_never_reads_the_public_baseline(self):
-        with patch.object(diff, 'load_baseline') as load:
-            diff.prepare(self.root / 'candidate', self.release, self.outputs('candidate'))
+    def test_offline_build_only_needs_local_totals(self):
+        log = io.StringIO()
+        with patch.object(diff, 'load_baseline') as load, redirect_stderr(log):
+            diff.prepare(self.root / 'missing', self.release, {})
         load.assert_not_called()
+        self.assertEqual(log.getvalue(), '')
         result = json.loads(self.manifest_path.read_bytes())['grant_diff']
         self.assertEqual(result['totals']['after'], EXPECTED_TOTALS)
         self.assertEqual(result['status'], 'not_available')
@@ -241,10 +243,18 @@ class GrantDiffTests(unittest.TestCase):
             self.addCleanup(error.close)
             return error
 
-        for failures in ([URLError('reset'), status(503)], [IncompleteRead(b''), TimeoutError()]):
-            with (self.subTest(failures=failures), patch.object(diff, 'sleep'),
+        def response(body, headers):
+            stream = io.BytesIO(body)
+            stream.headers = headers
+            return stream
+
+        fixed = {'Content-Length': '4'}
+        for attempts in ([URLError('reset'), status(503), response(b'body', {})],
+                         [IncompleteRead(b''), TimeoutError(), response(b'body', {})],
+                         [response(b'bo', fixed), response(b'body', fixed)]):
+            with (self.subTest(attempts=attempts), patch.object(diff, 'sleep'),
                   patch.object(diff, 'build_opener') as opener):
-                opener.return_value.open.side_effect = [*failures, io.BytesIO(b'body')]
+                opener.return_value.open.side_effect = attempts
                 self.assertEqual(diff.fetch(url), b'body')
         for error, attempts in ((status(404), 1), (status(503), 3)):
             with (self.subTest(code=error.code), patch.object(diff, 'sleep'),

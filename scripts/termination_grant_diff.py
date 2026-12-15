@@ -10,7 +10,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from time import sleep
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -207,6 +207,9 @@ def fetch(url):
                 body = response.read(limit + 1)
                 if len(body) > limit:
                     raise ValueError('Release file exceeds the review read limit')
+                length = response.headers.get('Content-Length')
+                if length is not None and len(body) < int(length):
+                    raise IncompleteRead(body, int(length) - len(body))
                 return body
         except (OSError, HTTPException) as error:
             refused = isinstance(error, HTTPError) and error.code < 500 and error.code != 429
@@ -327,20 +330,20 @@ def prepare(analysis: Path, release: Path, outputs, *, online=False):
             old_id, old_digest, before_totals, before = load_baseline()
         except INPUT_ERRORS as error:
             log_unavailable('public baseline', error)
-    try:
-        candidate = snapshot(analysis, manifest['as_of'], manifest['reporting_week'], outputs)
-    except INPUT_ERRORS as error:
-        log_unavailable('candidate snapshot', error)
+        try:
+            candidate = snapshot(analysis, manifest['as_of'], manifest['reporting_week'], outputs)
+        except INPUT_ERRORS as error:
+            log_unavailable('candidate snapshot', error)
     result = {
         'schema_version': SCHEMA_VERSION, 'baseline_release_id': old_id,
         'baseline_manifest_sha256': old_digest,
         'candidate_release_id': manifest['release_id'], 'status': 'not_available',
-        'reason': ('candidate_snapshot_unavailable' if candidate is None else
+        'reason': ('candidate_snapshot_unavailable' if online and candidate is None else
                    'baseline_snapshot_unavailable' if old_id else 'public_baseline_unavailable'),
         'totals': {'before': before_totals, 'after': org_totals(manifest, lambda p: (release / p).read_bytes())},
         'counts': None,
     }
-    if online and candidate is not None:
+    if candidate is not None:
         write_table(release, manifest, 'grant_review', candidate)
     if before is not None and candidate is not None:
         try:
