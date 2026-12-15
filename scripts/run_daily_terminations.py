@@ -365,6 +365,7 @@ def staging_run(env):
 
 
 def staging_handoff(env, inputs):
+    import fetch_daily_inputs as sources
     import verify_staging_candidate as gate
     from hashlib import file_digest, sha256
 
@@ -382,8 +383,16 @@ def staging_handoff(env, inputs):
         info = path.stat()
         gate.require(path.is_file() and info.st_nlink == 1 and not info.st_mode & 0o111)
         with path.open('rb') as stream:
-            gate.require(not stream.peek(4).startswith((b'#!', b'\x7fELF', b'MZ')))
-            digests[path.relative_to(root)] = file_digest(stream, 'sha256')
+            header = stream.peek()
+            gate.require(not header.startswith((b'#!', b'\x7fELF', b'MZ')) and (not header or header.lstrip()))
+            relative = path.relative_to(root)
+            if header.lstrip().startswith(b'{') and relative.as_posix() not in (
+                    'manifest.json', 'inputs/scientific-run.json', 'inputs/analysis-files.json', 'tables/grant_review.json'):
+                gate.require(path.suffix in ('.json', '.geojson'))
+                data = gate.parse(stream.read())
+                gate.require(not {'comparison', 'inputs', 'validation', 'outputs'}.intersection(data))
+                stream.seek(0)
+            digests[relative] = file_digest(stream, 'sha256')
 
     # A tile level is one approved path template, pinned by the digest of its whole tree.
     members = {}
@@ -399,31 +408,27 @@ def staging_handoff(env, inputs):
     raw = gate.checked((root / 'manifest.json').read_bytes(), env['BUILT_MANIFEST_SHA256'])
     manifest = gate.parse(raw)
     gate.check_code(manifest, revisions)
-    gate.check_release(manifest, run, lambda name: (root / name).read_bytes())
+    report = gate.check_release(manifest, run, lambda name: (root / name).read_bytes())
+    private = {sources.read_lock(sources.LOCK)[sources.COUNTY_NAME][1], report['report_sha256']}
+    gate.require(all(digest.hexdigest() not in private for digest in digests.values()))
     gate.comparison(manifest, lambda name: (root / name).read_bytes())
     if 'inputs/analysis-files.json' in paths:
         files = gate.parse((root / 'inputs/analysis-files.json').read_bytes())
         gate.require(gate.matches(files, (gate.NAME, gate.FILE)))
     pinned = set()
 
-    def check_artifacts(value):
-        if isinstance(value, dict) and 'path' in value:
-            name = value['path']
-            matched = members[name]
-            if '{z}' in name:
-                tree = sha256()
-                for path in matched:
-                    tree.update(Path(*path.parts[2:]).as_posix().encode() + b'\0' + digests[path].digest())
-                gate.require(len(matched) == value['file_count'])
-            else:
-                tree = digests[matched[0]]
-            gate.require(tree.hexdigest() == value['sha256'])
-            pinned.add(name)
-        elif isinstance(value, (dict, list)):
-            for item in value.values() if isinstance(value, dict) else value:
-                check_artifacts(item)
-
-    check_artifacts(manifest['artifacts'])
+    for entry in gate.artifact_entries(manifest):
+        name = entry['path']
+        matched = members[name]
+        if '{z}' in name:
+            tree = sha256()
+            for path in matched:
+                tree.update(Path(*path.parts[2:]).as_posix().encode() + b'\0' + digests[path].digest())
+            gate.require(len(matched) == entry['file_count'])
+        else:
+            tree = digests[matched[0]]
+        gate.require(tree.hexdigest() == entry['sha256'])
+        pinned.add(name)
     gate.require(pinned == set(paths))
     ready = root.parent / 'public'
     ready.mkdir()

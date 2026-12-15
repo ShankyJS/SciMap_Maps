@@ -163,9 +163,54 @@ def verify(env, inputs, fetch=get):
     return raw, candidate, receipt['deployment']
 
 
+def check_evidence(validation):
+    checks = validation['checks']
+    require(checks and validation.get('warnings', []) == [item['name'] for item in checks if item['status'] == 'warning'])
+    for item in checks:
+        if item['status'] != 'info':
+            require((item['problem_count'] > 0) == (item['status'] == 'warning'))
+
+
+def check_manifest(manifest, report):
+    require(manifest.keys() == MANIFEST_KEYS and manifest['status'] == 'validated')
+    require(type(manifest['schema_version']) is int and matches(manifest['reporting_week'], DATE)
+            and isinstance(manifest['created_at'], str))
+    require(matches(manifest['code'], {repo: PUBLIC_RUN['code'] for repo in ('scimap', 'SciMap_Maps')}))
+    validation = manifest['validation']
+    require(validation.items() <= report['validation'].items())
+    release = manifest['release_validation']
+    require(release.keys() <= {'status', 'errors', 'warnings', 'checks'} and release.get('errors', []) == []
+            and matches(release.get('warnings', []), [lambda item: isinstance(item, str)]))
+    if 'checks' in release:
+        require(matches(release['checks'], PUBLIC_RUN['validation']['checks']))
+        check_evidence(release)
+    require(isinstance(manifest['sources'], dict) and manifest['sources'].items() <= report['sources'].items())
+    require(matches(manifest['limitations'], [lambda item: isinstance(item, str)]))
+    points = manifest['institution_points']
+    require(isinstance(points, dict) and points.keys() <= {'minimum_current_loss_dollars', 'requires_positive_current_grant_count'}
+            and type(points.get('minimum_current_loss_dollars', 0)) in (float, int)
+            and type(points.get('requires_positive_current_grant_count', True)) is bool)
+    require(matches(manifest['metrics'], (NAME, metric)))
+    for entry in artifact_entries(manifest):
+        require(isinstance(entry, dict) and {'path', 'sha256'} <= entry.keys() <= {'path', 'sha256', 'bytes', 'file_count', 'rows'}
+                and matches(entry['sha256'], SHA) and isinstance(entry['path'], str)
+                and all(matches(entry[key], int) for key in entry.keys() - {'path', 'sha256'}))
+
+
+def artifact_entries(manifest):
+    for group in manifest['artifacts'].values():
+        require(isinstance(group, dict))
+        if 'path' in group:
+            yield group
+        else:
+            yield from group.values()
+
+
+def metric(value):
+    return type(value) in (int, float) or (bool(value) and matches(value, (NAME, metric)))
+
+
 def check_release(manifest, release_id, read, *, baseline=False):
-    if not baseline:
-        require(manifest.keys() == MANIFEST_KEYS)
     require(manifest['release_id'] == release_id and manifest['approval_candidate'] is True
             and manifest['validation']['status'] == manifest['release_validation']['status'] == 'passed')
     run = manifest['artifacts']['inputs']['scientific_run']
@@ -175,6 +220,9 @@ def check_release(manifest, release_id, read, *, baseline=False):
     if run['path'] == 'inputs/scientific-run.json':
         require(matches(report, PUBLIC_RUN) and report['as_of'] == manifest['as_of'])
         require(all(spec.filename in report['outputs'] for spec in AGENCIES))
+        check_evidence(report['validation'])
+    if not baseline:
+        check_manifest(manifest, report)
     require(report['status'] == 'passed' and report['code'] == manifest['code']['SciMap_Maps'])
     return report
 
@@ -187,34 +235,51 @@ def component_ok(spec, component):
 
 def check_snapshot(snapshot):
     require(isinstance(snapshot, dict) and snapshot.keys() == AGENCY.keys())
+    index = {}
     for agency, rows in snapshot.items():
         require(isinstance(rows, list) and rows)
-        seen = set()
+        index[agency] = {}
         for row in rows:
             require(isinstance(row, list) and len(row) == 3)
             grant, component, values = row
-            require(isinstance(grant, str) and grant.strip() and component_ok(AGENCY[agency], component)
-                    and (grant, component) not in seen)
-            seen.add((grant, component))
+            require(isinstance(grant, str) and grant.strip() and component_ok(AGENCY[agency], component))
+            components = index[agency].setdefault(grant, {})
+            require(component not in components)
+            components[component] = values
             require(isinstance(values, dict) and values.keys() == FIELDS[agency]
                     and all(nullable_text(value) for value in values.values()))
         if agency == 'NSF':
-            require(all((grant, 'termination_date') in seen for grant, _ in seen))
+            require(all('termination_date' in components for components in index[agency].values()))
+    return index
 
 
-def check_records(agency, records):
+def check_records(row, components):
+    agency, records = row['agency'], row['records']
+    require(bool(components) == (row['category'] != 'deletion'))
     spec = AGENCY[agency]
     identity = spec.key[1]
+    seen = set()
     require(isinstance(records, list) and records)
     for record in records:
         require(isinstance(record, dict) and record.keys() == {'identity', 'changes'}
                 and isinstance(record['identity'], dict) and record['identity'].keys() == {identity}
                 and component_ok(spec, record['identity'][identity]))
+        component = record['identity'][identity]
+        require(component not in seen)
+        seen.add(component)
+        values = components.get(component, {})
+        if row['category'] == 'insertion':
+            require(values)
         require(isinstance(record['changes'], list) and record['changes'])
+        fields = set()
         for change in record['changes']:
             require(isinstance(change, dict) and change.keys() == {'field', 'before', 'after', 'delta'}
                     and isinstance(change['field'], str) and change['field'] in FIELDS[agency]
                     and all(nullable_text(change[key]) for key in ('before', 'after', 'delta')))
+            field = change['field']
+            require(field not in fields and change['after'] == values.get(field))
+            require(row['category'] != 'insertion' or change['before'] is None)
+            fields.add(field)
 
 
 def comparison(manifest, read):
@@ -233,7 +298,7 @@ def comparison(manifest, read):
         require(matches(entry, {'path': re.escape(f'tables/{name}.json'), **FILE}))
         files[name] = checked(read(entry['path']), entry['sha256'])
         require(len(files[name]) == entry['bytes'])
-    check_snapshot(parse(files['grant_review']))
+    snapshot = check_snapshot(parse(files['grant_review']))
     for side in ('before', 'after'):
         for scope in ('current', 'cumulative'):
             totals = {}
@@ -247,21 +312,33 @@ def comparison(manifest, read):
     require(isinstance(rows, list))
     counts = {'insertions': 0, 'deletions': 0, 'modifications': 0}
     seen = set()
+    unchanged = {agency: len(grants) for agency, grants in snapshot.items()}
+    remaining = {side: {agency: {scope: total['grants'] for scope, total in totals[agency].items()}
+                        for agency in AGENCY} for side, totals in diff['totals'].items()}
     for row in rows:
         require(isinstance(row, dict) and row.keys() == {'agency', 'grant_id', 'category', 'before', 'after', 'records'})
         key = row['agency'], row['grant_id']
         require(key[0] in ('NIH', 'NSF') and isinstance(key[1], str) and key[1].strip() and key not in seen)
         seen.add(key)
-        check_records(key[0], row['records'])
+        agency, grant = key
+        check_records(row, snapshot[agency].get(grant, {}))
+        if grant in snapshot[agency]:
+            unchanged[agency] -= 1
         category = row['category']
         require(category + 's' in counts)
         counts[category + 's'] += 1
         for side, absent in (('before', 'insertion'), ('after', 'deletion')):
             require(row[side] is None if category == absent else matches(row[side], IMPACT))
+            if row[side] is not None:
+                for scope in ('current', 'cumulative'):
+                    remaining[side][agency][scope] -= row[side][scope]
         # A title or date edit changes the records but not the impact summary in before/after.
         require(category != 'modification' or row['before'] != row['after'] or any(
             change['before'] != change['after'] for record in row['records'] for change in record['changes']))
     require(all(type(count) is int for count in diff['counts'].values()) and counts == diff['counts'])
+    require(remaining['before'] == remaining['after'])
+    for agency, scopes in remaining['after'].items():
+        require(all(0 <= count <= unchanged[agency] for count in scopes.values()))
 
 
 def check_code(manifest, inputs):

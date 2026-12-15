@@ -425,7 +425,29 @@ class StagingGateTests(unittest.TestCase):
                     daily.staging_handoff({**env, 'BUILT_MANIFEST_SHA256': digest(value)}, inputs)
                 self.assertFalse((root.parent / 'public').exists())
                 path.write_bytes(kept)
-            for invalid in [dict(manifest, comparison={}), dict(manifest, grant_diff=dict(manifest['grant_diff'], status='not_available'))]:
+            import fetch_daily_inputs as sources
+            county = b'county,commuters\n1,2\n'
+            lock = {sources.COUNTY_NAME: (len(county), digest(county))}
+            for name in ('data.json', 'tiles/states/2/1/1.pbf'):
+                path = root / name
+                kept = path.read_bytes()
+                for data in (private, county):
+                    path.write_bytes(data)
+                    rehashed = deepcopy(manifest)
+                    if name == 'data.json':
+                        rehashed['artifacts']['institutions']['sha256'] = digest(data)
+                    else:
+                        tree = sha256()
+                        for tile in sorted((root / 'tiles/states').rglob('*.pbf')):
+                            tree.update(tile.relative_to(root / 'tiles/states').as_posix().encode() + b'\0' + sha256(tile.read_bytes()).digest())
+                        rehashed['artifacts']['tiles']['states']['sha256'] = tree.hexdigest()
+                    value = encode(rehashed)
+                    (root / 'manifest.json').write_bytes(value)
+                    with self.subTest(name=name, county=data == county), patch.object(sources, 'read_lock', return_value=lock), self.assertRaises(ValueError):
+                        daily.staging_handoff({**env, 'BUILT_MANIFEST_SHA256': digest(value)}, inputs)
+                    self.assertFalse((root.parent / 'public').exists())
+                path.write_bytes(kept)
+            for invalid in self.invalid_manifests(manifest):
                 value = encode(invalid)
                 (root / 'manifest.json').write_bytes(value)
                 with self.assertRaises(ValueError):
@@ -496,6 +518,23 @@ class StagingGateTests(unittest.TestCase):
         with self.assertRaises((ValueError, KeyError)):
             gate.verify(self.approval(), self.inputs, self.fetch)
 
+    def test_grant_counts_track_scope_membership_and_available_ids(self):
+        for agency in ('NIH', 'NSF'):
+            for scope in ('current', 'cumulative'):
+                for sides in (('before',), ('after',), ('before', 'after')):
+                    totals = deepcopy(self.diff['totals'])
+                    for side in sides:
+                        for key in (agency, 'combined'):
+                            totals[side][key][scope]['grants'] += 1
+                    with self.subTest(agency=agency, scope=scope, sides=sides):
+                        self.rejected(totals=totals)
+        self.grants[1]['before'].update(current=False, current_dollars=None)
+        self.rejected()
+        self.diff['totals']['before']['NIH']['current']['grants'] = 1
+        self.diff['totals']['before']['combined']['current']['grants'] = 4
+        self.set_diff()
+        gate.verify(self.approval(), self.inputs, self.fetch)
+
     def test_approved_combined_totals_must_equal_both_agencies(self):
         for side in ('before', 'after'):
             for scope in ('current', 'cumulative'):
@@ -531,6 +570,27 @@ class StagingGateTests(unittest.TestCase):
         self.set_diff()
         gate.verify(self.approval(), self.inputs, self.fetch)
 
+    def test_changes_agree_with_snapshot_and_absent_sides(self):
+        insertion, modification, deletion = self.grants
+        record = insertion['records'][0]
+        for target, change in [(insertion, dict(grant_id='missing')), (modification, dict(grant_id='missing')),
+                               (record['changes'][0], dict(after='500.00')), (record['changes'][0], dict(before='1.00')),
+                               (deletion['records'][0]['changes'][0], dict(after='5.01')),
+                               (insertion, dict(records=[record, record])), (record, dict(changes=record['changes'] * 2)),
+                               (record['identity'], dict(subgrant_id='missing'))]:
+            with self.subTest(change=change), patch.dict(target, change):
+                self.rejected()
+        with patch.dict(self.snapshot, NIH=self.snapshot['NIH'] + [['deletion', None, self.snapshot['NIH'][0][2]]]):
+            self.rejected()
+        removed = dict(identity={'subgrant_id': 'old'}, changes=[
+            dict(field='current_loss', before='0.00', after=None, delta=None),
+            dict(field='date_reinstated', before=None, after=None, delta=None)])
+        modification['records'].append(removed)
+        self.set_diff()
+        gate.verify(self.approval(), self.inputs, self.fetch)
+        removed['changes'][0]['after'] = '0.00'
+        self.rejected()
+
     def test_both_grant_files_must_be_declared(self):
         for name in ('grant_changes', 'grant_review'):
             manifest, diff = self.set_diff()
@@ -556,6 +616,25 @@ class StagingGateTests(unittest.TestCase):
         with patch.dict(row['before'], current_dollars='private'):
             self.rejected()
 
+    def invalid_manifests(self, manifest):
+        yield dict(manifest, status='failed')
+        yield dict(manifest, comparison={})
+        yield dict(manifest, grant_diff=dict(manifest['grant_diff'], status='not_available'))
+        diagnostics = {'checks': [{'name': 'source_freshness', 'status': 'passed', 'problems': ['private']}]}
+        for key in ('validation', 'release_validation', 'sources', 'metrics', 'institution_points', 'code'):
+            yield {**manifest, key: {**manifest[key], **diagnostics}}
+        yield dict(manifest, limitations=[diagnostics])
+        modified = deepcopy(manifest)
+        modified['artifacts']['inputs']['scientific_run'].update(diagnostics)
+        yield modified
+
+    def test_only_public_successful_manifest_is_accepted(self):
+        manifest = json.loads(self.responses[STAGING + 'new/manifest.json'])
+        for invalid in self.invalid_manifests(manifest):
+            self.set_manifest('candidate', invalid)
+            with self.assertRaises(ValueError):
+                gate.verify(self.approval(), self.inputs, self.fetch)
+
     def invalid_reports(self, report):
         validation = report['validation']
         yield dict(report, comparison={})
@@ -566,8 +645,29 @@ class StagingGateTests(unittest.TestCase):
             yield dict(report, outputs={filename: output})
         yield dict(report, validation=dict(validation, problems=['text']))
         yield dict(report, validation=dict(validation, errors=['source_freshness']))
+        yield dict(report, validation=dict(validation, checks=[], warnings=[]))
+        yield dict(report, validation=dict(validation, checks=[dict(validation['checks'][0], status='passed')], warnings=[]))
+        yield dict(report, validation=dict(validation, checks=[dict(validation['checks'][0], problem_count=0)]))
+        yield dict(report, validation=dict(validation, warnings=['unrelated']))
         yield dict(report, validation=dict(validation, checks=[dict(validation['checks'][0], status='error')]))
         yield dict(report, sources=dict(report['sources'], freshness={'nsf.csv': {'rows': 'free text'}}))
+
+    def test_public_projection_accepts_producer_warning_and_info(self):
+        from validate_termination_outputs import Report
+        evidence = Report()
+        evidence.add('source_freshness', 'error', [])
+        evidence.add('institution_name_collisions', 'info', ['detail'])
+        evidence.add('common_reporting_week', 'warning', ['detail'])
+        validation = dict(evidence.result(), mode='enforce')
+        validation['checks'] = [{key: item[key] for key in ('name', 'status', 'problem_count')} for item in validation['checks']]
+        url = STAGING + 'new/inputs/scientific-run.json'
+        report = dict(json.loads(self.responses[url]), validation=validation)
+        self.responses[url] = encode(report)
+        manifest = json.loads(self.responses[STAGING + 'new/manifest.json'])
+        manifest.update(validation=validation, sources=report['sources'], release_validation=dict(status='passed', warnings=['Guam missing geometry']))
+        manifest['artifacts']['inputs']['scientific_run']['sha256'] = digest(self.responses[url])
+        self.set_manifest('candidate', manifest)
+        gate.verify(self.approval(), self.inputs, self.fetch)
 
     def test_raw_report_is_refused_on_public_readback(self):
         url = STAGING + 'new/inputs/scientific-run.json'
