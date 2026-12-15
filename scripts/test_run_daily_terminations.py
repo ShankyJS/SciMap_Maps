@@ -478,7 +478,7 @@ class DailyTests(unittest.TestCase):
         self.assertNotIn('dd191eb', text)
         self.assertIn('aws --version', text)
         self.assertIn('Historical replay: never advance latest-validated', text)
-        self.assertEqual(text.count('runs-on: ubuntu-latest'), 3)
+        self.assertEqual(text.count('runs-on: ubuntu-latest'), 5)
         self.assertNotIn('self-hosted', text)
         self.assertIn('report-unalerted-failure:', text)
         self.assertIn('failure() || cancelled()', text)
@@ -492,6 +492,44 @@ class DailyTests(unittest.TestCase):
         self.assertIn('fetch_daily_inputs.py', text)
         self.assertIn('install_daily_toolchain.sh', text)
         self.assertIn('install_locked_r_packages.R', text)
+
+    def test_staging_jobs_do_not_inherit_daily_publication_or_failure_alerts(self):
+        text = Path(daily.ROOT, '.github/workflows/daily-terminations.yml').read_text()
+        staging, production = text.split('  staging-build:', 1)[1].split('  preflight:', 1)
+        build, review = staging.split('  staging:', 1)
+        self.assertIn("inputs.target == 'staging'", build)
+        self.assertIn("github.ref == 'refs/heads/main'", build)
+        self.assertLess(build.index('--staging-inputs'), build.index('ref: ${{ inputs.maps_sha }}'))
+        self.assertIn('scripts/run_daily_terminations.py --scimap', build)
+        self.assertNotIn('secrets.', build)
+        self.assertIn('needs: staging-build', review)
+        self.assertIn('needs.staging-build.outputs.manifest', review)
+        self.assertIn('scripts/run_daily_terminations.py --staging-review', review)
+        self.assertNotIn('ref:', review)
+        self.assertEqual(staging.count('contents: read'), 2)
+        for prohibited in ('R2_', '--publish', '--notify', 'ALERT_WEBHOOK', 'scimap-candidates', 'select_',
+                           'upload-artifact', 'actions: write', 'secrets.SCIMAP_REVIEW_API_TOKEN'):
+            self.assertNotIn(prohibited, staging)
+        self.assertEqual(production.count("inputs.target == 'daily'"), 2)
+
+        step = acceptance.load_workflow(text)['jobs']['staging-build']['steps'][-1]
+        stub = '''
+        git() { if [ "$1" = -C ]; then echo site; else echo maps; fi; }
+        export GITHUB_OUTPUT="$RUNNER_TEMP/output"
+        mkdir -p "$RUNNER_TEMP/staging-1-1/release"
+        touch "$RUNNER_TEMP/staging-1-1/release/manifest.json"
+        '''
+        for sha, expected in [('wrong', 1), ('maps', 0)]:
+            code, commands = acceptance.run_steps([{'run': stub + step['run']}], {'MAPS_SHA': sha, 'WEBSITE_SHA': 'site'})
+            self.assertEqual(code, expected)
+            if expected:
+                self.assertEqual(commands, [])
+            else:
+                [argv] = commands
+                self.assertEqual(argv[0], 'scripts/run_daily_terminations.py')
+                args = daily.parse_args(argv[1:])
+                self.assertFalse(args.notify or args.publish or args.historical)
+                self.assertTrue(args.output.endswith('/staging-1-1'))
 
     def test_hosted_public_artifact_allowlist_and_private_capture(self):
         workflow = Path(daily.ROOT, '.github/workflows/daily-terminations.yml').read_text()

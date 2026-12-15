@@ -111,7 +111,10 @@ def workflow_checks(text, fetch_text):
             'daily review delivery uses the environment opt-in, Worker origin, and review token',
         ),
         'schedule_gate': check(
-            preflight.get('if') == "github.event_name == 'workflow_dispatch' || vars.SCIMAP_DAILY_ENABLED == 'true'",
+            preflight.get('if') == ("(github.event_name == 'workflow_dispatch' && inputs.target == 'daily' "
+                                    "&& !inputs.maps_sha && !inputs.website_sha) || "
+                                    "(github.event_name == 'schedule' && vars.SCIMAP_DAILY_ENABLED == 'true')")
+            and inputs['target']['default'] == 'daily',
             'schedule stays behind SCIMAP_DAILY_ENABLED',
         ),
         'r2_endpoint_pin': check(
@@ -138,7 +141,7 @@ def workflow_checks(text, fetch_text):
             'diagnostics retention runs whenever the input fetch started',
         ),
         'hosted_runner': check(
-            text.count('runs-on: ubuntu-latest') == 3
+            text.count('runs-on: ubuntu-latest') == 5
             and 'self-hosted' not in text
             and 'timeout-minutes: 180' in text
             and 'actions: write' in text,
@@ -192,7 +195,7 @@ def tool_check():
 def safety_tests():
     loader = unittest.defaultTestLoader
     suite = unittest.TestSuite()
-    for name in ('test_run_daily_terminations', 'test_retain_daily_diagnostics', 'test_fetch_daily_inputs', 'test_r2_s3api'):
+    for name in ('test_run_daily_terminations', 'test_verify_staging_candidate', 'test_retain_daily_diagnostics', 'test_fetch_daily_inputs', 'test_r2_s3api'):
         suite.addTests(loader.loadTestsFromName(name))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     names = []

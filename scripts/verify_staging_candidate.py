@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from select_published_termination_release import PUBLIC_BASE, RefuseRedirects, TARGETS
 from termination_notifications import release_name
+from termination_reviews import staging_links
 
 MAPS = 'scienceimpacts/SciMap_Maps'
 WEBSITE = 'clvcooke/scimap'
@@ -52,7 +53,8 @@ def release(record, fetch, *, baseline=False):
     release_id = record['release_id']
     require(release_name(release_id) and len(release_id) <= 128)
     base = f'{PUBLIC_BASE}/releases/{release_id}/'
-    manifest = parse(checked(fetch(base + 'manifest.json'), record['manifest_sha256']))
+    raw = checked(fetch(base + 'manifest.json'), record['manifest_sha256'])
+    manifest = parse(raw)
     require(manifest['release_id'] == release_id and manifest['approval_candidate'] is True
             and manifest['validation']['status'] == manifest['release_validation']['status'] == 'passed')
     run = manifest['artifacts']['inputs']['scientific_run']
@@ -63,20 +65,20 @@ def release(record, fetch, *, baseline=False):
     for agency in ('nih', 'nsf'):
         digest = report['outputs'][f'{agency}_terminations_clean.csv']['sha256']
         require(re.fullmatch('[0-9a-f]{64}', digest) and digest == record[f'{agency}_sha256'])
-    return manifest
+    return manifest, raw
 
 
 def verify(env, inputs, fetch=get):
     require(set(inputs) == {'maps_sha', 'website_sha'})
     receipt = parse(checked(env['STAGING_RECEIPT'].encode(), env['APPROVED_SHA256']))
-    require(set(receipt) == {MAPS, WEBSITE, 'main_sha', 'channel', 'operations', 'private_import_verified',
+    require(set(receipt) == {MAPS, WEBSITE, 'main_sha', 'channel', 'operations', 'staging_route_verified',
                              'preview_verified', 'live_url', 'diff_sha256', 'deployment', 'expires',
                              'site_sha256', 'production_sha256', 'latest_sha256', 'baseline',
                              'candidate', 'grants_sha256', 'review_sha256'})
     require(receipt['main_sha'] == env['GITHUB_SHA']
             and receipt['channel'] == '#scimap-alerts-staging'
             and receipt['operations'] == TARGETS['staging'].operations_origin
-            and receipt['private_import_verified'] is True and receipt['preview_verified'] is True
+            and receipt['staging_route_verified'] is True and receipt['preview_verified'] is True
             and receipt['live_url'] in (SITE, PRODUCTION)
             and re.fullmatch('[0-9a-f]{64}', receipt['diff_sha256'])
             and re.fullmatch('[0-9a-f]{8}', receipt['deployment']))
@@ -98,16 +100,40 @@ def verify(env, inputs, fetch=get):
             and live['manifest_url'] == f'{PUBLIC_BASE}/releases/{before}/manifest.json'
             and live['manifest_sha256'] == baseline['manifest_sha256'])
     release(baseline, fetch, baseline=True)
-    manifest = release(candidate, fetch)
+    manifest, raw = release(candidate, fetch)
+    diff = manifest['grant_diff']
+    checked(json.dumps(diff, sort_keys=True, separators=(',', ':'), allow_nan=False).encode(), receipt['diff_sha256'])
+    require(diff['schema_version'] == 1 and diff['status'] == 'compared'
+            and diff['baseline_release_id'] == before and diff['candidate_release_id'] == after
+            and isinstance(diff['grants'], list))
+    for side in ('before', 'after'):
+        for agency in ('NIH', 'NSF', 'combined'):
+            for scope in ('current', 'cumulative'):
+                total = diff['totals'][side][agency][scope]
+                require(type(total['grants']) is int and total['grants'] >= 0
+                        and re.fullmatch(r'-?\d+\.\d{2}', total['dollars']))
+    counts = {'insertions': 0, 'deletions': 0, 'modifications': 0}
+    seen = set()
+    for row in diff['grants']:
+        key = row['agency'], row['grant_id']
+        require(key[0] in ('NIH', 'NSF') and isinstance(key[1], str) and key[1].strip() and key not in seen)
+        seen.add(key)
+        category = row['category']
+        require(category + 's' in counts)
+        counts[category + 's'] += 1
+        for side, absent in (('before', 'insertion'), ('after', 'deletion')):
+            require(row[side] is None if category == absent else isinstance(row[side], dict) and row[side])
+    require(counts == diff['counts'])
     for name, key in (('SciMap_Maps', 'maps_sha'), ('scimap', 'website_sha')):
         code = manifest['code'][name]
         require(code['revision'] == inputs[key] and code['dirty'] is False)
-    preview = f"https://{receipt['deployment']}.scimap.pages.dev"
-    checked(fetch(f'{preview}/grants?release={after}'), receipt['grants_sha256'])
-    checked(fetch(f'{preview}/review/{after}'), receipt['review_sha256'])
+    links = staging_links(receipt['deployment'], after)
+    checked(fetch(links['previewUrl']), receipt['grants_sha256'])
+    checked(fetch(links['comparisonUrl']), receipt['review_sha256'])
     selections()
     now = time.time()
     require(type(receipt['expires']) is int and now < receipt['expires'] <= now + 86400)
+    return raw, candidate, receipt['deployment']
 
 
 def main():

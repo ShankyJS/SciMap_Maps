@@ -3,6 +3,17 @@ name: Daily termination candidate
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: Daily run or isolated staging build and review
+        type: choice
+        options: [daily, staging]
+        default: daily
+      maps_sha:
+        description: Staging only — approved published Maps commit
+        type: string
+      website_sha:
+        description: Staging only — approved published website commit
+        type: string
       as_of:
         description: 'ISO cutoff (blank = current UTC date)'
         type: string
@@ -23,12 +34,98 @@ permissions:
   actions: write
 
 concurrency:
-  group: termination-release-publication
+  group: ${{ inputs.target == 'staging' && 'termination-staging-review' || 'termination-release-publication' }}
   cancel-in-progress: false
 
 jobs:
+  staging-build:
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'staging' && github.repository == 'scienceimpacts/SciMap_Maps' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    environment: scimap-staging-publish
+    outputs:
+      manifest: ${{ steps.build.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: trusted
+          persist-credentials: false
+      - name: Check protected pins and public input availability before candidate checkout
+        working-directory: trusted
+        env:
+          APPROVED_MAPS_SHA: ${{ vars.SCIMAP_STAGING_MAPS_SHA }}
+          APPROVED_WEBSITE_SHA: ${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}
+        run: python3 scripts/run_daily_terminations.py --staging-inputs
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: analysis
+          ref: ${{ inputs.maps_sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: clvcooke/scimap
+          path: website
+          ref: ${{ inputs.website_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r analysis/requirements-daily.txt
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.6.1'
+          use-public-rspm: true
+      - name: Install pinned daily tools without shared caches
+        env:
+          R_LIBS_USER: ${{ runner.temp }}/R-library
+        run: |
+          mkdir -p "$R_LIBS_USER"
+          echo "R_LIBS_USER=$R_LIBS_USER" >> "$GITHUB_ENV"
+          (cd analysis && Rscript scripts/install_locked_r_packages.R r-packages.lock.csv)
+          bash analysis/scripts/install_daily_toolchain.sh "$RUNNER_TEMP/daily-tools"
+          echo "$RUNNER_TEMP/daily-tools/bin" >> "$GITHUB_PATH"
+      - name: Generate fresh local release without publication, selection or notifications
+        id: build
+        working-directory: analysis
+        env:
+          MAPS_SHA: ${{ inputs.maps_sha }}
+          WEBSITE_SHA: ${{ inputs.website_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$MAPS_SHA"
+          test "$(git -C ../website rev-parse HEAD)" = "$WEBSITE_SHA"
+          output="$RUNNER_TEMP/staging-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          python3 scripts/run_daily_terminations.py --scimap ../website --as-of "$(date -u +%F)" \
+            --county-commute "$RUNNER_TEMP/public-inputs/county_commute_NIH.csv" \
+            --district-commute "$RUNNER_TEMP/public-inputs/home_119_workTR.csv" \
+            --source-baseline data --reference-output output --output "$output" \
+            > "$RUNNER_TEMP/staging-build.log" 2>&1
+          echo "manifest=$(sha256sum "$output/release/manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  staging:
+    needs: staging-build
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: scimap-staging-publish
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Verify exact public candidate and request staging review
+        env:
+          BUILT_MANIFEST_SHA256: ${{ needs.staging-build.outputs.manifest }}
+          STAGING_RECEIPT: ${{ secrets.SCIMAP_STAGING_REVIEW_RECEIPT }}
+          APPROVED_SHA256: ${{ vars.SCIMAP_STAGING_APPROVED_SHA256 }}
+          SCIMAP_STAGING_REVIEW_API_TOKEN: ${{ secrets.SCIMAP_STAGING_REVIEW_API_TOKEN }}
+          SCIMAP_STAGING_REVIEW_CARDS_ENABLED: ${{ vars.SCIMAP_STAGING_REVIEW_CARDS_ENABLED }}
+        run: python3 scripts/run_daily_terminations.py --staging-review
+
   preflight:
-    if: github.event_name == 'workflow_dispatch' || vars.SCIMAP_DAILY_ENABLED == 'true'
+    if: (github.event_name == 'workflow_dispatch' && inputs.target == 'daily' && !inputs.maps_sha && !inputs.website_sha) || (github.event_name == 'schedule' && vars.SCIMAP_DAILY_ENABLED == 'true')
     runs-on: ubuntu-latest
     steps:
       - name: Require operations acceptance before a hosted run
@@ -199,7 +296,7 @@ jobs:
 
   report-unalerted-failure:
     needs: [preflight, candidate]
-    if: "(failure() || cancelled()) && needs.candidate.outputs.slack_reported != 'true'"
+    if: "(github.event_name == 'schedule' || (inputs.target == 'daily' && !inputs.maps_sha && !inputs.website_sha)) && (failure() || cancelled()) && needs.candidate.outputs.slack_reported != 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: scimap-candidates

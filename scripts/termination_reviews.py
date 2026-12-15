@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from select_published_termination_release import (
-    MANIFEST_SHA256, OPERATIONS_URL_ENV, RefuseRedirects, operations_origin,
+    MANIFEST_SHA256, OPERATIONS_URL_ENV, RefuseRedirects, TARGETS, operations_origin,
 )
 import termination_notifications as notifications
 
@@ -51,9 +51,21 @@ def review_body(manifest_bytes, receipt):
     return body
 
 
-def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time.sleep):
-    origin = environ.get(OPERATIONS_URL_ENV, '').strip()
-    token = environ.get(TOKEN_ENV, '').strip()
+def staging_links(deployment, release_id):
+    if not re.fullmatch('[0-9a-f]{8}', deployment) or not notifications.release_name(release_id):
+        raise ReviewRequestError('Invalid staging preview')
+    site = f'https://{deployment}.scimap.pages.dev'
+    return {'previewUrl': f'{site}/grants?release={release_id}', 'comparisonUrl': f'{site}/review/{release_id}'}
+
+
+def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time.sleep, staging_deployment=None):
+    staging = staging_deployment is not None
+    if staging:
+        origin = TARGETS['staging'].operations_origin
+        token = environ.get('SCIMAP_STAGING_REVIEW_API_TOKEN', '').strip()
+    else:
+        origin = environ.get(OPERATIONS_URL_ENV, '').strip()
+        token = environ.get(TOKEN_ENV, '').strip()
     if not origin or not token:
         return False
     if not re.fullmatch(r'[\x21-\x7e]{1,505}', token):
@@ -61,6 +73,8 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
     try:
         url = f'{operations_origin(origin)}/v1/reviews'
         body = review_body(manifest_bytes, receipt)
+        if staging:
+            body.update(staging_links(staging_deployment, receipt['release_id']))
     except (ValueError, KeyError, TypeError, AttributeError):
         raise ReviewRequestError('Invalid operations origin or published manifest data') from None
     request = Request(url, data=json.dumps(body).encode(), method='POST', headers={
@@ -71,7 +85,7 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
     for attempt in range(1, 4):
         try:
             with open_request(request, timeout=30) as response:
-                if response.status in (200, 201):
+                if response.status == 201 or (not staging and response.status == 200):
                     return True
                 raise ReviewRequestError(f'Review service returned HTTP {response.status}')
         except HTTPError as error:
@@ -97,7 +111,7 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
             retry = error.code == 502 and code == 'slack_post_failed'
         except (OSError, HTTPException):
             detail, retry = 'No response from review service', True
-        if not retry or attempt == 3:
+        if staging or not retry or attempt == 3:
             raise ReviewRequestError(detail)
         # The service deduplicates only if all creation fields stay identical.
         sleep(attempt)

@@ -12,6 +12,7 @@ from hashlib import md5
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
@@ -321,6 +322,57 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
+def staging_revisions(env, inputs):
+    import verify_staging_candidate as gate
+
+    gate.require(env['GITHUB_RUN_ATTEMPT'] == '1' and inputs['target'] == 'staging'
+                 and inputs.get('publish', 'false') == inputs.get('historical', 'false') == 'false'
+                 and not inputs.get('as_of'))
+    revisions = {key: inputs[key] for key in ('maps_sha', 'website_sha')}
+    gate.require(set(inputs) <= {*revisions, 'target', 'publish', 'historical', 'as_of'})
+    return revisions
+
+
+def staging_inputs(env, inputs):
+    import fetch_daily_inputs as sources
+    import verify_staging_candidate as gate
+    from urllib.request import urlopen
+
+    revisions = staging_revisions(env, inputs)
+    for name, sha in revisions.items():
+        gate.require(re.fullmatch('[0-9a-f]{40}', sha) and sha == env['APPROVED_' + name.upper()])
+    locked = sources.read_lock(sources.LOCK)
+    directory = Path(env['RUNNER_TEMP']) / 'public-inputs'
+    county = directory / sources.COUNTY_NAME
+    # No approved public county source exists today. Never borrow the private daily credential.
+    if not county.is_file():
+        sys.exit('Staging requires an approved public county_commute_NIH.csv; no private fallback.')
+    sources.verify(county, *locked[county.name])
+    district = directory / sources.DISTRICT_NAME
+    sources.download_osf(sources.OSF_DISTRICT_URL, district, urlopen)
+    sources.verify(district, *locked[district.name])
+
+
+def staging_review(env, inputs, fetch, opener=None):
+    import verify_staging_candidate as gate
+
+    gate.require(env['SCIMAP_STAGING_REVIEW_CARDS_ENABLED'] == 'true')
+    manifest, candidate, deployment = gate.verify(env, staging_revisions(env, inputs), fetch)
+    gate.require(candidate['manifest_sha256'] == env['BUILT_MANIFEST_SHA256'])
+    gate.require(reviews.send(manifest, candidate, environ=env, opener=opener, staging_deployment=deployment))
+
+
 if __name__ == '__main__':
     alerts.raise_on_sigterm()
-    run(parse_args())
+    if sys.argv[1:] in (['--staging-inputs'], ['--staging-review']):
+        import verify_staging_candidate as gate
+        try:
+            event = gate.parse(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
+            if sys.argv[1] == '--staging-inputs':
+                staging_inputs(os.environ, event['inputs'])
+            else:
+                staging_review(os.environ, event['inputs'], gate.get)
+        except Exception:
+            sys.exit('Staging review failed. Check the candidate, both previews and staging Worker before retrying.')
+    else:
+        run(parse_args())

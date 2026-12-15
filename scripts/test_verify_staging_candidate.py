@@ -7,9 +7,11 @@ import time
 import unittest
 from copy import deepcopy
 from functools import cache
+from pathlib import Path
 from hashlib import sha256
 from unittest.mock import patch
 
+import run_daily_terminations as daily
 import verify_staging_candidate as gate
 
 MAPS = 'scienceimpacts/SciMap_Maps'
@@ -33,10 +35,22 @@ class StagingGateTests(unittest.TestCase):
         self.inputs = {'maps_sha': 'a' * 40, 'website_sha': 'b' * 40}
         self.responses = {}
         self.calls = []
+        total = {'grants': 2, 'dollars': '10.00'}
+        self.diff = {
+            'schema_version': 1, 'status': 'compared', 'baseline_release_id': 'live', 'candidate_release_id': 'new',
+            'counts': {'modifications': 1, 'insertions': 1, 'deletions': 1},
+            'grants': [{'agency': 'NIH', 'grant_id': kind, 'category': kind,
+                        'before': None if kind == 'insertion' else {'current': True},
+                        'after': None if kind == 'deletion' else {'current': False}}
+                       for kind in ('insertion', 'modification', 'deletion')],
+            'totals': {side: {agency: {'current': total, 'cumulative': total} for agency in ('NIH', 'NSF', 'combined')}
+                       for side in ('before', 'after')},
+        }
         self.receipt = {
             MAPS: 'a' * 40, WEBSITE: 'b' * 40, 'main_sha': 'd' * 40,
             'channel': '#scimap-alerts-staging', 'operations': 'https://scimap-release-approval-staging.scimap.workers.dev',
-            'private_import_verified': True, 'diff_sha256': digest(b'private diff'),
+            'staging_route_verified': True,
+            'diff_sha256': digest(json.dumps(self.diff, sort_keys=True, separators=(',', ':')).encode()),
             'preview_verified': True, 'deployment': '1234abcd', 'expires': int(time.time()) + 600,
             'live_url': SITE, 'grants_sha256': digest(b'grants'), 'review_sha256': digest(b'review'),
         }
@@ -52,7 +66,8 @@ class StagingGateTests(unittest.TestCase):
                 for agency in ('nih', 'nsf')}})
             self.responses[base + 'inputs/scientific-run.json'] = report
             manifest = encode({
-                'release_id': name, 'approval_candidate': True,
+                'release_id': name, 'approval_candidate': True, 'as_of': '2026-12-15',
+                **({'grant_diff': self.diff} if key == 'candidate' else {}),
                 'validation': {'status': 'passed'}, 'release_validation': {'status': 'passed'},
                 'code': {'SciMap_Maps': code, 'scimap': website},
                 'artifacts': {'inputs': {'scientific_run': {'path': 'inputs/scientific-run.json',
@@ -127,7 +142,7 @@ class StagingGateTests(unittest.TestCase):
     def test_even_approved_invalid_handoffs_fail(self):
         for field, value in [('channel', '#scimap-alerts'), ('operations', 'https://production.example'),
                              ('main_sha', 'e' * 40), ('deployment', 'main'), ('live_url', LATEST), ('expires', 1),
-                             ('private_import_verified', False), ('preview_verified', False),
+                             ('staging_route_verified', False), ('preview_verified', False),
                              ('baseline', {**self.receipt['baseline'], 'release_id': 'other'}),
                              ('candidate', {**self.receipt['candidate'], 'nih_sha256': '0' * 64})]:
             with self.subTest(field=field), patch.dict(self.receipt, {field: value}), self.assertRaises(ValueError):
@@ -193,6 +208,84 @@ class StagingGateTests(unittest.TestCase):
         for url, data in self.responses.items():
             changed = b'{"sha":"other"}' if url.startswith('https://api.github.com') else data + b' '
             with self.subTest(url=url), patch.dict(self.responses, {url: changed}), self.assertRaises(ValueError):
+                gate.verify(self.approval(), self.inputs, self.fetch)
+
+    def test_staging_build_requires_pins_and_both_locked_public_inputs(self):
+        import fetch_daily_inputs as sources
+
+        inputs = dict(self.inputs, target='staging')
+        with tempfile.TemporaryDirectory() as work, patch.object(sources, 'download_private') as private, \
+                patch.object(sources, 'download_osf') as osf:
+            env = dict(RUNNER_TEMP=work, APPROVED_MAPS_SHA=inputs['maps_sha'],
+                       APPROVED_WEBSITE_SHA=inputs['website_sha'], GITHUB_RUN_ATTEMPT='1')
+            for key in self.inputs:
+                with self.assertRaises(ValueError):
+                    daily.staging_inputs(env, {**inputs, key: 'c' * 40})
+            with self.assertRaisesRegex(SystemExit, 'county_commute_NIH.csv'):
+                daily.staging_inputs(env, inputs)
+            directory = Path(work) / 'public-inputs'
+            directory.mkdir()
+            county = directory / sources.COUNTY_NAME
+            county.write_bytes(b'wrong')
+            with self.assertRaisesRegex(RuntimeError, 'Checksum mismatch'):
+                daily.staging_inputs(env, inputs)
+            osf.assert_not_called()
+            county.write_bytes(b'county')
+            osf.side_effect = lambda url, path, opener: path.write_bytes(b'district')
+            lock = {sources.COUNTY_NAME: (6, digest(b'county')), sources.DISTRICT_NAME: (8, digest(b'district'))}
+            with patch.object(sources, 'read_lock', return_value=lock):
+                daily.staging_inputs(env, inputs)
+            private.assert_not_called()
+
+    def test_daily_staging_only_posts_after_both_links_and_final_readback(self):
+        class Created(io.BytesIO):
+            status = 201
+
+        env = dict(self.approval(), SCIMAP_STAGING_REVIEW_CARDS_ENABLED='true', GITHUB_RUN_ATTEMPT='1',
+                   SCIMAP_STAGING_REVIEW_API_TOKEN='staging', SCIMAP_REVIEW_API_TOKEN='production',
+                   SCIMAP_OPERATIONS_URL='https://scimap-release-approval.scimap.workers.dev',
+                   BUILT_MANIFEST_SHA256=self.receipt['candidate']['manifest_sha256'])
+        inputs = dict(self.inputs, target='staging')
+        posts = []
+
+        def send(request, timeout):
+            posts.append(request.full_url)
+            self.assertEqual(request.headers['Authorization'], 'Bearer staging')
+            body = json.loads(request.data)
+            self.assertEqual(body['manifestSha256'], env['BUILT_MANIFEST_SHA256'])
+            self.assertEqual(body['releaseId'], 'new')
+            self.assertEqual([body['previewUrl'], body['comparisonUrl']], self.calls[-5:-3])
+            self.assertEqual([url.split('?')[0] for url in self.calls[-3:]], [SITE, PRODUCTION, LATEST])
+            self.assertNotIn('grant_diff', body)
+            return Created()
+
+        for override in ({'SCIMAP_STAGING_REVIEW_API_TOKEN': ''}, {'GITHUB_RUN_ATTEMPT': '2'},
+                         {'BUILT_MANIFEST_SHA256': 'a' * 64}, {'SCIMAP_STAGING_REVIEW_CARDS_ENABLED': ''}):
+            with self.assertRaises(ValueError):
+                daily.staging_review({**env, **override}, inputs, self.fetch, send)
+        for override in ({'publish': 'true'}, {'historical': 'true'}, {'target': 'daily'}, {'channel': 'prod'}):
+            with self.assertRaises(ValueError):
+                daily.staging_review(env, {**inputs, **override}, self.fetch, send)
+        for url in self.responses:
+            if '.pages.dev/' in url:
+                with patch.dict(self.responses, {url: b'wrong'}), self.assertRaises(ValueError):
+                    daily.staging_review(env, inputs, self.fetch, send)
+        self.assertFalse(posts)
+        daily.staging_review(env, inputs, self.fetch, send)
+        self.assertEqual(posts, ['https://scimap-release-approval-staging.scimap.workers.dev/v1/reviews'])
+        with patch.object(Created, 'status', 200), self.assertRaises(daily.reviews.ReviewRequestError):
+            daily.staging_review(env, inputs, self.fetch, send)
+        self.assertEqual(len(posts), 2)  # No retry or acceptance of an existing review.
+
+    def test_public_diff_must_match_the_pair_even_if_approved(self):
+        for field, value in [('baseline_release_id', 'wrong'), ('candidate_release_id', 'wrong'),
+                             ('status', 'not_available'), ('counts', {'insertions': 1}),
+                             ('grants', [{**row, 'after': None} for row in self.diff['grants']])]:
+            manifest = json.loads(self.responses[DATA + '/releases/new/manifest.json'])
+            diff = dict(self.diff, **{field: value})
+            self.receipt['diff_sha256'] = digest(json.dumps(diff, sort_keys=True, separators=(',', ':')).encode())
+            self.set_manifest('candidate', dict(manifest, grant_diff=diff))
+            with self.assertRaises(ValueError):
                 gate.verify(self.approval(), self.inputs, self.fetch)
 
     def test_selection_changes_during_verification(self):

@@ -1,91 +1,77 @@
-# Verify a staging candidate (S03.4 / T27)
+# Daily staging target (S03.4 / T27)
 
-`staging-candidate.yml` is a **read-only preflight**, not a build, deployment,
-Slack sender, approval to publish, or evidence of a live grant comparison.
-It checks an already staged pair against an independently approved receipt.
-It is intentionally unusable until the protected receipt, approval and paired
-preview exist. Do not use the selector, a historical publish or a local Slack
-sender to fill a gap.
+**Not ready for live dispatch.** `daily-terminations.yml` has one manual
+`target: staging` path on upstream `main`. It is not a historical publish,
+selector or alternate production run. Scheduled runs and the default `daily`
+target keep the existing publication path. Do not use a local sender, a
+previous release or a parked validation checkout as a substitute.
 
-## Getting an exact pair into review
+## Missing prerequisites
 
-1. Use a separate, independently validated prerequisite change for the backend
-   comparison implementation. Keep it unconnected to daily execution, workflow
-   triggers, publication and selection. Use the normal validation pipeline to
-   publish a review branch; leave it unmerged. Do not export, copy or push a
-   parked validation head. If validation itself requires live evidence before
-   branch publication, that revision has no supported handoff here.
-2. Review and approve full published commit IDs in both repositories, not branch
-   names or pull request merge refs. Build only through authorized, isolated
-   staging tooling using the existing scientific validation and release builder.
-   Never execute a candidate with secrets, private inputs or write access.
-   A trusted builder must verify output independently, use a staging-only
-   immutable destination, and bind the durable receipt to both clean revisions.
-   The public candidate must already be readable at the existing immutable
-   release URL. **There is no staging-only writer for that shared bucket in
-   this workflow.** The daily credential could write shared pointers even with
-   `--historical`; never borrow it. If no safe candidate is available, stop.
-3. The private operations owner must verify bucket privacy and authorized access
-   before any private transfer. Verify the actual deployed site's selection
-   source, immutable upload receipt, live and candidate cleaned-file digests,
-   private snapshots and diff bytes. Keep rows, tokens and reviewer identities
-   out of the receipt and all public manifests, previews, logs and artifacts.
-   Use the existing staging Worker for a release-bound authorized review session,
-   limited to `#scimap-alerts-staging` with no production relay or publish action.
-   This requires private retrieval and routing enforcement in operations; this
-   job cannot establish Slack configuration or read private rows.
-4. The website owner must tie an immutable eight-hex Pages deployment to the
-   same website SHA and confirm the authorized import and rendering on both
-   routes: Current/Cumulative counts and dollars, additions, deletions and
-   modifications by ID with before/after detail. No candidate JavaScript gets
-   restricted data. A shell returning HTTP 200 is not proof. If private access
-   or the paired trusted renderer is absent, do not attest readiness.
-5. Preserve the reviewed commits for delivery. Record both SHAs, build IDs and
-   the preflight digest. Reverify the delivered tree and rerun on any revision
-   change (including integration, rebase or squash). A prerequisite run cannot
-   satisfy validation of another head. Production activation is separate.
+- Both clean, reviewed commits must be published through normal validation.
+  An unpublished Maps head is not supported. Neither a branch name nor a
+  merge ref identifies the approved pair.
+- Both scientific notebooks need the exact county allocation file. There is
+  **no approved public source** for `county_commute_NIH.csv`. The hosted
+  runner therefore stops before candidate checkout. The public OSF district
+  file is not interchangeable. Do not copy or expose the private daily file.
+  A reviewed public input step would need to supply the locked county file
+  under `$RUNNER_TEMP/public-inputs` before `--staging-inputs`.
+- The exact pair must produce a validated manifest containing the public
+  `grant_diff` against the actual live selection. A totals-only `review_summary`
+  is insufficient. The runner's local build cannot publish itself. No isolated
+  release writer or staged preview deployment is wired here. A trusted staging
+  publisher must independently validate the fresh output and make those exact
+  bytes available to the existing immutable release reader before review.
+  The selection and receipt buckets are not release stores. Do not grant the
+  build shared R2 credentials or use `--historical` to work around this.
+- The staging Worker owner must verify routing exclusively to
+  `#scimap-alerts-staging`, the immutable Pages host allowlist and no production
+  relay. A Worker URL alone does not establish its Slack destination. The site
+  owner must verify both rendered pages on the exact deployment, including
+  Current/Cumulative counts and dollars and additions/deletions/modifications
+  by ID with before/after detail. A 200 app shell is not rendering evidence.
 
 ## Protected handoff
 
-Use only the main-restricted `scimap-staging-publish` environment, with required
-independent review. Do not define repository or organization fallbacks. The
-operator supplies a compact UTF-8 JSON metadata receipt as environment secret
-`SCIMAP_STAGING_REVIEW_RECEIPT`. An independent approver verifies the evidence
-above and pins the SHA-256 of its exact bytes (no added newline) in environment
-variable `SCIMAP_STAGING_APPROVED_SHA256`. Neither value is a dispatch input.
-Restrict administration to trusted owners. No storage, Slack, deployment or
-operations tokens are passed. Environment setup is an owner prerequisite.
+Use the main-restricted `scimap-staging-publish` environment, independent
+approval and no repository or organization fallbacks. The full lowercase
+`maps_sha` and `website_sha` inputs must equal `SCIMAP_STAGING_MAPS_SHA` and
+`SCIMAP_STAGING_WEBSITE_SHA` respectively. Leave `as_of` blank, `publish` and
+`historical` false. The build receives no secrets, uses the existing daily
+runner with enforced validation and local output, and passes only the manifest
+SHA-256 to the fresh trusted review job. Treat this output as untrusted.
 
-Receipt fields (see synthetic fixture in `scripts/test_verify_staging_candidate.py`):
+Before review, an independent owner must approve the exact UTF-8 bytes of
+`SCIMAP_STAGING_REVIEW_RECEIPT` (environment secret) with their SHA-256 in
+`SCIMAP_STAGING_APPROVED_SHA256` (environment variable). No receipt, token,
+channel, target host or pointer is a dispatch argument. See the synthetic
+fixture in `scripts/test_verify_staging_candidate.py` for field types:
 
-- `main_sha`: trusted Maps workflow commit. `scienceimpacts/SciMap_Maps` and
-  `clvcooke/scimap`: approved 40-character lowercase commit IDs.
-- `site_sha256`, `production_sha256`, `latest_sha256`: exact bytes of the public
-  site's `/termination-selection.json` and data origin's `website-release.json`
-  and `latest-validated.json`. `live_url` is the verified deployed selection URL,
-  either `https://scienceimpacts.org/termination-selection.json` or
-  `https://data.scienceimpacts.org/terminations/website-release.json`. Never
-  infer it from recency or fall back to another pointer. All three are checked
-  before and after, with cache-busting GETs.
-- `baseline`, `candidate`: each has `release_id`, `manifest_sha256`, `nih_sha256`
-  and `nsf_sha256` (cleaned CSV digests from the verified scientific report).
-  Use the exact manifest-pinned `inputs/scientific-run.json` or, only for the
-  live baseline, the older `inputs/scientific-run-report.json`. Both require
-  matching report digests. Never retry a different path or publish a full report.
-- `diff_sha256`: verified private diff digest for exactly those two records.
-  `private_import_verified` and `preview_verified`: both true, attested by the
-  owners above. This gate checks the approved receipt hash, not private bytes.
+- `main_sha`: trusted workflow SHA. `scienceimpacts/SciMap_Maps` and
+  `clvcooke/scimap`: exact published build SHAs.
+- `site_sha256`, `production_sha256`, `latest_sha256`: raw response digests
+  of the site's `/termination-selection.json`, data origin's
+  `website-release.json` and `latest-validated.json`. `live_url` is the
+  verified deployed selection URL, either `https://scienceimpacts.org/termination-selection.json`
+  or `https://data.scienceimpacts.org/terminations/website-release.json`.
+  Never infer it from recency. All three are rechecked after both previews.
+- `baseline`, `candidate`: each has `release_id`, `manifest_sha256`,
+  `nih_sha256` and `nsf_sha256` (cleaned CSV digests from the manifest-pinned
+  scientific report). Only the baseline may use the legacy report path.
+- `diff_sha256`: SHA-256 of `json.dumps(manifest['grant_diff'], sort_keys=True,
+  separators=(',', ':'), allow_nan=False).encode()` using Python defaults.
 - `deployment`: eight lowercase hex digits in `<deployment>.scimap.pages.dev`.
-  `grants_sha256`, `review_sha256`: public response body digests of
-  `/grants?release=<candidate>` and `/review/<candidate>` on that deployment.
+  `grants_sha256`, `review_sha256`: response digests of
+  `/grants?release=<candidate>` and `/review/<candidate>` on this deployment.
+  `preview_verified` and `staging_route_verified` must both be true, attesting
+  the independent checks above. `expires`: Unix seconds, at most 24 hours out.
 - `channel`: `#scimap-alerts-staging`; `operations`:
-  `https://scimap-release-approval-staging.scimap.workers.dev`; `expires`:
-  integer Unix seconds, at most 24 hours ahead. All SHA-256 values are lowercase hex.
+  `https://scimap-release-approval-staging.scimap.workers.dev`.
 
-Dispatch **Verify staging candidate** on `main` with `maps_sha` and `website_sha`.
-Only trusted workflow code runs. No candidate checkout, remote script execution,
-redirects, artifact uploads or writes. A pass prints only the approved digest.
-Before posting, operations must independently match that digest and run to the
-still-current, unexpired receipt, recheck live selection and authorized preview,
-and enforce the staging channel. If anything changed, stop and repeat approval.
-Record real staging card and authorized browser evidence separately.
+Only with `SCIMAP_STAGING_REVIEW_CARDS_ENABLED=true` and the staging-only
+`SCIMAP_STAGING_REVIEW_API_TOKEN` does the trusted job make one review request
+using the verified URLs. A reused review, uncertain response or rerun is not
+success. Inspect the Worker and Slack before another attempt. Verify both
+links from the actual posted card separately; do not approve or publish.
+Neither test fixtures nor this workflow's checks establish live acceptance.
