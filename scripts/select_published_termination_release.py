@@ -69,7 +69,7 @@ TARGETS = {
 PRODUCTION = TARGETS['production']
 APPROVAL_FIELDS = ('approved_by', 'reason', 'legacy_run_id', 'publish_request_id', 'expected_manifest_sha256')
 # Strip these from AWS subprocesses; only gh keeps GH_TOKEN.
-PRIVATE_ENV = ('GH_TOKEN', alerts.WEBHOOK_ENV, EXECUTOR_TOKEN_ENV)
+PRIVATE_ENV = ('GH_TOKEN', alerts.WEBHOOK_ENV, EXECUTOR_TOKEN_ENV, 'SCIMAP_REVIEW_API_TOKEN')
 
 
 def resolve_target(name):

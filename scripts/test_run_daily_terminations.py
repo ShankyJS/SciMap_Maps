@@ -18,7 +18,7 @@ RELEASE_ID = '2026-10-26-daily-20261026T131500Z-1234abcd'
 class DailyTests(unittest.TestCase):
     def exercise(self, fail=None, publish=True, historical=False, *, reference_match=False,
                  data_warning=False, coverage_warning=True, summary_release=RELEASE_ID,
-                 review_config=None, review_response=201, alert_delivered=True):
+                 review_config=None, review_response=201, alert_delivered=True, grant_snapshot=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -40,7 +40,17 @@ class DailyTests(unittest.TestCase):
                 raise RuntimeError('Institution Example has material loss with zero grants')
             if log.stem == 'science':
                 (root / 'run/analysis').mkdir()
+                outputs = {}
+                if grant_snapshot:
+                    for spec in daily.grant_diff.FIELDS:
+                        row = {'grant_id': 'demo', 'date_status': 'termination_date', 'date': '2026-10-01',
+                               'earliest_date_impacted': '2026-10-01', 'latest_date_impacted': '2026-10-01'}
+                        columns = spec.required_columns
+                        body = (','.join(columns) + '\n' + ','.join(row.get(c, '') for c in columns) + '\n').encode()
+                        (root / 'run/analysis' / spec.filename).write_bytes(body)
+                        outputs[spec.filename] = {'sha256': sha256(body).hexdigest()}
                 (root / 'run/analysis/run-report.json').write_text(json.dumps({
+                    'outputs': outputs,
                     'status': 'passed',
                     'validation': {'mode': 'enforce', 'status': 'passed', 'errors': [],
                                    'warnings': ['Example warning'] if data_warning else [], 'checks': []},
@@ -54,6 +64,7 @@ class DailyTests(unittest.TestCase):
                 manifest = {
                     'release_id': RELEASE_ID,
                     'as_of': '2026-10-26',
+                    'reporting_week': '2026-10-23',
                     'sources': {'freshness': {
                         'nih_v3_terminations.csv': {'latest_event_on_or_before_as_of': '2026-10-22', 'rows': 5736},
                         'nsf_terminations.csv': {'latest_event_on_or_before_as_of': '2026-05-13', 'rows': 2018},
@@ -84,6 +95,7 @@ class DailyTests(unittest.TestCase):
         publish_env.update(GITHUB_OUTPUT=str(output), GITHUB_SERVER_URL='https://github.com',
                            GITHUB_REPOSITORY='scienceimpacts/SciMap_Maps', GITHUB_RUN_ID='123')
         with (patch.dict(daily.os.environ, publish_env),
+              patch.object(daily.grant_diff, 'load_baseline', return_value=(None, None, None)) as baseline,
               patch.object(daily.alerts, 'webhook_from_env', return_value='test'),
               patch.object(daily.alerts, 'send', return_value=alert_delivered) as send,
               patch.object(daily.reviews, 'build_opener') as opener):
@@ -108,6 +120,8 @@ class DailyTests(unittest.TestCase):
                     daily.run(args, executor)
             else:
                 daily.run(args, executor)
+            if not publish:
+                baseline.assert_not_called()
             self.messages = [call.args[1] for call in send.call_args_list if call.args[1]]
             if fail:
                 self.assertIn('Hold publication', self.messages[-1])
@@ -117,6 +131,23 @@ class DailyTests(unittest.TestCase):
         if self.requests:
             self.manifest_sha = sha256((root / 'run/release/manifest.json').read_bytes()).hexdigest()
         return calls, commands, report
+
+    def test_grant_snapshot_is_retained_privately_before_publication(self):
+        calls, commands, _ = self.exercise(grant_snapshot=True)
+        self.assertEqual(calls[3:5], [('retain-grant-review', True), ('publish', True)])
+        retain = dict(commands)['retain-grant-review']
+        self.assertEqual(retain[3:7], ['--bucket', 'scimap-private-inputs', '--key',
+                                      f'records/releases/{RELEASE_ID}/grant-review-v1.json'])
+        manifest_path = Path(dict(commands)['publish'][2]) / 'manifest.json'
+        diff = json.loads(manifest_path.read_text())['grant_diff']
+        self.assertEqual(diff['status'], 'not_available')
+        self.assertEqual(diff['snapshot_sha256'], sha256(Path(retain[8]).read_bytes()).hexdigest())
+        self.assertFalse((manifest_path.parent / 'grant-review-v1.json').exists())
+
+    def test_private_snapshot_failure_prevents_publication(self):
+        calls, _, report = self.exercise(grant_snapshot=True, fail='retain-grant-review')
+        self.assertEqual(report['failed_stage'], 'retain-grant-review')
+        self.assertNotIn(('publish', True), calls)
 
     def run_with(self, executor, publish_env, publish=True):
         tmp = tempfile.TemporaryDirectory()

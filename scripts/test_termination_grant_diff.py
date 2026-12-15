@@ -1,0 +1,210 @@
+import csv
+from hashlib import sha256
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from compare_termination_rows import DEMO_DIR
+import termination_grant_diff as diff
+
+
+def encode(value):
+    return json.dumps(value).encode()
+
+
+class GrantDiffTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.week = '2026-10-16'
+        self.cutoff = '2026-10-18'
+        for side in ('baseline', 'candidate'):
+            directory = self.root / side
+            directory.mkdir()
+            for spec in diff.FIELDS:
+                with (DEMO_DIR / side / spec.filename).open() as source:
+                    rows = list(csv.DictReader(source))
+                with (directory / spec.filename).open('w', newline='') as output:
+                    writer = csv.DictWriter(output, list(spec.required_columns) + ['abstract'])
+                    writer.writeheader()
+                    if side == 'candidate' and spec.agency == 'NSF':
+                        rows.append(dict(rows[0], grant_id='SYN-NSF-NEW'))
+                    for row in rows:
+                        if (not row['grant_id'] or row['grant_id'] == 'SYN-NIH-0009'
+                                or row.get('date_status') == 'suspension_date'):
+                            continue  # separate test covers invalid identities
+                        writer.writerow(dict(row, org_name='Synthetic University', abstract='not review data'))
+        self.release = self.root / 'release'
+        self.release.mkdir()
+        (self.release / 'downloads').mkdir()
+        downloads = {}
+        for agency, (filename, suffix) in diff.ORG_DOWNLOADS.items():
+            path = f'downloads/{filename}'
+            multiplier = 2 if agency == 'combined' else 1
+            body = (f'week,current_loss{suffix},current_grant_loss{suffix},overall_loss{suffix},overall_grant_loss{suffix}\n'
+                    f'2026-10-09,999,9,999,9\n'
+                    f'{self.week},{100 * multiplier},{multiplier},{200 * multiplier},{2 * multiplier}\n').encode()
+            (self.release / path).write_bytes(body)
+            downloads[filename] = {'path': path, 'sha256': sha256(body).hexdigest()}
+        self.manifest = {'schema_version': 1, 'release_id': 'synthetic-candidate', 'as_of': self.cutoff,
+                         'reporting_week': self.week, 'artifacts': {'downloads': downloads},
+                         'review_summary': {'schema_version': 1}}
+        self.manifest_path = self.release / 'manifest.json'
+        self.manifest_path.write_bytes(encode(self.manifest))
+
+    def outputs(self, side):
+        return {path.name: {'sha256': sha256(path.read_bytes()).hexdigest()}
+                for path in (self.root / side).glob('*.csv')}
+
+    def snapshot(self, side='baseline', cutoff=None, week=None):
+        return diff.snapshot(self.root / side, cutoff or self.cutoff, week or self.week, self.outputs(side))
+
+    def prepare(self, old, side='candidate', totals=None):
+        with patch.object(diff, 'load_baseline', return_value=('synthetic-baseline', totals, old)):
+            return diff.prepare(self.root / side, self.release, self.root, self.outputs(side), online=True)
+
+    def test_report_groups_grants_but_matches_composite_records(self):
+        snapshot = self.prepare(self.snapshot())
+        body = json.loads(self.manifest_path.read_bytes())
+        self.assertEqual(body['review_summary'], self.manifest['review_summary'])
+        result = body['grant_diff']
+        self.assertEqual(result['baseline_release_id'], 'synthetic-baseline')
+        self.assertEqual(result['candidate_release_id'], 'synthetic-candidate')
+        self.assertEqual(result['snapshot_sha256'], sha256(snapshot.read_bytes()).hexdigest())
+        self.assertNotIn('not review data', self.manifest_path.read_text() + snapshot.read_text())
+        self.assertEqual(result['counts'], {'modifications': 11, 'insertions': 1, 'deletions': 2})
+        self.assertEqual(result['totals']['after']['combined'], {
+            'current': {'grants': 2, 'dollars': '200.00'}, 'cumulative': {'grants': 4, 'dollars': '400.00'}})
+        grants = {grant['grant_id']: grant for grant in result['grants']}
+        self.assertNotIn('SYN-NSF-0001', grants)
+        self.assertNotIn('SYN-NIH-0012', grants)  # sub-cent noise
+        for agency in ('NIH', 'NSF'):
+            restored = grants[f'SYN-{agency}-0002']
+            self.assertEqual(restored['category'], 'modification')
+            self.assertTrue(restored['before']['current'])
+            self.assertFalse(restored['after']['current'])
+            self.assertTrue(restored['after']['cumulative'])
+            self.assertEqual(restored['before']['cumulative_dollars'], restored['after']['cumulative_dollars'])
+            self.assertEqual(restored['after']['current_dollars'], '0.00')
+        self.assertEqual(grants['SYN-NIH-0008']['category'], 'modification')
+        self.assertEqual([r['identity'] for r in grants['SYN-NIH-0008']['records']],
+                         [{'subgrant_id': None}, {'subgrant_id': 'SUB-A'}, {'subgrant_id': 'SUB-B'}])
+        self.assertEqual(grants['SYN-NIH-0011']['records'][0]['changes'], [
+            {'field': 'latest_date_impacted', 'before': '2025-05-16', 'after': '2026-10-09', 'delta': None},
+            {'field': 'spent_at_disruption', 'before': '10000.00', 'after': '12000.00', 'delta': '2000.00'},
+            {'field': 'current_loss', 'before': '100000.00', 'after': '98000.00', 'delta': '-2000.00'}])
+        self.assertIsNone(grants['SYN-NSF-0005']['after'])
+        insertion = grants['SYN-NSF-NEW']
+        self.assertEqual(insertion['category'], 'insertion')
+        self.assertIsNone(insertion['before'])
+
+    def test_selected_manifest_and_inputs_are_pinned_by_digest(self):
+        release_id = 'synthetic-selected'
+        base = f'{diff.PUBLIC_BASE}/releases/{release_id}'
+        snapshot = encode(self.snapshot())
+        manifest = dict(self.manifest, release_id=release_id, grant_diff={
+            'schema_version': 1, 'candidate_release_id': release_id, 'snapshot_sha256': sha256(snapshot).hexdigest()})
+        manifest_url = f'{base}/manifest.json'
+        urls = {manifest_url: encode(manifest)}
+        pointer = 'https://scienceimpacts.org/termination-selection.json'
+        urls[pointer] = encode({'schema_version': 1, 'manifest_url': manifest_url, 'release_id': release_id,
+                                'manifest_sha256': sha256(urls[manifest_url]).hexdigest()})
+        for entry in manifest['artifacts']['downloads'].values():
+            urls[f"{base}/{entry['path']}"] = (self.release / entry['path']).read_bytes()
+
+        def read_private(pinned_id):
+            self.assertEqual(pinned_id, release_id)
+            return snapshot
+
+        rollback = f'{diff.PUBLIC_BASE}/website-release.json'
+        urls[rollback] = encode(dict(json.loads(urls[pointer]), release_id='rollback-test'))
+        selected, totals, records = diff.load_baseline(urls.__getitem__, read_private)
+        self.assertEqual(selected, release_id)
+        self.assertEqual(totals['NIH']['current'], {'grants': 1, 'dollars': '100.00'})
+        self.assertEqual(records, json.loads(snapshot))
+        _, _, corrupted = diff.load_baseline(urls.__getitem__, lambda _: b'{}')
+        self.assertIsNone(corrupted)
+        urls[manifest_url] += b' '
+        with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+            diff.load_baseline(urls.__getitem__, read_private)
+
+    def test_no_fallback_to_rollback_pointer_when_live_pin_is_missing(self):
+        def missing(url):
+            self.assertEqual(url, 'https://scienceimpacts.org/termination-selection.json')
+            raise OSError('selection unavailable')
+
+        load = diff.load_baseline
+        with patch.object(diff, 'load_baseline', side_effect=lambda: load(get=missing)):
+            diff.prepare(self.root / 'candidate', self.release, self.root, self.outputs('candidate'), online=True)
+        result = json.loads(self.manifest_path.read_bytes())['grant_diff']
+        self.assertEqual(result['reason'], 'public_baseline_unavailable')
+        self.assertIsNone(result['baseline_release_id'])
+        self.assertIsNone(result['totals']['before'])
+        self.assertIsNone(result['counts'])
+
+    def test_missing_baseline_does_not_claim_no_changes(self):
+        totals = diff.org_totals(self.manifest, lambda p: (self.release / p).read_bytes())
+        self.prepare(None, totals=totals)
+        result = json.loads(self.manifest_path.read_bytes())['grant_diff']
+        self.assertEqual(result['baseline_release_id'], 'synthetic-baseline')
+        self.assertEqual(result['status'], 'not_available')
+        self.assertIsNone(result['counts'])
+        self.assertIsNone(result['grants'])
+        self.assertEqual(result['totals']['before'], totals)
+
+    def test_incomplete_private_input_does_not_create_insertions(self):
+        old = self.snapshot()
+        old['NSF'] = []
+        self.prepare(old)
+        result = json.loads(self.manifest_path.read_bytes())['grant_diff']
+        self.assertEqual(result['reason'], 'baseline_snapshot_unavailable')
+        self.assertIsNone(result['counts'])
+        self.assertIsNone(result['grants'])
+
+    def test_unchanged_release_has_known_zero_counts(self):
+        self.prepare(self.snapshot(), side='baseline')
+        result = json.loads(self.manifest_path.read_bytes())['grant_diff']
+        self.assertEqual(result['counts'], {'modifications': 0, 'insertions': 0, 'deletions': 0})
+        self.assertEqual(result['grants'], [])
+
+    def test_future_restoration_is_not_counted_at_earlier_cutoff(self):
+        old = self.snapshot('baseline', '2026-10-10', '2026-10-09')
+        new = self.snapshot('candidate', '2026-10-10', '2026-10-09')
+        restored = [row for row in diff.changes(old, new) if row['grant_id'].endswith('0002')]
+        self.assertEqual(len(restored), 2)
+        for row in restored:
+            self.assertTrue(row['after']['current'])
+            self.assertTrue(all(change['field'] != 'date_reinstated'
+                                for record in row['records'] for change in record['changes']))
+
+    def test_missing_candidate_data_does_not_become_zero(self):
+        (self.root / 'candidate' / diff.FIELDS[0].filename).unlink()
+        (self.release / 'downloads' / 'terminations_org.csv').unlink()
+        self.assertIsNone(self.prepare(self.snapshot()))
+        result = json.loads(self.manifest_path.read_bytes())['grant_diff']
+        self.assertEqual(result['reason'], 'candidate_snapshot_unavailable')
+        self.assertIsNone(result['counts'])
+        self.assertIsNone(result['totals']['after']['NIH'])
+
+    def test_duplicate_composite_key_is_unavailable_not_guessed(self):
+        path = self.root / 'candidate' / diff.FIELDS[0].filename
+        with path.open('a') as output:
+            output.write(path.read_text().splitlines()[1] + '\n')
+        with self.assertRaisesRegex(diff.InputUnavailable, 'duplicate'):
+            self.snapshot('candidate')
+
+    def test_changed_or_header_only_candidate_is_not_a_mass_deletion(self):
+        outputs = self.outputs('candidate')
+        path = self.root / 'candidate' / diff.FIELDS[0].filename
+        path.write_text(path.read_text().splitlines()[0] + '\n')
+        with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+            diff.snapshot(path.parent, self.cutoff, self.week, outputs)
+        self.assertIsNone(self.prepare(self.snapshot()))
+        self.assertIsNone(json.loads(self.manifest_path.read_bytes())['grant_diff']['counts'])
+
+
+if __name__ == '__main__':
+    unittest.main()

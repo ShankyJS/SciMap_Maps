@@ -44,6 +44,51 @@ because its most recent event is old. Per-agency event dates and change flags
 remain in the scientific report/manifest. Final operating thresholds require team
 agreement; no invented expiry or automatic retirement is enabled.
 
+## Grant comparison for release review (S01 §§5–7; T06, T08, T10)
+
+`/review/<candidate-release-id>` can read `grant_diff` (schema version 1) in the
+candidate's immutable `terminations/releases/<candidate-release-id>/manifest.json`.
+This is additive; `review_summary` still has its previous meaning and shape.
+The daily publisher reads `https://scienceimpacts.org/termination-selection.json`
+once before publication, matching the live `/grants` site. It verifies the
+selected manifest and its organization downloads by SHA-256. Neither the
+separate `website-release.json` rollback/test marker nor `latest-validated`
+is a fallback. A local build does not fetch the public pointer or access private
+storage.
+
+**At website cutover:** update `PUBLIC_SELECTION` in `scripts/termination_grant_diff.py`
+and its selection test together with production `VITE_TERMINATION_SELECTION_URL`.
+Confirm both resolve the same release ID and manifest hash before building the
+next candidate. An existing comparison always names its original baseline.
+
+- `totals.before` and `totals.after` use the respective release's verified
+  organization tables at its reporting week. `NIH`, `NSF`, and `combined` each
+  have `current` and `cumulative` values (`grants`, `dollars`). These are the
+  scientific counts, including the existing NIH subaward rules, not a sum of
+  changed awards. Dollars are USD decimal strings. An unavailable side or
+  agency is `null`, distinct from a verified zero.
+- `counts` and `grants` count each `(agency, grant_id)` once. NIH records match
+  `(grant_id, subgrant_id)`; NSF events match `(grant_id, date_status)`. A
+  restoration that adds an NSF event or changes a NIH date modifies the grant;
+  it does not insert a second grant. Insertions/deletions describe membership
+  in these release inputs, not awards issued or cancelled. Each item carries
+  before/after institution and impact, plus changed fields by composite record.
+  Source status labels are separate from Current and Cumulative membership
+  at the release cutoff. Current is a subset of Cumulative.
+- `status: not_available` has a reason code and null `counts` and `grants`.
+  This includes a legacy selected release without its exact private grant
+  snapshot. Verified totals can still be shown independently. A complete
+  comparison with no changes has zero counts and an empty grant list.
+
+On a publish run, only the allowlisted review fields are retained before
+publication at `scimap-private-inputs/records/releases/<release-id>/grant-review-v1.json`,
+using the same authority as the private upload receipt and a create-only write.
+The manifest binds that input by SHA-256; the public grant comparison includes
+only the allowlisted changed fields, not the snapshot, raw feeds, or clean CSVs.
+Legacy releases are not backfilled from live inputs. Until a selected release
+has an exact retained snapshot, grant changes are unavailable. No new bucket,
+secrets, publication trigger, website selection, or review notification is needed.
+
 ## Workflow setup and enablement
 
 The workflow is committed for review. It runs on GitHub-hosted `ubuntu-latest`.
