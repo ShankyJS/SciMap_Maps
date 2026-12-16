@@ -41,11 +41,15 @@ passes that report to the publisher with `--scientific-report`.
 
 The production review card requires a
 [verified grant comparison](daily-termination-operations.md#grant-comparison-for-release-review-s01-57-t06-t08-t10).
-To include the comparison link, the sender checks that `review_summary.release_id`
-matches the candidate. Only when `review_summary` is absent does it check
-`grant_diff.candidate_release_id` instead. The object used for the link must
-have schema version 1. The card links to the candidate map and
-`https://scienceimpacts.org/review/<release-id>`. The workflow still uses
+The card links to the candidate map and `https://scienceimpacts.org/review/<release-id>`.
+
+Production and [staging](staging-candidate.md#automatic-handoff) derive both
+links from the same manifest fields. Only the hosts differ. Neither sends a
+card unless `review_summary.release_id` matches the candidate or, **only if
+`review_summary` is absent**, `grant_diff.candidate_release_id` matches it.
+The object used for the comparison link must have schema version 1.
+
+The workflow still uses
 committed `data/` as its schema baseline, not a verified prior upstream capture.
 Source column changes are therefore reported as `not_compared`.
 

@@ -20,12 +20,19 @@ class ReviewDeliveryTests(unittest.TestCase):
 
     def test_no_link_for_absent_or_mismatched_grant_comparison(self):
         opener = Mock()
-        for diff in (None, {'schema_version': 1, 'candidate_release_id': 'other'},
-                     {'schema_version': 2, 'candidate_release_id': 'daily-1'}):
-            raw = json.dumps({'release_id': 'daily-1', 'as_of': '2026-10-26', 'grant_diff': diff}).encode()
+        staging = dict(SCIMAP_OPERATIONS_URL=reviews.TARGETS['staging'].operations_origin,
+                       SCIMAP_STAGING_CHANNEL_ID='sandbox', SCIMAP_STAGING_REVIEW_API_TOKEN='staging')
+        self.enterContext(patch.object(reviews, 'STAGING_CHANNEL_SHA256', sha256(b'sandbox').hexdigest()))
+        valid = {'schema_version': 1, 'candidate_release_id': 'daily-1'}
+        for fields in ({}, {'grant_diff': dict(valid, candidate_release_id='other')},
+                       {'grant_diff': dict(valid, schema_version=2)},
+                       {'grant_diff': valid, 'review_summary': {'schema_version': 1, 'release_id': 'other'}}):
+            raw = json.dumps({'release_id': 'daily-1', 'as_of': '2026-10-26', **fields}).encode()
             receipt = dict(RECEIPT, manifest_sha256=sha256(raw).hexdigest())
-            with self.subTest(diff=diff), self.assertRaisesRegex(reviews.ReviewRequestError, 'comparison link'):
-                reviews.send(raw, receipt, environ=CONFIG, opener=opener)
+            for config, deployment in ((CONFIG, None), (staging, '1234abcd')):
+                with self.subTest(fields=fields, deployment=deployment), self.assertRaisesRegex(
+                        reviews.ReviewRequestError, 'comparison link'):
+                    reviews.send(raw, receipt, environ=config, opener=opener, staging_deployment=deployment)
         opener.assert_not_called()
 
     def test_production_requires_exactly_three_distinct_ids_and_never_routes_to_staging(self):
