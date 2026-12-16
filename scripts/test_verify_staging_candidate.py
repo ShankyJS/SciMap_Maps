@@ -459,7 +459,7 @@ class StagingGateTests(unittest.TestCase):
             nih = '10.01,2,0,0,10.01,2,0,0'
             nsf = '20.09,3,0,0,20.09,3,0,0'
             organizations = {'terminations_org.csv': nih, 'terminations_org_nsf.csv': nsf,
-                             'terminations_org_combined.csv': f'{nih},{nsf},30.10,5,0,0,30.10,5,0,0'}
+                             'terminations_org_combined.csv': f'{nih},{nsf},30.10,5,0.005,0,30.10,5,0.005,0'}
             index = {}
             manifest['artifacts']['downloads'] = {}
             for name in downloads:
@@ -546,19 +546,16 @@ class StagingGateTests(unittest.TestCase):
                              (original.replace(b'\n', b',private\n'), True)]
                 header, earlier, latest = original.splitlines()
                 mutations.append((header + b'\n' + latest + b'\n', True))
-                if name in ('terminations_org.csv', 'terminations_org_nsf.csv'):
-                    for column in (6, 10):
-                        fields = earlier.split(b',')
+                if name in organizations:
+                    mutations.append((original.replace(b'University', b'Other University'), True))
+                first_measure = 6 if name in organizations else 2
+                for week in (1, 2):
+                    for column in range(first_measure, len(header.split(b','))):
+                        lines = [header, earlier, latest]
+                        fields = lines[week].split(b',')
                         fields[column] = b'100.00'
-                        mutations.append((b'\n'.join([header, b','.join(fields), latest]) + b'\n', True))
-                elif name not in organizations:
-                    for week in (1, 2):
-                        for column in range(2, 8):
-                            lines = [header, earlier, latest]
-                            fields = lines[week].split(b',')
-                            fields[column] = b'100.00'
-                            lines[week] = b','.join(fields)
-                            mutations.append((b'\n'.join(lines) + b'\n', True))
+                        lines[week] = b','.join(fields)
+                        mutations.append((b'\n'.join(lines) + b'\n', True))
                 for data, bind in mutations:
                     modified = deepcopy(manifest)
                     entry = dict(bytes=len(data), sha256=digest(data))
@@ -1163,6 +1160,8 @@ class StagingGateTests(unittest.TestCase):
 
     def invalid_manifests(self, manifest):
         yield dict(manifest, status='failed')
+        for threshold in (float('nan'), float('inf'), float('-inf')):
+            yield dict(manifest, institution_points={'minimum_current_loss_dollars': threshold})
         yield dict(manifest, reporting_week='2026-12-04')
         yield dict(manifest, reporting_week='2026-12-15')
         yield dict(manifest, comparison={})

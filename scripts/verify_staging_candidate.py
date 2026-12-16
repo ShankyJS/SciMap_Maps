@@ -17,7 +17,8 @@ from select_published_termination_release import PUBLIC_BASE, RefuseRedirects, S
 from termination_notifications import release_name
 from termination_reviews import staging_links
 from validate_termination_outputs import (
-    AGENCIES as SUFFIXES, BASE_MEASURES, GEO_MEASURES, LEVEL_KEYS, ORG_KEY, SOURCE_CONTRACT, close, reporting_week,
+    AGENCIES as SUFFIXES, GEO_MEASURES, LEVEL_KEYS, ORG_KEY, SOURCE_CONTRACT, Report,
+    check_institutions, close, reporting_week,
 )
 
 MAPS = 'scienceimpacts/SciMap_Maps'
@@ -231,12 +232,17 @@ def check_downloads(root, manifest, report):
                                                         manifest['grant_diff']['totals']['after'])
     weeks = sums['state', 'NIH'].keys()
     require(all(series.keys() == weeks for series in sums.values()))
+    geo_totals = {}
     for agency in AGENCY:
+        geo_totals[agency.lower()] = {}
         for week in weeks:
             state = sums['state', agency][week]
             for level in ('county', 'district'):
                 require(all(close(sums[level, agency][week][field], state[field]) for field in GEO_MEASURES))
-            require(all(close(sums['org', agency][week][field], state[field]) for field in BASE_MEASURES))
+            geo_totals[agency.lower()][week] = {field: float(state[field]) for field in GEO_MEASURES}
+    institutions = Report()
+    check_institutions(institutions, root / 'downloads', data_dir=None, reference_dir=None, geo_totals=geo_totals)
+    require(not institutions.result()['errors'])
 
 
 def check_download(source, name, week, totals):
@@ -328,7 +334,7 @@ def check_manifest(manifest, report):
     require(matches(manifest['limitations'], [lambda item: isinstance(item, str)]))
     points = manifest['institution_points']
     require(isinstance(points, dict) and points.keys() <= {'minimum_current_loss_dollars', 'requires_positive_current_grant_count'}
-            and type(points.get('minimum_current_loss_dollars', 0)) in (float, int)
+            and finite(points.get('minimum_current_loss_dollars', 0))
             and type(points.get('requires_positive_current_grant_count', True)) is bool)
     require(matches(manifest['metrics'], (NAME, metric)))
     for entry in artifact_entries(manifest):
