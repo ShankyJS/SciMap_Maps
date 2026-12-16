@@ -6,9 +6,9 @@ import json
 import math
 import re
 import time
-from collections import defaultdict
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
+from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
@@ -18,7 +18,7 @@ from termination_notifications import release_name
 from termination_reviews import staging_links
 from validate_termination_outputs import (
     AGENCIES as SUFFIXES, GEO_MEASURES, LEVEL_KEYS, ORG_KEY, SOURCE_CONTRACT, Report,
-    check_institutions, close, reporting_week,
+    check_geography, check_institutions, reporting_week,
 )
 
 MAPS = 'scienceimpacts/SciMap_Maps'
@@ -223,26 +223,18 @@ def check_downloads(root, manifest, report):
     downloads = manifest['artifacts']['downloads']
     require(matches(index, (NAME, FILE)) and index.keys() == DOWNLOADS.keys() and len(downloads) == len(index))
     require({entry['path'] for entry in downloads.values()} == {'downloads/' + name for name in index})
-    sums = {}
     for entry in downloads.values():
         path = root / entry['path']
         require(index[path.name] == report['outputs'].get(path.name) == {key: entry.get(key) for key in FILE})
         with path.open(encoding='utf-8', newline='') as source:
-            sums[DOWNLOADS[path.name]] = check_download(source, path.name, manifest['reporting_week'],
-                                                        manifest['grant_diff']['totals']['after'])
-    weeks = sums['state', 'NIH'].keys()
-    require(all(series.keys() == weeks for series in sums.values()))
-    geo_totals = {}
-    for agency in AGENCY:
-        geo_totals[agency.lower()] = {}
-        for week in weeks:
-            state = sums['state', agency][week]
-            for level in ('county', 'district'):
-                require(all(close(sums[level, agency][week][field], state[field]) for field in GEO_MEASURES))
-            geo_totals[agency.lower()][week] = {field: float(state[field]) for field in GEO_MEASURES}
-    institutions = Report()
-    check_institutions(institutions, root / 'downloads', data_dir=None, reference_dir=None, geo_totals=geo_totals)
-    require(not institutions.result()['errors'])
+            check_download(source, path.name, manifest['reporting_week'], manifest['grant_diff']['totals']['after'])
+    checks = Report()
+    data = Path(__file__).resolve().parents[1] / 'data'
+    geo_totals = check_geography(checks, root / 'downloads', data, date.fromisoformat(manifest['as_of']),
+                                 sublevels=('county', 'district'))
+    require(not checks.result()['errors'])
+    check_institutions(checks, root / 'downloads', data, None, geo_totals)
+    require(not checks.result()['errors'])
 
 
 def check_download(source, name, week, totals):
@@ -257,24 +249,30 @@ def check_download(source, name, week, totals):
     if level == 'org':
         numeric.update(('lat', 'lon'))
     columns = {*keys, 'week', *numeric}
-    sums = defaultdict(lambda: dict.fromkeys(numeric, Decimal(0)))
+    sums = dict.fromkeys(numeric, Decimal(0))
+    latest = ''
     reader = csv.DictReader(source, strict=True)
     require(reader.fieldnames and len(reader.fieldnames) == len(columns) and set(reader.fieldnames) == columns)
     for row in reader:
         require(None not in row and None not in row.values() and matches(row['week'], DATE))
         require(reporting_week(date.fromisoformat(row['week'])).isoformat() == row['week'])
-        values = sums[row['week']]
-        for key in numeric:
-            require(math.isfinite(float(row[key])))
-            values[key] += Decimal(row[key])
-    require(sums and max(sums) == week)
+        latest = max(latest, row['week'])
+        require(all(math.isfinite(float(row[key])) for key in numeric))
+        if level == 'org' and row['week'] == week:
+            for key in numeric:
+                sums[key] += Decimal(row[key])
+    require(latest == week)
     if level == 'org':
         for part, suffix in suffixes.items():
             for scope, prefix in (('current', 'current'), ('cumulative', 'overall')):
                 total = totals[part][scope]
-                require(sums[week][prefix + '_grant_loss' + suffix] == total['grants'])
-                require(sums[week][prefix + '_loss' + suffix].quantize(CENT, rounding=ROUND_HALF_UP) == Decimal(total['dollars']))
-    return sums
+                require(sums[prefix + '_grant_loss' + suffix] == total['grants'])
+                require(sums[prefix + '_loss' + suffix].quantize(CENT, rounding=ROUND_HALF_UP) == Decimal(total['dollars']))
+
+
+def check_loss(total, nih, nsf):
+    if total is not None:
+        require(abs(Decimal(str(total)) - Decimal(str(nih or 0)) - Decimal(str(nsf or 0))) <= CENT)
 
 
 def check_public_json(name, data):
@@ -283,6 +281,9 @@ def check_public_json(name, data):
             'org_name': lambda value: isinstance(value, str), 'lat': finite, 'lon': finite,
             'terminated_loss': finite, 'terminated_loss_noself': finite, 'nih_loss': finite, 'nsf_loss': finite,
             'terminated_num': int, 'nih_num': int, 'nsf_num': int}]}))
+        for row in data['GRANT_LOSSES']:
+            require(row['terminated_num'] == row['nih_num'] + row['nsf_num'])
+            check_loss(row['terminated_loss'], row['nih_loss'], row['nsf_loss'])
     elif name == 'state-total-losses.json':
         require(matches(data, {'STATE_LOSSES': (NAME, {
             'state_code': NAME, 'term_loss': nullable_number, 'term_job_loss': nullable_number,
@@ -291,10 +292,13 @@ def check_public_json(name, data):
         require(all(code == row['state_code'] for code, row in data['STATE_LOSSES'].items()))
     else:
         require(name in ('tables/states.json', 'tables/counties.json', 'tables/districts.json'))
-        columns = {f'{agency}_{kind}_loss': nullable_number for agency in ('nih', 'nsf', 'total')
-                   for kind in ('econ', 'funding', 'job')}
+        kinds = ('econ', 'funding', 'job')
+        columns = {f'{agency}_{kind}_loss': nullable_number for agency in ('nih', 'nsf', 'total') for kind in kinds}
         require(matches(data, [{'id': lambda value: isinstance(value, str),
                                 'name': lambda value: isinstance(value, str), **columns}]))
+        for row in data:
+            for kind in kinds:
+                check_loss(row[f'total_{kind}_loss'], row[f'nih_{kind}_loss'], row[f'nsf_{kind}_loss'])
 
 
 def check_freshness(sources, cutoff):

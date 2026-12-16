@@ -431,7 +431,7 @@ class StagingGateTests(unittest.TestCase):
             (root / report).write_bytes(self.responses[base + report])
             manifest = json.loads(self.responses[base + 'manifest.json'])
             manifest['release_id'] = manifest['grant_diff']['candidate_release_id'] = 'staging-1-1'
-            institution = dict(org_name='University', lat=39.5, lon=-78, terminated_loss=10, terminated_loss_noself=9,
+            institution = dict(org_name='University', lat=39.5, lon=-78, terminated_loss=10.01, terminated_loss_noself=9,
                                nih_loss=8, nsf_loss=2, terminated_num=2, nih_num=1, nsf_num=1)
             institutions = encode({'GRANT_LOSSES': [institution]})
             manifest['artifacts']['institutions'] = {'path': 'institutions.json', 'sha256': digest(institutions)}
@@ -449,8 +449,8 @@ class StagingGateTests(unittest.TestCase):
             state = dict(state_code='MD', term_loss=10, term_job_loss=None, idc_loss=0, idc_job_loss=0)
             manifest['artifacts']['state_totals'] = artifact('state-total-losses.json', encode({'STATE_LOSSES': {'MD': state}}))
             table = dict(id='24', name='Maryland', nih_econ_loss=5, nih_funding_loss=8, nih_job_loss=None,
-                         nsf_econ_loss=1, nsf_funding_loss=2, nsf_job_loss=None, total_econ_loss=6,
-                         total_funding_loss=10, total_job_loss=None)
+                         nsf_econ_loss=None, nsf_funding_loss=2, nsf_job_loss=None, total_econ_loss=5,
+                         total_funding_loss=9.99, total_job_loss=None)
             for area in ('states', 'counties', 'districts'):
                 manifest['artifacts']['tables'][area] = artifact(f'tables/{area}.json', encode([table]))
             (root / 'downloads').mkdir()
@@ -548,6 +548,15 @@ class StagingGateTests(unittest.TestCase):
                 mutations.append((header + b'\n' + latest + b'\n', True))
                 if name in organizations:
                     mutations.append((original.replace(b'University', b'Other University'), True))
+                else:
+                    key = earlier.split(b',')[0]
+                    malformed, other = {b'MD': (b'XX', b'VA'), b'24033': (b'1001', b'01001'),
+                                        b'2405': (b'9999', b'2406')}[key]
+                    mutations.extend([
+                        (original.replace(key + b',', malformed + b','), True),
+                        (original.replace(key + b',', other + b',', 1), True),
+                        (original.replace(latest, key + b',2026-12-11,0,0,0,0,0,0\n' + latest), True),
+                    ])
                 first_measure = 6 if name in organizations else 2
                 for week in (1, 2):
                     for column in range(first_measure, len(header.split(b','))):
@@ -593,7 +602,11 @@ class StagingGateTests(unittest.TestCase):
             cases.extend((None, 'institutions', encode(payload)) for payload in (
                 [diagnostic], {'wrapper': diagnostic}, {'GRANT_LOSSES': [dict(institution, extra=diagnostic)]},
                 {'GRANT_LOSSES': [dict(institution, lat=float('inf'))]}, {'GRANT_LOSSES': [dict(institution, nih_num=True)]}))
+            for invalid in (dict(institution, terminated_num=200), dict(institution, terminated_loss=1000)):
+                cases.append((None, 'institutions', encode({'GRANT_LOSSES': [invalid]})))
             for area in ('states', 'counties', 'districts'):
+                for kind in ('funding', 'econ', 'job'):
+                    cases.append(('tables', area, encode([{**table, f'total_{kind}_loss': 1000}])))
                 cases.append(('tables', area, encode([dict(table, extra=diagnostic)])))
                 cases.append(('tables', area, encode([dict(table, total_job_loss=False)])))
             for invalid in (dict(state, state_code='VA'), dict(state, idc_loss=1), dict(state, extra=diagnostic)):

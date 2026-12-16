@@ -384,7 +384,7 @@ def check_dictionaries(report, data_dir, clean_path):
     report.add("nsf_grant_rows_unique_after_joins", "error", duplicated)
 
 
-def check_geography(report, run_dir, data_dir, as_of):
+def check_geography(report, run_dir, data_dir, as_of, *, sublevels=("county", "district", "city")):
     expected_week = reporting_week(as_of).isoformat()
     states = {row["state"] for row in rows(data_dir / "states.csv")}
     counties = {row["FIPS"].zfill(5) for row in rows(data_dir / "state_and_county_fips_master.csv")}
@@ -393,8 +393,8 @@ def check_geography(report, run_dir, data_dir, as_of):
 
     for agency, suffix in AGENCIES.items():
         levels, structure = {}, []
-        for level, keys in LEVEL_KEYS.items():
-            values, problems = load_level(run_dir / f"terminations_{level}{suffix}.csv", keys)
+        for level in ("state", *sublevels):
+            values, problems = load_level(run_dir / f"terminations_{level}{suffix}.csv", LEVEL_KEYS[level])
             levels[level] = values
             structure += problems
         report.add(f"{agency}_output_structure", "error", structure)
@@ -409,7 +409,7 @@ def check_geography(report, run_dir, data_dir, as_of):
 
         totals = {level: week_totals(values) for level, values in levels.items()}
         mismatches = []
-        for level in ("county", "district", "city"):
+        for level in sublevels:
             for week in sorted(weeks):
                 for name in GEO_MEASURES:
                     left, right = totals[level][week][name], totals["state"][week][name]

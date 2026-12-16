@@ -496,12 +496,15 @@ class DailyTests(unittest.TestCase):
         trusted, pins, python, pip, r, tools, maps, website, generate, check, upload = build['steps']
         main, download, recheck, store = publish['steps']
         reviewer, send = review['steps']
-        self.assertEqual(reviewer, main)
+        self.assertEqual(reviewer['uses'], main['uses'])
+        self.assertEqual(reviewer['with'], {'persist-credentials': False, 'sparse-checkout': 'scripts'})
         for step in (trusted, main, maps, website):
             self.assertEqual(step['uses'].split('@')[0], 'actions/checkout')
             self.assertFalse(step['with']['persist-credentials'])
         self.assertEqual(trusted['with'], {'path': 'trusted', 'persist-credentials': False})
-        self.assertEqual(main['with'], {'persist-credentials': False, 'sparse-checkout': 'scripts'})
+        self.assertFalse(main['with']['sparse-checkout-cone-mode'])
+        self.assertCountEqual(main['with']['sparse-checkout'].splitlines(), [
+            '/scripts/', '/external-inputs.lock.csv', '/data/states.csv', '/data/state_and_county_fips_master.csv'])
         self.assertEqual(maps['with'], {'path': 'analysis', 'ref': '${{ inputs.maps_sha }}', 'persist-credentials': False})
         self.assertEqual(website['with'], {'repository': 'clvcooke/scimap', 'path': 'website',
                                           'ref': '${{ inputs.website_sha }}', 'persist-credentials': False})
