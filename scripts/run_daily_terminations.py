@@ -21,6 +21,7 @@ import uuid
 
 import alerts
 from select_published_termination_release import RECORDS_BUCKET, upload_record_key
+import termination_grant_diff as grant_diff
 import termination_notifications as notifications
 import termination_reviews as reviews
 
@@ -67,7 +68,7 @@ def child_environment(publish=False):
     """Pass R2 credentials only to publication and selection children."""
     env = dict(os.environ)
     for name in list(env):
-        if name in (alerts.WEBHOOK_ENV, reviews.TOKEN_ENV) or name.startswith(('RCLONE_', 'AWS_')):
+        if name in (alerts.WEBHOOK_ENV, reviews.TOKEN_ENV, reviews.REVIEWERS_ENV) or name.startswith(('RCLONE_', 'AWS_')):
             del env[name]
         elif not publish and name in PUBLICATION_NAMES:
             del env[name]
@@ -103,7 +104,7 @@ def stop_publish_pool(pool_dir):
     try:
         subprocess.run(
             [sys.executable, '-S', str(PUBLISHER_AWS / 'r2_s3api.py'), '--shutdown', str(pool_dir)],
-            timeout=150,
+            env=child_environment(), timeout=150,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -246,6 +247,9 @@ def run(args, executor=execute):
             raise RuntimeError('Scientific run did not pass enforced validation')
         step('build', [args.release_python, scimap / 'scripts/build_termination_release.py', '--analysis-dir', analysis,
              '--release-id', release_id, '--output', release])
+        daily_publish = args.publish and not args.historical
+        if daily_publish or args.compare_live:
+            grant_diff.prepare(analysis, release, scientific.get('outputs', {}))
         manifest_bytes = (release / 'manifest.json').read_bytes()
         if args.publish:
             upload_record = work / 'upload-record.json'
@@ -267,7 +271,7 @@ def run(args, executor=execute):
             if not args.historical:
                 step('latest', [args.release_python, scimap / 'scripts/select_termination_release.py', '--upload-record', upload_record,
                      '--pointer', 'latest-validated', '--apply', '--record', work / 'selection-record.json'], publish=True)
-        if args.publish and not args.historical:
+        if daily_publish:
             stage = 'review-request'
             review_stage = {'stage': stage, 'status': 'running'}
             report['stages'].append(review_stage)
@@ -281,9 +285,7 @@ def run(args, executor=execute):
                     report['review_request'] = 'sent'
                     note('Slack review request accepted')
                 else:
-                    review_stage['status'] = 'skipped'
-                    report['review_request'] = 'skipped_unconfigured'
-                    note(f'Skipping Slack review request: set {reviews.OPERATIONS_URL_ENV} and {reviews.TOKEN_ENV}')
+                    raise reviews.ReviewRequestError('Missing production review origin or token')
             except reviews.ReviewRequestError as error:
                 report['review_request'] = 'failed'
                 report['review_request_error'] = str(error)
@@ -316,6 +318,8 @@ def parse_args(argv=None):
     p.add_argument('--source-snapshot', help='Saved inputs; skip live capture')
     p.add_argument('--release-id')
     p.add_argument('--release-python', default=sys.executable)
+    p.add_argument('--compare-live', action='store_true',
+                   help='Compare against the public selection (automatic for non-historical publishes)')
     p.add_argument('--publish', action='store_true')
     p.add_argument('--historical', action='store_true', help='Never advance latest-validated')
     p.add_argument('--notify', action='store_true')
