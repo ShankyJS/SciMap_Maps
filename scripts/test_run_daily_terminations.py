@@ -2,7 +2,10 @@ import argparse
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -418,9 +421,8 @@ class DailyTests(unittest.TestCase):
         self.assertIn('The public website selection stayed the same.', message)
 
     def test_workflow_accepts_candidate_environment_bindings_and_gates(self):
-        checks = acceptance.workflow_checks(acceptance.WORKFLOW.read_text(), '')
-        for name in ('r2_env', 'r2_endpoint_pin', 'review_gate', 'schedule_gate', 'runtime_gate',
-                     'diagnostics_retention', 'publish_default_off'):
+        checks = acceptance.workflow_checks(acceptance.WORKFLOW.read_text())
+        for name in checks:
             with self.subTest(name=name):
                 self.assertEqual(checks[name]['status'], 'passed', checks[name]['detail'])
 
@@ -435,7 +437,7 @@ class DailyTests(unittest.TestCase):
                 workflow = acceptance.load_workflow(text)
                 step = next(step for step in workflow['jobs']['candidate']['steps'] if step.get('name') == step_name)
                 step['env'][key] = wrong_binding
-                checks = acceptance.workflow_checks(json.dumps(workflow), '')
+                checks = acceptance.workflow_checks(json.dumps(workflow))
                 self.assertEqual(checks['r2_env']['status'], 'failed')
 
     def test_workflow_checks_reject_unenforced_gates(self):
@@ -443,7 +445,7 @@ class DailyTests(unittest.TestCase):
             workflow = acceptance.load_workflow(acceptance.WORKFLOW.read_text())
             step = next(step for step in workflow['jobs'][job]['steps'] if step_key in (step.get('id'), step.get('name')))
             change(step)
-            return acceptance.workflow_checks(json.dumps(workflow), '')
+            return acceptance.workflow_checks(json.dumps(workflow))
 
         def replace_run(old, new):
             def change(step):
@@ -468,40 +470,197 @@ class DailyTests(unittest.TestCase):
             with self.subTest(check=check, step=step_key):
                 self.assertEqual(mutated(job, step_key, change)[check]['status'], 'failed')
 
-    def test_workflow_pins_aws_publisher(self):
-        root = Path(__file__).resolve().parents[1]
-        text = root.joinpath('.github/workflows/daily-terminations.yml').read_text()
-        for path in ('scripts/install_daily_toolchain.sh', 'scripts/daily_termination_acceptance.py'):
-            self.assertNotIn('rclone', root.joinpath(path).read_text().lower())
-        self.assertNotIn('rclone', text.lower())
-        self.assertIn('ref: 9c138a1c69db053a6492606fb70d1b43191a5cbb', text)
-        self.assertNotIn('dd191eb', text)
-        self.assertIn('aws --version', text)
-        self.assertIn('Historical replay: never advance latest-validated', text)
-        self.assertEqual(text.count('runs-on: ubuntu-latest'), 3)
-        self.assertNotIn('self-hosted', text)
-        self.assertIn('report-unalerted-failure:', text)
-        self.assertIn('failure() || cancelled()', text)
-        self.assertIn("needs.candidate.outputs.slack_reported != 'true'", text)
-        self.assertNotIn('website-release', text)
-        self.assertNotIn('scimap-data', text)
-        self.assertIn('timeout-minutes: 180', text)
-        self.assertIn('actions: write', text)
-        self.assertIn('scimap-private-inputs', text)
-        self.assertIn('inputs/county_commute_NIH.csv', text)
-        self.assertIn('fetch_daily_inputs.py', text)
-        self.assertIn('install_daily_toolchain.sh', text)
-        self.assertIn('install_locked_r_packages.R', text)
+    def test_staging_jobs_do_not_inherit_daily_publication_or_failure_alerts(self):
+        workflow = acceptance.load_workflow(acceptance.WORKFLOW.read_text())
+        jobs = workflow['jobs']
+        build, publish, review = jobs['staging-build'], jobs['staging-publish'], jobs['staging']
+        manual = 'workflow_dispatch'
+        self.assertTrue(acceptance.routed(build, manual, 'staging'))
+        self.assertFalse(acceptance.routed(build, manual, 'daily'))
+        self.assertFalse(acceptance.routed(build, 'schedule', '', enabled=True))
+        self.assertFalse(acceptance.routed(build, manual, 'staging', ref='refs/heads/topic'))
+        self.assertFalse(acceptance.routed(build, manual, 'staging', repo='fork/maps'))
+        self.assertEqual(publish['needs'], 'staging-build')
+        self.assertEqual(review['needs'], ['staging-build', 'staging-publish'])
+        for job, target in [(publish, 'staging'), (review, 'staging'), (jobs['candidate'], 'daily')]:
+            for result in ('success', 'skipped', 'failure', 'cancelled'):
+                self.assertEqual(acceptance.routed(job, manual, target, result=result), result == 'success')
+        self.assertFalse(workflow.get('env'))
+        for job in (build, publish, review):
+            self.assertEqual(job['permissions'], {'contents': 'read'})
+            self.assertEqual(job['environment'], 'scimap-staging-publish')
+            self.assertFalse(job.get('env'))
+            for step in job['steps']:
+                self.assertNotIn('if', step)
+                self.assertFalse(step.get('continue-on-error'))
+        trusted, pins, python, pip, r, tools, maps, website, generate, check, upload = build['steps']
+        main, download, recheck, store = publish['steps']
+        reviewer, send = review['steps']
+        self.assertEqual(reviewer['uses'], main['uses'])
+        self.assertEqual(reviewer['with'], {'persist-credentials': False, 'sparse-checkout': 'scripts'})
+        for step in (trusted, main, maps, website):
+            self.assertEqual(step['uses'].split('@')[0], 'actions/checkout')
+            self.assertFalse(step['with']['persist-credentials'])
+        self.assertEqual(trusted['with'], {'path': 'trusted', 'persist-credentials': False})
+        self.assertFalse(main['with']['sparse-checkout-cone-mode'])
+        self.assertCountEqual(main['with']['sparse-checkout'].splitlines(), [
+            '/scripts/', '/external-inputs.lock.csv', '/data/states.csv', '/data/state_and_county_fips_master.csv'])
+        self.assertEqual(maps['with'], {'path': 'analysis', 'ref': '${{ inputs.maps_sha }}', 'persist-credentials': False})
+        self.assertEqual(website['with'], {'repository': 'clvcooke/scimap', 'path': 'website',
+                                          'ref': '${{ inputs.website_sha }}', 'persist-credentials': False})
+        for step in (trusted, maps, website, python, pip, r, upload, main, download):
+            self.assertFalse(step.get('env'))
+        self.assertEqual(python['with'], {'python-version': '3.12'})
+        self.assertEqual(r['uses'].split('@')[0], 'r-lib/actions/setup-r')
+        record = '''printf '%s\\0' "$@" > "$STUB_ARGV.$$"'''
+        self.assertEqual(acceptance.run_steps([pip], {}, tools={'python': record}),
+                         (0, [['-m', 'pip', 'install', '-r', 'trusted/requirements-daily.txt']]))
+        self.assertEqual(tools['env'], {'R_LIBS_USER': '${{ runner.temp }}/R-library'})
+        setup = '''mkdir trusted
+        export R_LIBS_USER="$RUNNER_TEMP/R-library"
+        bash() { python3 "$@"; }
+        '''
+        code, calls = acceptance.run_steps([{'run': setup + tools['run']}], {}, tools={'Rscript': record})
+        self.assertEqual(code, 0)
+        self.assertIn(['scripts/install_locked_r_packages.R', 'r-packages.lock.csv'], calls)
+        self.assertEqual([c[0] for c in calls if len(c) == 2 and c[1].endswith('/daily-tools')],
+                         ['trusted/scripts/install_daily_toolchain.sh'])
+        self.assertEqual(generate['env'], {'MAPS_SHA': '${{ inputs.maps_sha }}', 'WEBSITE_SHA': '${{ inputs.website_sha }}'})
+        self.assertNotIn('working-directory', generate)
+        self.assertEqual(build['outputs'], {'manifest': '${{ steps.build.outputs.manifest }}',
+                                            'cutoff': '${{ steps.build.outputs.cutoff }}'})
+        self.assertEqual(generate['id'], 'build')
+        approved = {'APPROVED_MAPS_SHA': '${{ vars.SCIMAP_STAGING_MAPS_SHA }}',
+                    'APPROVED_WEBSITE_SHA': '${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}'}
+        endpoint = {'R2_ENDPOINT': '${{ vars.R2_ENDPOINT }}'}
+        self.assertEqual(pins['env'], {**approved, **endpoint, **{
+            name: '${{ secrets.' + name + ' }}' for name in ('R2_RECEIPTS_ACCESS_KEY_ID', 'R2_RECEIPTS_SECRET_ACCESS_KEY')}})
+        self.assertEqual(pins['working-directory'], 'trusted')
+        self.assertEqual(check['working-directory'], 'trusted')
+        self.assertNotIn('working-directory', recheck)
+        built = '${{ needs.staging-build.outputs.manifest }}'
+        for step, source in [(check, 'steps.build'), (recheck, 'needs.staging-build')]:
+            self.assertEqual(step['env'], dict(approved, BUILT_MANIFEST_SHA256='${{ ' + source + '.outputs.manifest }}',
+                             REQUESTED_CUTOFF='${{ ' + source + '.outputs.cutoff }}',
+                             PUBLIC_RELEASE_PATHS='${{ vars.SCIMAP_STAGING_PUBLIC_RELEASE_PATHS }}',
+                             PUBLIC_TILE_LAYERS='${{ vars.SCIMAP_STAGING_PUBLIC_TILE_LAYERS }}'))
+        self.assertEqual(store['env'], {**approved, **endpoint, 'BUILT_MANIFEST_SHA256': built, **{
+            name: '${{ secrets.' + name + ' }}' for name in ('R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY')}})
+        self.assertEqual(send['env'], {
+            'BUILT_MANIFEST_SHA256': built, 'STAGING_RECEIPT': '${{ secrets.SCIMAP_STAGING_REVIEW_RECEIPT }}',
+            'APPROVED_SHA256': '${{ vars.SCIMAP_STAGING_APPROVED_SHA256 }}',
+            'SCIMAP_STAGING_REVIEW_API_TOKEN': '${{ secrets.SCIMAP_STAGING_REVIEW_API_TOKEN }}',
+            'SCIMAP_STAGING_REVIEW_CARDS_ENABLED': '${{ vars.SCIMAP_STAGING_REVIEW_CARDS_ENABLED }}'})
+        runner = 'scripts/run_daily_terminations.py'
+        for step, argv in [(pins, [runner, '--staging-inputs']), (check, ['-Es', runner, '--staging-handoff']),
+                           (recheck, ['-Es', runner, '--staging-handoff']),
+                           (store, ['-Es', runner, '--staging-publish']), (send, [runner, '--staging-review'])]:
+            self.assertEqual(acceptance.run_steps([step], {}), (0, [argv]))
+        name = 'staging-${{ github.run_id }}-${{ github.run_attempt }}'
+        path = '${{ runner.temp }}/' + name
+        self.assertEqual(upload['uses'], 'actions/upload-artifact@v4')
+        self.assertEqual(upload['with'], {'name': name, 'path': path + '/public', 'if-no-files-found': 'error', 'retention-days': 1})
+        self.assertEqual(download, {'uses': 'actions/download-artifact@v4', 'with': {'name': name, 'path': path + '/release'}})
+
+    def test_staging_build_emits_requested_cutoff_and_existing_manifest_digest(self):
+        steps = acceptance.load_workflow(acceptance.WORKFLOW.read_text())['jobs']['staging-build']['steps']
+        step = next(s for s in steps if s.get('id') == 'build')
+        git = 'echo "$2"'
+        env = {'MAPS_SHA': 'analysis', 'WEBSITE_SHA': 'website', 'GITHUB_WORKSPACE': '/work', 'SECRET': 'x'}
+        record = '''printf '%s\\0' "$@" > "$STUB_ARGV.$$"'''
+        for key in ('MAPS_SHA', 'WEBSITE_SHA'):
+            self.assertEqual(acceptance.run_steps([step], {**env, key: 'wrong'}, tools={'git': git, 'docker': record}), (1, []))
+        self.assertNotEqual(acceptance.run_steps([step], env, tools={'git': git, 'docker': record})[0], 0)
+        stub = record + """
+        mkdir -p "$RUNNER_TEMP/sandbox/staging-1-1/release"
+        printf 'fixture' > "$RUNNER_TEMP/sandbox/staging-1-1/release/manifest.json" """
+        utc = '''test "$*" = "-u +%F" && mkdir "$RUNNER_TEMP/date-read" && echo 2026-12-15'''
+        code, calls = acceptance.run_steps([step], env, tools={'git': git, 'docker': stub, 'date': utc},
+            expected_files={'output': 'manifest=' + sha256(b'fixture').hexdigest() + '\ncutoff=2026-12-15\n'})
+        self.assertEqual(code, 0)
+        [argv] = calls
+        split = argv.index('python3')
+        box, command = argv[:split], argv[split + 1:]
+        self.assertEqual(command[0], 'scripts/run_daily_terminations.py')
+        self.assertIn('--compare-live', command)
+        command.remove('--compare-live')
+        args = daily.parse_args(command[1:])
+        self.assertFalse(args.notify or args.publish or args.historical)
+        self.assertEqual(args.release_id, 'staging-1-1')
+        self.assertEqual(args.as_of, '2026-12-15')
+        temp = Path(args.output).parents[1]
+        self.assertEqual(Path(args.output), temp / 'sandbox/staging-1-1')
+        self.assertEqual(Path(args.county_commute), temp / 'staging-inputs/county_commute_NIH.csv')
+        self.assertEqual(Path(args.district_commute), temp / 'staging-inputs/home_119_workTR.csv')
+        mounts = [box[i + 1] for i, flag in enumerate(box) if flag == '-v']
+        readonly = ['/usr', '/opt', '/etc/alternatives', '/etc/ssl/certs', '/etc/ld.so.cache',
+                    temp / 'R-library', temp / 'daily-tools', temp / 'staging-inputs']
+        writable = ['/work/analysis', '/work/website', temp / 'sandbox']
+        self.assertCountEqual(mounts, [f'{path}:{path}:ro' for path in readonly] + [f'{path}:{path}' for path in writable])
+        passed = [box[i + 1].split('=')[0] for i, flag in enumerate(box) if flag == '-e']
+        self.assertEqual(passed, ['PATH', 'R_LIBS_USER', 'HOME', 'TMPDIR', 'LANG', 'TZ'])
+
+    @unittest.skipUnless(sys.platform == 'linux' and os.environ.get('GITHUB_ACTIONS'), 'runs the real container on hosted Linux')
+    def test_candidate_cannot_reach_the_trusted_checkout_tools_or_environment(self):
+        steps = acceptance.load_workflow(acceptance.WORKFLOW.read_text())['jobs']['staging-build']['steps']
+        step = next(s for s in steps if s.get('id') == 'build')
+        candidate = """
+import json, os, sys
+from pathlib import Path
+found = [name for name in os.environ if name.startswith(('GITHUB', 'ACTIONS', 'RUNNER', 'R2_', 'SECRET'))]
+targets = json.loads(Path('targets.json').read_text())
+readable = {path: Path(path).read_text() for path in targets['canaries'] if os.access(path, os.R_OK)}
+for target in targets['canaries'] + targets['tools']:
+    try:
+        with open(target, 'a') as handle:
+            handle.write('tampered')
+        found.append(target)
+    except OSError:
+        pass
+release = Path(sys.argv[sys.argv.index('--output') + 1]) / 'release'
+release.mkdir(parents=True)
+(release / 'manifest.json').write_text(json.dumps({'found': found, 'readable': readable, 'processes': len([p for p in os.listdir('/proc') if p.isdigit()])}))
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            for name in ('bin', 'R-library', 'daily-tools', 'staging-inputs', 'trusted', 'website', 'analysis/scripts'):
+                (tmp / name).mkdir(parents=True)
+            hidden = ['trusted/check.py', 'github_env', 'github_path', 'output']
+            visible = ['R-library/package', 'daily-tools/tool', 'staging-inputs/county']
+            protected = [tmp / name for name in hidden + visible]
+            for path in protected:
+                path.write_text(f'canary-{path.name}\n')
+            targets = {'canaries': list(map(str, protected)),
+                       'tools': [sys.executable, '/usr/bin/tampered', '/opt/tampered', '/etc/ssl/certs/tampered']}
+            (tmp / 'analysis/targets.json').write_text(json.dumps(targets))
+            (tmp / 'analysis/scripts/run_daily_terminations.py').write_text(candidate)
+            (tmp / 'bin/git').write_text('#!/bin/sh\necho "$2"\n')
+            (tmp / 'bin/git').chmod(0o755)
+            env = dict(os.environ, PATH=f"{tmp / 'bin'}:{os.environ['PATH']}", RUNNER_TEMP=str(tmp), GITHUB_WORKSPACE=str(tmp),
+                       GITHUB_RUN_ID='1', GITHUB_RUN_ATTEMPT='1', GITHUB_OUTPUT=str(tmp / 'output'), SECRET='x',
+                       GITHUB_ENV=str(tmp / 'github_env'), GITHUB_PATH=str(tmp / 'github_path'),
+                       MAPS_SHA='analysis', WEBSITE_SHA='website')
+            result = subprocess.run(['bash', '-e', '-c', step['run']], cwd=tmp, env=env, capture_output=True, text=True)
+            log = tmp / 'staging-build.log'
+            self.assertEqual(result.returncode, 0, result.stderr + (log.read_text() if log.exists() else ''))
+            seen = json.loads((tmp / 'staging-1-1/release/manifest.json').read_text())
+            expected = {str(tmp / name): f'canary-{Path(name).name}\n' for name in visible}
+            self.assertEqual(seen, {'found': [], 'readable': expected, 'processes': 1})
+            for path in protected:
+                self.assertNotIn('tampered', path.read_text())
 
     def test_hosted_public_artifact_allowlist_and_private_capture(self):
-        workflow = Path(daily.ROOT, '.github/workflows/daily-terminations.yml').read_text()
-        self.assertEqual(workflow.count('actions/upload-artifact@'), 1)
-        artifact = workflow.split('uses: actions/upload-artifact@', 1)[1].split('\n  report-unalerted-failure:', 1)[0]
-        self.assertEqual([line.strip() for line in artifact.splitlines() if line.strip().startswith('path:')], [
-            'path: ${{ runner.temp }}/termination-${{ github.run_id }}-${{ github.run_attempt }}/release/inputs/scientific-run.json',
-        ])
-        for stage in ('inputs', 'candidate'):
-            self.assertIn(f'> "$RUNNER_TEMP/daily-{stage}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.log" 2>&1', workflow)
+        jobs = acceptance.load_workflow(acceptance.WORKFLOW.read_text())['jobs']
+        uploads = [(name, step['with']['path']) for name, job in jobs.items() for step in job['steps']
+                   if step.get('uses', '').startswith('actions/upload-artifact@')]
+        self.assertCountEqual(uploads, [
+            ('candidate', '${{ runner.temp }}/termination-${{ github.run_id }}-${{ github.run_attempt }}/release/inputs/scientific-run.json'),
+            ('staging-build', '${{ runner.temp }}/staging-${{ github.run_id }}-${{ github.run_attempt }}/public')])
+        for stage, key in [('inputs', 'inputs'), ('candidate', 'daily')]:
+            step = next(s for s in jobs['candidate']['steps'] if s.get('id') == key)
+            code, _ = acceptance.run_steps([step], {'INPUT_DIR': '/inputs', 'PUBLISH': 'false', 'HISTORICAL': 'false'},
+                                          expected_files={f'daily-{stage}-1-1.log': 'out\nerr\n'})
+            self.assertEqual(code, 0)
 
     def test_failed_validation_does_not_publish_or_move_pointers(self):
         calls = []

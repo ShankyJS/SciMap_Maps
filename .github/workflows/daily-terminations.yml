@@ -3,6 +3,17 @@ name: Daily termination candidate
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: Daily run or isolated staging build and review
+        type: choice
+        options: [daily, staging]
+        default: daily
+      maps_sha:
+        description: Staging only — approved published Maps commit
+        type: string
+      website_sha:
+        description: Staging only — approved published website commit
+        type: string
       as_of:
         description: 'ISO cutoff (blank = current UTC date)'
         type: string
@@ -23,12 +34,175 @@ permissions:
   actions: write
 
 concurrency:
-  group: termination-release-publication
+  group: ${{ inputs.target == 'staging' && 'termination-staging-review' || 'termination-release-publication' }}
   cancel-in-progress: false
 
 jobs:
+  staging-build:
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'staging' && github.repository == 'scienceimpacts/SciMap_Maps' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    environment: scimap-staging-publish
+    outputs:
+      manifest: ${{ steps.build.outputs.manifest }}
+      cutoff: ${{ steps.build.outputs.cutoff }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: trusted
+          persist-credentials: false
+      - name: Check protected pins and fetch the locked commuter inputs
+        working-directory: trusted
+        env:
+          APPROVED_MAPS_SHA: ${{ vars.SCIMAP_STAGING_MAPS_SHA }}
+          APPROVED_WEBSITE_SHA: ${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_RECEIPTS_ACCESS_KEY_ID: ${{ secrets.R2_RECEIPTS_ACCESS_KEY_ID }}
+          R2_RECEIPTS_SECRET_ACCESS_KEY: ${{ secrets.R2_RECEIPTS_SECRET_ACCESS_KEY }}
+        run: python3 scripts/run_daily_terminations.py --staging-inputs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r trusted/requirements-daily.txt
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.6.1'
+          use-public-rspm: true
+      - name: Install trusted main's pinned daily tools without shared caches
+        env:
+          R_LIBS_USER: ${{ runner.temp }}/R-library
+        run: |
+          mkdir -p "$R_LIBS_USER"
+          (cd trusted && Rscript scripts/install_locked_r_packages.R r-packages.lock.csv)
+          bash trusted/scripts/install_daily_toolchain.sh "$RUNNER_TEMP/daily-tools"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: analysis
+          ref: ${{ inputs.maps_sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: clvcooke/scimap
+          path: website
+          ref: ${{ inputs.website_sha }}
+          persist-credentials: false
+      # Only this container runs candidate code. The runner's tools are read-only inside it, and
+      # it cannot see the trusted checkout, the runner's command files, its environment or processes.
+      - name: Build a fresh local release in a container without credentials
+        id: build
+        env:
+          MAPS_SHA: ${{ inputs.maps_sha }}
+          WEBSITE_SHA: ${{ inputs.website_sha }}
+        run: |
+          test "$(git -C analysis rev-parse HEAD)" = "$MAPS_SHA"
+          test "$(git -C website rev-parse HEAD)" = "$WEBSITE_SHA"
+          release="staging-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          cutoff=$(date -u +%F)
+          box="$RUNNER_TEMP/sandbox"
+          mkdir -p "$box/tmp"
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            -v /usr:/usr:ro -v /opt:/opt:ro -v /etc/alternatives:/etc/alternatives:ro \
+            -v /etc/ssl/certs:/etc/ssl/certs:ro -v /etc/ld.so.cache:/etc/ld.so.cache:ro \
+            -v "$RUNNER_TEMP/R-library:$RUNNER_TEMP/R-library:ro" \
+            -v "$RUNNER_TEMP/daily-tools:$RUNNER_TEMP/daily-tools:ro" \
+            -v "$RUNNER_TEMP/staging-inputs:$RUNNER_TEMP/staging-inputs:ro" \
+            -v "$GITHUB_WORKSPACE/analysis:$GITHUB_WORKSPACE/analysis" \
+            -v "$GITHUB_WORKSPACE/website:$GITHUB_WORKSPACE/website" -v "$box:$box" \
+            -e PATH="$RUNNER_TEMP/daily-tools/bin:$PATH" -e R_LIBS_USER="$RUNNER_TEMP/R-library" \
+            -e HOME="$box/tmp" -e TMPDIR="$box/tmp" -e LANG=C.UTF-8 -e TZ=UTC \
+            -w "$GITHUB_WORKSPACE/analysis" ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 \
+            python3 scripts/run_daily_terminations.py --scimap ../website --as-of "$cutoff" \
+            --release-id "$release" \
+            --county-commute "$RUNNER_TEMP/staging-inputs/county_commute_NIH.csv" \
+            --district-commute "$RUNNER_TEMP/staging-inputs/home_119_workTR.csv" \
+            --source-baseline data --reference-output output --output "$box/$release" --compare-live \
+            > "$RUNNER_TEMP/staging-build.log" 2>&1
+          mv "$box/$release" "$RUNNER_TEMP/$release"
+          digest=$(sha256sum "$RUNNER_TEMP/$release/release/manifest.json")
+          echo "manifest=${digest%% *}" >> "$GITHUB_OUTPUT"
+          echo "cutoff=$cutoff" >> "$GITHUB_OUTPUT"
+      - name: Validate public release inventory against trusted main
+        working-directory: trusted
+        env:
+          APPROVED_MAPS_SHA: ${{ vars.SCIMAP_STAGING_MAPS_SHA }}
+          APPROVED_WEBSITE_SHA: ${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}
+          PUBLIC_RELEASE_PATHS: ${{ vars.SCIMAP_STAGING_PUBLIC_RELEASE_PATHS }}
+          BUILT_MANIFEST_SHA256: ${{ steps.build.outputs.manifest }}
+          REQUESTED_CUTOFF: ${{ steps.build.outputs.cutoff }}
+          PUBLIC_TILE_LAYERS: ${{ vars.SCIMAP_STAGING_PUBLIC_TILE_LAYERS }}
+        run: python3 -Es scripts/run_daily_terminations.py --staging-handoff
+      - uses: actions/upload-artifact@v4
+        with:
+          name: staging-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/staging-${{ github.run_id }}-${{ github.run_attempt }}/public
+          if-no-files-found: error
+          retention-days: 1
+
+  staging-publish:
+    needs: staging-build
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: scimap-staging-publish
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/
+            /external-inputs.lock.csv
+            /data/states.csv
+            /data/state_and_county_fips_master.csv
+      - uses: actions/download-artifact@v4
+        with:
+          name: staging-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/staging-${{ github.run_id }}-${{ github.run_attempt }}/release
+      - name: Revalidate same-run release before staging upload
+        env:
+          APPROVED_MAPS_SHA: ${{ vars.SCIMAP_STAGING_MAPS_SHA }}
+          APPROVED_WEBSITE_SHA: ${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}
+          PUBLIC_RELEASE_PATHS: ${{ vars.SCIMAP_STAGING_PUBLIC_RELEASE_PATHS }}
+          BUILT_MANIFEST_SHA256: ${{ needs.staging-build.outputs.manifest }}
+          REQUESTED_CUTOFF: ${{ needs.staging-build.outputs.cutoff }}
+          PUBLIC_TILE_LAYERS: ${{ vars.SCIMAP_STAGING_PUBLIC_TILE_LAYERS }}
+        run: python3 -Es scripts/run_daily_terminations.py --staging-handoff
+      - name: Upload the checked release to the staging bucket only
+        env:
+          APPROVED_MAPS_SHA: ${{ vars.SCIMAP_STAGING_MAPS_SHA }}
+          APPROVED_WEBSITE_SHA: ${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}
+          BUILT_MANIFEST_SHA256: ${{ needs.staging-build.outputs.manifest }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: python3 -Es scripts/run_daily_terminations.py --staging-publish
+
+  staging:
+    needs: [staging-build, staging-publish]
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: scimap-staging-publish
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Verify exact public candidate and request staging review
+        env:
+          BUILT_MANIFEST_SHA256: ${{ needs.staging-build.outputs.manifest }}
+          STAGING_RECEIPT: ${{ secrets.SCIMAP_STAGING_REVIEW_RECEIPT }}
+          APPROVED_SHA256: ${{ vars.SCIMAP_STAGING_APPROVED_SHA256 }}
+          SCIMAP_STAGING_REVIEW_API_TOKEN: ${{ secrets.SCIMAP_STAGING_REVIEW_API_TOKEN }}
+          SCIMAP_STAGING_REVIEW_CARDS_ENABLED: ${{ vars.SCIMAP_STAGING_REVIEW_CARDS_ENABLED }}
+        run: python3 scripts/run_daily_terminations.py --staging-review
+
   preflight:
-    if: github.event_name == 'workflow_dispatch' || vars.SCIMAP_DAILY_ENABLED == 'true'
+    if: (github.event_name == 'workflow_dispatch' && inputs.target == 'daily' && !inputs.maps_sha && !inputs.website_sha) || (github.event_name == 'schedule' && vars.SCIMAP_DAILY_ENABLED == 'true')
     runs-on: ubuntu-latest
     steps:
       - name: Require operations acceptance before a hosted run
@@ -199,7 +373,7 @@ jobs:
 
   report-unalerted-failure:
     needs: [preflight, candidate]
-    if: "(failure() || cancelled()) && needs.candidate.outputs.slack_reported != 'true'"
+    if: "(github.event_name == 'schedule' || (inputs.target == 'daily' && !inputs.maps_sha && !inputs.website_sha)) && (failure() || cancelled()) && needs.candidate.outputs.slack_reported != 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: scimap-candidates

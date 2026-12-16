@@ -3,7 +3,11 @@
 The workflow is `.github/workflows/daily-terminations.yml`. It runs on a
 GitHub-hosted `ubuntu-latest` runner. No self-hosted runner is registered or
 required. Complete the [GitHub configuration cutover](#who-sets-the-github-configuration)
-before merging the workflow changes. The schedule stays off until
+before merging the workflow changes. These instructions cover the default
+`daily` target. For `target=staging`, follow the [staging candidate runbook](staging-candidate.md)
+instead: `publish=false` does not prevent a staging upload.
+
+The schedule stays off until
 `SCIMAP_DAILY_ENABLED=true`. A manual candidate run stays off until
 `SCIMAP_RUNTIME_READY=true`. Candidate publication stays off unless the run is scheduled
 or the manual `publish` input is true. This document does not enable either
@@ -128,7 +132,7 @@ those paths.
 ## Manual run
 
 1. Confirm the private bucket and object exist, the environment secrets above are set, and `SCIMAP_RUNTIME_READY=true`. Leave `SCIMAP_DAILY_ENABLED` unset.
-2. Actions → **Daily termination candidate** → **Run workflow** on the reviewed branch.
+2. Actions → **Daily termination candidate** → **Run workflow** on the reviewed branch. Keep `target=daily` and leave `maps_sha` and `website_sha` blank; either pin skips the daily jobs.
 3. `as_of` blank uses the current UTC date. Set `YYYY-MM-DD` to replay a cutoff.
 4. Leave `publish` false for the first hosted run. That run still downloads the private county file, so it reads R2. It does not upload a release or move a pointer. Use it to confirm the toolchain, the scientific job, and the 180-minute hosted-runner memory and disk limit. That fit was not measured in this change.
 5. Set `publish` true only when an immutable upload is intended. A missing or blank R2 secret fails at the fetch step before capture. The Slack alert directs the SciMap operations owner to the GitHub run. If fetch succeeded, the same credentials are present for publication.
@@ -156,6 +160,8 @@ The website selection is unchanged.
 If `retain-upload-record` fails, the release may already exist publicly. The
 daily run fails before moving `latest-validated`. Check private diagnostics and
 private `PutObject` access; don't try to overwrite the immutable release.
+
+For an isolated preview instead of a historical upload, see the [daily staging target](staging-candidate.md).
 
 To rehearse Slack approval and website selection for an uploaded release, follow the [isolated staging publication runbook](staging-termination-publish.md).
 
