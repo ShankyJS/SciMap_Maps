@@ -468,7 +468,7 @@ class StagingGateTests(unittest.TestCase):
                 if name in organizations:
                     row = 'University,College Park,MD,39,-77,2026-12-11,' + organizations[name]
                 else:
-                    location = {'state': 'MD', 'county': '24033', 'district': '2405'}[name.split('_')[1].split('.')[0]]
+                    location = {'state': 'MD', 'county': '01001', 'district': '0101'}[name.split('_')[1].split('.')[0]]
                     loss = '20.09' if name.endswith('_nsf.csv') else ('10.76' if location == 'MD' else '11.51')
                     row = f'{location},2026-12-11,{loss},0,0,{loss},0,0'
                 earlier = row.replace('2026-12-11', '2026-12-04')
@@ -550,10 +550,13 @@ class StagingGateTests(unittest.TestCase):
                     mutations.append((original.replace(b'University', b'Other University'), True))
                 else:
                     key = earlier.split(b',')[0]
-                    malformed, other = {b'MD': (b'XX', b'VA'), b'24033': (b'1001', b'01001'),
-                                        b'2405': (b'9999', b'2406')}[key]
+                    malformed, other = {
+                        b'MD': ([b'XX'], b'VA'),
+                        b'01001': ([b'1001', b'72.00', '72０01'.encode()], b'24033'),
+                        b'0101': ([b'9999', b'24.0', '24０5'.encode()], b'2406'),
+                    }[key]
+                    mutations.extend((original.replace(key + b',', bad + b','), True) for bad in malformed)
                     mutations.extend([
-                        (original.replace(key + b',', malformed + b','), True),
                         (original.replace(key + b',', other + b',', 1), True),
                         (original.replace(latest, key + b',2026-12-11,0,0,0,0,0,0\n' + latest), True),
                     ])
@@ -607,6 +610,8 @@ class StagingGateTests(unittest.TestCase):
             for area in ('states', 'counties', 'districts'):
                 for kind in ('funding', 'econ', 'job'):
                     cases.append(('tables', area, encode([{**table, f'total_{kind}_loss': 1000}])))
+                    missing = {**table, f'nih_{kind}_loss': 8, f'nsf_{kind}_loss': 0, f'total_{kind}_loss': None}
+                    cases.append(('tables', area, encode([missing])))
                 cases.append(('tables', area, encode([dict(table, extra=diagnostic)])))
                 cases.append(('tables', area, encode([dict(table, total_job_loss=False)])))
             for invalid in (dict(state, state_code='VA'), dict(state, idc_loss=1), dict(state, extra=diagnostic)):

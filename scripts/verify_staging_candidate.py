@@ -255,6 +255,8 @@ def check_download(source, name, week, totals):
     require(reader.fieldnames and len(reader.fieldnames) == len(columns) and set(reader.fieldnames) == columns)
     for row in reader:
         require(None not in row and None not in row.values() and matches(row['week'], DATE))
+        if level in ('county', 'district'):
+            require(matches(row[keys[0]], '[0-9]+'))
         require(reporting_week(date.fromisoformat(row['week'])).isoformat() == row['week'])
         latest = max(latest, row['week'])
         require(all(math.isfinite(float(row[key])) for key in numeric))
@@ -271,7 +273,9 @@ def check_download(source, name, week, totals):
 
 
 def check_loss(total, nih, nsf):
-    if total is not None:
+    if total is None:
+        require(nih is None or nsf is None)
+    else:
         require(abs(Decimal(str(total)) - Decimal(str(nih or 0)) - Decimal(str(nsf or 0))) <= CENT)
 
 
