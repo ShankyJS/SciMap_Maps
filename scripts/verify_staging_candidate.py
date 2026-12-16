@@ -355,6 +355,11 @@ def check_identity(spec, grant, component):
     require(key == (grant, component))
 
 
+def amount_value(value):
+    require(money(value))
+    return Decimal(value) if value is not None else None
+
+
 def check_snapshot(snapshot):
     require(isinstance(snapshot, dict) and snapshot.keys() == AGENCY.keys())
     index = {}
@@ -371,9 +376,7 @@ def check_snapshot(snapshot):
             require(isinstance(values, dict) and values.keys() == FIELDS[agency]
                     and all(nullable_text(value) for value in values.values()))
             for field in MONETARY[agency]:
-                require(money(values[field]))
-                if values[field] == '-0.00':
-                    values[field] = '0.00'
+                values[field] = amount_value(values[field])
         if agency == 'NSF':
             require(all('termination_date' in components for components in index[agency].values()))
     return index
@@ -397,7 +400,7 @@ def contribution(agency, components, scope, cutoff):
             events.pop('reinstatement_date', None)
         units = int('termination_date' in events and 'reinstatement_date' not in events)
         amounts = [item['total_loss'] for item in events.values()]
-    known = [Decimal(value) for value in amounts if value is not None]
+    known = [value for value in amounts if value is not None]
     return units, sum(known, Decimal(0)) if known or not amounts else None
 
 
@@ -435,14 +438,15 @@ def check_records(row, components, live):
                     and all(nullable_text(change[key]) for key in ('before', 'after', 'delta')))
             field = change['field']
             before, after, delta = change['before'], change['after'], change['delta']
+            monetary = field in MONETARY[agency]
+            if monetary:
+                before, after = amount_value(before), amount_value(after)
             require(field not in fields and after == values.get(field))
             require(row['category'] != 'insertion' or before is None)
             if live is not None:
                 require(before == live.get(component, {}).get(field))
-            monetary = field in MONETARY[agency]
-            require(not monetary or money(before))
             if monetary and before is not None and after is not None:
-                require(delta is not None and money(delta) and Decimal(delta) == Decimal(after) - Decimal(before))
+                require(amount_value(delta) == after - before)
             else:
                 require(delta is None)
             fields[field] = before
@@ -477,14 +481,14 @@ def impact_units(agency, components, scope, cutoff, impact):
         events = [components['termination_date']]
         if scope == 'current' and not impact[scope] and 'reinstatement_date' in components:
             events.append(components['reinstatement_date'])
-        known = [Decimal(v[field]) for v in events if v[field] is not None]
+        known = [v[field] for v in events if v[field] is not None]
         require(declared == (sum(known) if known else None))
     elif agency == 'NIH' and not impact[scope]:
         require(declared == 0)
     elif len(components) == 1 and impact[scope]:
         values = next(iter(components.values()))
         if field in values:
-            require(declared == (None if values[field] is None else Decimal(values[field])))
+            require(declared == values[field])
     return int(impact[scope])
 
 
@@ -546,10 +550,9 @@ def comparison(manifest, read, fetch):
                     amount = impact[scope + '_dollars']
                     units = impact_units(agency, records, scope, as_of, impact)
                     remaining[side][agency][scope] -= units
-                    for group in (agency, 'combined'):
-                        balance = balances[side][group][scope]
-                        if balance is not None:
-                            balances[side][group][scope] = None if amount is None else balance - Decimal(amount)
+                    if amount is not None:
+                        for group in (agency, 'combined'):
+                            balances[side][group][scope] -= Decimal(amount)
         require(category != 'modification' or previous != components)
     require(all(type(count) is int for count in diff['counts'].values()) and counts == diff['counts'])
     require(baseline is None or baseline == snapshot)
@@ -560,22 +563,13 @@ def comparison(manifest, read, fetch):
                 contributions = [contribution(agency, components, scope, as_of) for components in grants.values()]
                 count = sum(units for units, _ in contributions)
                 require(count == remaining[side][agency][scope])
-                amounts = [amount for _, amount in contributions]
-                sums[agency] = None if None in amounts else sum(amounts, Decimal(0))
-            sums['combined'] = None if None in sums.values() else sum(sums.values(), Decimal(0))
+                sums[agency] = sum(amount for _, amount in contributions if amount is not None)
+            sums['combined'] = sum(sums.values())
             for group, expected in sums.items():
-                residual = balances[side][group][scope]
-                if residual is not None and expected is not None:
-                    residual -= expected
-                    require(abs(residual) <= CENT)
-                    balances[side][group][scope] = residual
-                else:
-                    balances[side][group][scope] = None
+                balances[side][group][scope] -= expected
+                require(abs(balances[side][group][scope]) <= CENT)
         for group in TOTALS:
-            before = balances['before'][group][scope]
-            after = balances['after'][group][scope]
-            if before is not None and after is not None:
-                require(abs(after - before) <= CENT)
+            require(abs(balances['after'][group][scope] - balances['before'][group][scope]) <= CENT)
     return prior_report
 
 

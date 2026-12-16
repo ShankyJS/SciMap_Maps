@@ -47,6 +47,7 @@ jobs:
     environment: scimap-staging-publish
     outputs:
       manifest: ${{ steps.build.outputs.manifest }}
+      cutoff: ${{ steps.build.outputs.cutoff }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -98,6 +99,7 @@ jobs:
           test "$(git -C analysis rev-parse HEAD)" = "$MAPS_SHA"
           test "$(git -C website rev-parse HEAD)" = "$WEBSITE_SHA"
           release="staging-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          cutoff=$(date -u +%F)
           box="$RUNNER_TEMP/sandbox"
           mkdir -p "$box/tmp"
           docker run --rm --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
@@ -111,7 +113,7 @@ jobs:
             -e PATH="$RUNNER_TEMP/daily-tools/bin:$PATH" -e R_LIBS_USER="$RUNNER_TEMP/R-library" \
             -e HOME="$box/tmp" -e TMPDIR="$box/tmp" -e LANG=C.UTF-8 -e TZ=UTC \
             -w "$GITHUB_WORKSPACE/analysis" ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 \
-            python3 scripts/run_daily_terminations.py --scimap ../website --as-of "$(date -u +%F)" \
+            python3 scripts/run_daily_terminations.py --scimap ../website --as-of "$cutoff" \
             --release-id "$release" \
             --county-commute "$RUNNER_TEMP/staging-inputs/county_commute_NIH.csv" \
             --district-commute "$RUNNER_TEMP/staging-inputs/home_119_workTR.csv" \
@@ -120,6 +122,7 @@ jobs:
           mv "$box/$release" "$RUNNER_TEMP/$release"
           digest=$(sha256sum "$RUNNER_TEMP/$release/release/manifest.json")
           echo "manifest=${digest%% *}" >> "$GITHUB_OUTPUT"
+          echo "cutoff=$cutoff" >> "$GITHUB_OUTPUT"
       - name: Validate public release inventory against trusted main
         working-directory: trusted
         env:
@@ -127,6 +130,7 @@ jobs:
           APPROVED_WEBSITE_SHA: ${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}
           PUBLIC_RELEASE_PATHS: ${{ vars.SCIMAP_STAGING_PUBLIC_RELEASE_PATHS }}
           BUILT_MANIFEST_SHA256: ${{ steps.build.outputs.manifest }}
+          REQUESTED_CUTOFF: ${{ steps.build.outputs.cutoff }}
           PUBLIC_TILE_LAYERS: ${{ vars.SCIMAP_STAGING_PUBLIC_TILE_LAYERS }}
         run: python3 -Es scripts/run_daily_terminations.py --staging-handoff
       - uses: actions/upload-artifact@v4
@@ -158,6 +162,7 @@ jobs:
           APPROVED_WEBSITE_SHA: ${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}
           PUBLIC_RELEASE_PATHS: ${{ vars.SCIMAP_STAGING_PUBLIC_RELEASE_PATHS }}
           BUILT_MANIFEST_SHA256: ${{ needs.staging-build.outputs.manifest }}
+          REQUESTED_CUTOFF: ${{ needs.staging-build.outputs.cutoff }}
           PUBLIC_TILE_LAYERS: ${{ vars.SCIMAP_STAGING_PUBLIC_TILE_LAYERS }}
         run: python3 -Es scripts/run_daily_terminations.py --staging-handoff
       - name: Upload the checked release to the staging bucket only

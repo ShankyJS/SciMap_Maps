@@ -403,6 +403,7 @@ def staging_handoff(env, inputs):
     gate.require(all(members.values()) and len(allowed) == len(digests) and set(allowed) == set(digests))
     raw = gate.checked((root / 'manifest.json').read_bytes(), env['BUILT_MANIFEST_SHA256'])
     manifest = gate.parse(raw)
+    gate.require(manifest['as_of'] == env['REQUESTED_CUTOFF'])
     gate.check_code(manifest, revisions)
     report = gate.check_release(manifest, run, lambda name: (root / name).read_bytes())
     private = {sources.read_lock(sources.LOCK)[sources.COUNTY_NAME][1], report['report_sha256']}

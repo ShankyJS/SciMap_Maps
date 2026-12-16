@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from copy import deepcopy
+from decimal import Decimal
 from functools import cache
 from pathlib import Path
 from hashlib import md5, sha256
@@ -450,24 +451,29 @@ class StagingGateTests(unittest.TestCase):
             (root / report).write_bytes(encode(projection))
             manifest['artifacts']['inputs']['scientific_run']['sha256'] = digest(encode(projection))
             manifest['artifacts']['inputs']['analysis_files'] = artifact('inputs/analysis-files.json', encode(index))
-            tree = sha256()  # The website's digest_tree: path order, not string order.
             polygon = bytes.fromhex('1a2a 7802 0a06 737461746573 1211 12020000 1803 2209 09000012140000140f '
                                     '1a026964 22040a024d44 288020')
-            for tile, data in [('2/1/1', polygon), ('10/1/1', gzip.compress(polygon))]:
+            compressed = gzip.compress(polygon)
+
+            def tile_digest(first):
+                return digest(b'1/1/1.pbf\0' + sha256(first).digest() + b'10/1/1.pbf\0' + sha256(compressed).digest())
+
+            for tile, data in [('1/1/1', polygon), ('10/1/1', compressed)]:
                 path = root / f'tiles/states/{tile}.pbf'
                 path.parent.mkdir(parents=True)
                 path.write_bytes(data)
-            for path in sorted((root / 'tiles/states').rglob('*.pbf')):
-                tree.update(path.relative_to(root / 'tiles/states').as_posix().encode() + b'\0' + sha256(path.read_bytes()).digest())
             tiles = 'tiles/states/{z}/{x}/{y}.pbf'
-            manifest['artifacts']['tiles'] = {'states': {'path': tiles, 'file_count': 2, 'sha256': tree.hexdigest()}}
+            manifest['artifacts']['tiles'] = {'states': {'path': tiles, 'file_count': 2, 'sha256': tile_digest(polygon)}}
             raw = encode(manifest)
             (root / 'manifest.json').write_bytes(raw)
             tables = ['tables/grant_changes.json', 'tables/grant_review.json']
             env = dict(RUNNER_TEMP=work, GITHUB_RUN_ID='1', GITHUB_RUN_ATTEMPT='1',
                        APPROVED_MAPS_SHA=inputs['maps_sha'], APPROVED_WEBSITE_SHA=inputs['website_sha'],
-                       PUBLIC_TILE_LAYERS=json.dumps({'states': {'states': {'id': 'string'}}}),
+                       REQUESTED_CUTOFF='2026-12-15', PUBLIC_TILE_LAYERS=json.dumps({'states': {'states': {'id': 'string'}}}),
                        PUBLIC_RELEASE_PATHS=json.dumps([report, 'institutions.json', tiles, *tables, *extra]), BUILT_MANIFEST_SHA256=digest(raw))
+            with self.assertRaises(ValueError):
+                daily.staging_handoff({**env, 'REQUESTED_CUTOFF': '2026-12-16'}, inputs)
+            self.assertFalse((root.parent / 'public').exists())
             baseline_urls = [self.base('live') + name for name in ('manifest.json', report, 'tables/grant_review.json')]
             live = json.loads(self.responses[SITE])
             moved = encode(dict(live, release_id='next', manifest_url=DATA + '/releases/next/manifest.json',
@@ -488,7 +494,7 @@ class StagingGateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 daily.staging_handoff({**env, 'GITHUB_RUN_ID': '2'}, inputs)
             other.rename(root)
-            for name in ('manifest.json', report, 'institutions.json', 'tiles/states/2/1/1.pbf', *tables):
+            for name in ('manifest.json', report, 'institutions.json', 'tiles/states/1/1/1.pbf', *tables):
                 path = root / name
                 data = path.read_bytes()
                 path.write_bytes(data + b' ')
@@ -578,7 +584,7 @@ class StagingGateTests(unittest.TestCase):
             import fetch_daily_inputs as sources
             county = b'county,commuters\n1,2\n'
             lock = {sources.COUNTY_NAME: (len(county), digest(county))}
-            for name in ('institutions.json', 'tiles/states/2/1/1.pbf'):
+            for name in ('institutions.json', 'tiles/states/1/1/1.pbf'):
                 path = root / name
                 kept = path.read_bytes()
                 for data in (private, county, gzip.compress(county), gzip.compress(private),
@@ -591,10 +597,7 @@ class StagingGateTests(unittest.TestCase):
                     if name == 'institutions.json':
                         rehashed['artifacts']['institutions']['sha256'] = digest(data)
                     else:
-                        tree = sha256()
-                        for tile in sorted((root / 'tiles/states').rglob('*.pbf')):
-                            tree.update(tile.relative_to(root / 'tiles/states').as_posix().encode() + b'\0' + sha256(tile.read_bytes()).digest())
-                        rehashed['artifacts']['tiles']['states']['sha256'] = tree.hexdigest()
+                        rehashed['artifacts']['tiles']['states']['sha256'] = tile_digest(data)
                     value = encode(rehashed)
                     (root / 'manifest.json').write_bytes(value)
                     with self.subTest(name=name, county=data == county), patch.object(sources, 'read_lock', return_value=lock), self.assertRaises(ValueError):
@@ -618,7 +621,7 @@ class StagingGateTests(unittest.TestCase):
             for key in self.inputs:
                 with self.assertRaises(ValueError):
                     daily.staging_handoff({**env, 'APPROVED_' + key.upper(): 'c' * 40}, {**inputs, key: 'c' * 40})
-            for name in ('inputs/county_commute_NIH.csv', 'diagnostics.log', 'script.py', 'tiles/states/2/1/x.pbf'):
+            for name in ('inputs/county_commute_NIH.csv', 'diagnostics.log', 'script.py', 'tiles/states/1/1/x.pbf'):
                 (root / name).touch()
                 with self.assertRaises(ValueError):
                     daily.staging_handoff(env, inputs)
@@ -858,10 +861,38 @@ class StagingGateTests(unittest.TestCase):
         row = self.grants[0]
         row['records'][0]['changes'][0]['after'] = None
         row['after'].update(current_dollars=None, cumulative_dollars=None)
+        self.rejected()
+        for scope in ('current', 'cumulative'):
+            self.diff['totals']['after']['NIH'][scope]['dollars'] = '5.01'
+            self.diff['totals']['after']['combined'][scope]['dollars'] = '25.10'
         self.set_diff()
         gate.verify(self.approval(), self.inputs, self.fetch)
         row['after']['current_dollars'] = '0.00'
         self.rejected()
+
+    def test_missing_deleted_and_unchanged_losses_still_bind_totals(self):
+        self.snapshot['NSF'][0][2]['total_loss'] = None
+        prior = self.prior_snapshot()
+        prior['NIH'][0][2]['current_loss'] = None
+        deleted = self.grants[2]
+        deleted['records'][0]['changes'][0]['before'] = None
+        deleted['before'].update(current_dollars=None, cumulative_dollars=None)
+        for scope in ('current', 'cumulative'):
+            before, after = self.diff['totals']['before'], self.diff['totals']['after']
+            before['NIH'][scope]['dollars'] = '5.00'
+            before['NSF'][scope]['dollars'] = after['NSF'][scope]['dollars'] = '13.09'
+            before['combined'][scope]['dollars'] = '18.09'
+            after['combined'][scope]['dollars'] = '23.10'
+        self.pin_snapshot(prior)
+        gate.verify(self.approval(), self.inputs, self.fetch)
+        for side, agency in [('before', 'NIH'), ('before', 'NSF'), ('after', 'NSF')]:
+            for scope in ('current', 'cumulative'):
+                totals = deepcopy(self.diff['totals'])
+                for group in (agency, 'combined'):
+                    total = totals[side][group][scope]
+                    total['dollars'] = str(Decimal(total['dollars']) + 100)
+                with self.subTest(side=side, agency=agency, scope=scope):
+                    self.rejected(totals=totals)
 
     def test_insertions_cover_all_components_but_edits_may_be_partial(self):
         values = dict(self.snapshot['NIH'][0][2], current_loss='-0.00')
@@ -934,6 +965,31 @@ class StagingGateTests(unittest.TestCase):
         gate.verify(self.approval(), self.inputs, self.fetch)
         renamed[0]['changes'][0]['before'] = 'B'
         self.rejected()
+
+    def test_money_format_alone_is_not_a_modification(self):
+        self.snapshot['NIH'][1][2]['current_loss'] = '5.00'
+        row = self.grants[1]
+        row['after'] = row['before']
+        for scope in ('current', 'cumulative'):
+            self.diff['totals']['after']['NIH'][scope]['dollars'] = '10.00'
+            self.diff['totals']['after']['combined'][scope]['dollars'] = '30.09'
+        for pinned in (False, True):
+            for field, old, new in [('current_loss', '5.0', '5.00'), ('spent_at_disruption', '-0.0', '0.00')]:
+                self.snapshot['NIH'][1][2][field] = new
+                prior = self.prior_snapshot()
+                prior['NIH'][1][2][field] = old
+                changes = [dict(field=field, before=old, after=new, delta='0.00')]
+                row['records'][0]['changes'] = changes
+                if pinned:
+                    self.pin_snapshot(prior)
+                with self.subTest(pinned=pinned, field=field):
+                    self.rejected()
+                    prior['NIH'][1][2]['full_award_number'] = 'A'
+                    changes.append(dict(field='full_award_number', before='A', after='B', delta=None))
+                    if pinned:
+                        self.pin_snapshot(prior)
+                    self.set_diff()
+                    gate.verify(self.approval(), self.inputs, self.fetch)
 
     def test_matching_noncanonical_grant_keys_and_legacy_deletions_fail(self):
         insertion, _, deletion = self.grants

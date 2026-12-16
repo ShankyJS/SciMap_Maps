@@ -524,7 +524,8 @@ class DailyTests(unittest.TestCase):
                          ['trusted/scripts/install_daily_toolchain.sh'])
         self.assertEqual(generate['env'], {'MAPS_SHA': '${{ inputs.maps_sha }}', 'WEBSITE_SHA': '${{ inputs.website_sha }}'})
         self.assertNotIn('working-directory', generate)
-        self.assertEqual(build['outputs'], {'manifest': '${{ steps.build.outputs.manifest }}'})
+        self.assertEqual(build['outputs'], {'manifest': '${{ steps.build.outputs.manifest }}',
+                                            'cutoff': '${{ steps.build.outputs.cutoff }}'})
         self.assertEqual(generate['id'], 'build')
         approved = {'APPROVED_MAPS_SHA': '${{ vars.SCIMAP_STAGING_MAPS_SHA }}',
                     'APPROVED_WEBSITE_SHA': '${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}'}
@@ -535,8 +536,9 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(check['working-directory'], 'trusted')
         self.assertNotIn('working-directory', recheck)
         built = '${{ needs.staging-build.outputs.manifest }}'
-        for step, digest in [(check, '${{ steps.build.outputs.manifest }}'), (recheck, built)]:
-            self.assertEqual(step['env'], dict(approved, BUILT_MANIFEST_SHA256=digest,
+        for step, source in [(check, 'steps.build'), (recheck, 'needs.staging-build')]:
+            self.assertEqual(step['env'], dict(approved, BUILT_MANIFEST_SHA256='${{ ' + source + '.outputs.manifest }}',
+                             REQUESTED_CUTOFF='${{ ' + source + '.outputs.cutoff }}',
                              PUBLIC_RELEASE_PATHS='${{ vars.SCIMAP_STAGING_PUBLIC_RELEASE_PATHS }}',
                              PUBLIC_TILE_LAYERS='${{ vars.SCIMAP_STAGING_PUBLIC_TILE_LAYERS }}'))
         self.assertEqual(store['env'], {**approved, **endpoint, 'BUILT_MANIFEST_SHA256': built, **{
@@ -557,7 +559,7 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(upload['with'], {'name': name, 'path': path + '/public', 'if-no-files-found': 'error', 'retention-days': 1})
         self.assertEqual(download, {'uses': 'actions/download-artifact@v4', 'with': {'name': name, 'path': path + '/release'}})
 
-    def test_staging_build_emits_only_existing_manifest_digest(self):
+    def test_staging_build_emits_requested_cutoff_and_existing_manifest_digest(self):
         steps = acceptance.load_workflow(acceptance.WORKFLOW.read_text())['jobs']['staging-build']['steps']
         step = next(s for s in steps if s.get('id') == 'build')
         git = 'echo "$2"'
@@ -569,8 +571,9 @@ class DailyTests(unittest.TestCase):
         stub = record + """
         mkdir -p "$RUNNER_TEMP/sandbox/staging-1-1/release"
         printf 'fixture' > "$RUNNER_TEMP/sandbox/staging-1-1/release/manifest.json" """
-        code, calls = acceptance.run_steps([step], env, tools={'git': git, 'docker': stub},
-            expected_files={'output': 'manifest=' + sha256(b'fixture').hexdigest() + '\n'})
+        utc = '''test "$*" = "-u +%F" && mkdir "$RUNNER_TEMP/date-read" && echo 2026-12-15'''
+        code, calls = acceptance.run_steps([step], env, tools={'git': git, 'docker': stub, 'date': utc},
+            expected_files={'output': 'manifest=' + sha256(b'fixture').hexdigest() + '\ncutoff=2026-12-15\n'})
         self.assertEqual(code, 0)
         [argv] = calls
         split = argv.index('python3')
@@ -581,6 +584,7 @@ class DailyTests(unittest.TestCase):
         args = daily.parse_args(command[1:])
         self.assertFalse(args.notify or args.publish or args.historical)
         self.assertEqual(args.release_id, 'staging-1-1')
+        self.assertEqual(args.as_of, '2026-12-15')
         temp = Path(args.output).parents[1]
         self.assertEqual(Path(args.output), temp / 'sandbox/staging-1-1')
         self.assertEqual(Path(args.county_commute), temp / 'staging-inputs/county_commute_NIH.csv')
