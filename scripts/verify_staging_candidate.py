@@ -458,12 +458,22 @@ def grant_table(manifest, name, read):
     return parse(raw)
 
 
+def comparison_value(value):
+    return value.quantize(CENT, rounding=ROUND_HALF_UP) if isinstance(value, Decimal) else value
+
+
+def comparison_components(components):
+    return {key: {field: comparison_value(value) for field, value in fields.items()}
+            for key, fields in components.items()}
+
+
 def check_records(row, components, live):
     agency, records = row['agency'], row['records']
     require(bool(components) == (row['category'] != 'deletion'))
     spec = AGENCY[agency]
     identity = spec.key[1]
     require(bool(live) == (row['category'] != 'insertion'))
+    require(row['category'] != 'modification' or live != components)
     seen = set()
     require(isinstance(records, list) and records)
     for record in records:
@@ -486,7 +496,8 @@ def check_records(row, components, live):
             before, after, delta = change['before'], change['after'], change['delta']
             monetary = field in MONETARY[agency]
             if monetary:
-                before, after = amount_value(before), amount_value(after)
+                before = comparison_value(amount_value(before))
+                after = comparison_value(amount_value(after))
             elif field in DATES[agency]:
                 check_date(before)
                 check_date(after)
@@ -560,7 +571,7 @@ def comparison(manifest, read, fetch):
         agency, grant = key
         components = snapshot[agency].pop(grant, {})
         previous = baseline[agency].pop(grant, {})
-        check_records(row, components, previous)
+        check_records(row, comparison_components(components), comparison_components(previous))
         category = row['category']
         require(category + 's' in counts)
         counts[category + 's'] += 1
@@ -577,13 +588,15 @@ def comparison(manifest, read, fetch):
                     if amount is not None:
                         for group in (agency, 'combined'):
                             balances[side][group][scope] -= amount
-        require(category != 'modification' or previous != components)
     require(all(type(count) is int for count in diff['counts'].values()) and counts == diff['counts'])
-    require(baseline == snapshot)
+    for agency, grants in snapshot.items():
+        require(baseline[agency].keys() == grants.keys())
+        for grant, components in grants.items():
+            require(comparison_components(baseline[agency][grant]) == comparison_components(components))
     for scope in ('current', 'cumulative'):
-        for side, as_of in (('after', cutoff), ('before', previous_cutoff)):
+        for side, as_of, remaining_grants in (('after', cutoff, snapshot), ('before', previous_cutoff, baseline)):
             sums = {}
-            for agency, grants in snapshot.items():
+            for agency, grants in remaining_grants.items():
                 contributions = [contribution(agency, components, scope, as_of) for components in grants.values()]
                 count = sum(units for units, _ in contributions)
                 require(count == remaining[side][agency][scope])

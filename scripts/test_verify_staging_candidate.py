@@ -1091,6 +1091,46 @@ class StagingGateTests(unittest.TestCase):
         self.pin_snapshot(prior)
         self.rejected()
 
+    def test_subcent_residue_is_unchanged_but_crossing_a_cent_is_an_edit(self):
+        values = self.snapshot['NIH'][1][2]
+        values.update(current_loss='5.00', spent_at_disruption='40000.001')
+        prior = self.prior_snapshot()
+        prior['NIH'][1][2]['spent_at_disruption'] = '40000.004'
+        for scope in ('current', 'cumulative'):
+            self.diff['totals']['after']['NIH'][scope]['dollars'] = '10.00'
+            self.diff['totals']['after']['combined'][scope]['dollars'] = '30.09'
+        row = self.grants.pop(1)
+        self.diff['counts']['modifications'] = 0
+        self.pin_snapshot(prior)
+        gate.verify(self.approval(), self.inputs, self.fetch)
+
+        self.grants.append(row)
+        self.diff['counts']['modifications'] = 1
+        row['after'] = row['before']
+        change = dict(field='spent_at_disruption', before='40000.004', after='40000.001', delta='-0.003')
+        row['records'][0]['changes'] = [change]
+        self.rejected()
+        change['delta'] = '0.00'
+        self.rejected()
+        values['spent_at_disruption'] = '40000.005'
+        change.update(after='40000.005', delta='0.001')
+        self.rejected()
+        change['delta'] = '0.01'
+        self.set_diff()
+        gate.verify(self.approval(), self.inputs, self.fetch)
+
+    def test_unchanged_grants_keep_raw_losses_for_each_snapshot(self):
+        prior = self.prior_snapshot()
+        for snapshot, loss in [(prior, '0.996'), (self.snapshot, '1.004')]:
+            for i in range(4):
+                snapshot['NSF'].append([f'extra{i}', 'termination_date', dict(snapshot['NSF'][0][2], total_loss=loss)])
+        for side, nsf, combined in [('before', '24.07', '34.08'), ('after', '24.11', '34.12')]:
+            for scope in ('current', 'cumulative'):
+                self.diff['totals'][side]['NSF'][scope].update(grants=7, dollars=nsf)
+                self.diff['totals'][side]['combined'][scope].update(grants=9, dollars=combined)
+        self.pin_snapshot(prior)
+        gate.verify(self.approval(), self.inputs, self.fetch)
+
     def test_money_format_alone_is_not_a_modification(self):
         self.snapshot['NIH'][1][2]['current_loss'] = '5.00'
         row = self.grants[1]
