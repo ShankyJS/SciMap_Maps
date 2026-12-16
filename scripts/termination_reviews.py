@@ -107,7 +107,7 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
                 raise ReviewRequestError(f'Expected three distinct Slack IDs in {REVIEWERS_ENV}')
             body['reviewerIds'] = ids
             if 'comparisonUrl' not in body:
-                raise ReviewRequestError('Missing matching release review summary')
+                raise ReviewRequestError('Missing matching release comparison link')
             require_production_comparison(json.loads(manifest_bytes))
     except (ValueError, KeyError, TypeError, AttributeError):
         raise ReviewRequestError('Invalid operations origin or published manifest data') from None

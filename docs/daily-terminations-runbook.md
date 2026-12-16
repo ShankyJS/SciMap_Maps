@@ -36,11 +36,15 @@ not measured. The first manual run below is how the team confirms they fit.
 
 Use the `clvcooke/scimap` checkout `ref` in the `candidate` job of the
 [daily workflow](../.github/workflows/daily-terminations.yml) for daily release tooling. The
-builder emits a public projection instead of the raw run report. Before
-uploading, the publisher checks `--scientific-report` and rederives the public
-manifest's `review_summary` from that exact report. The daily card requires both a matching
-version 1 `review_summary` and a [verified grant comparison](daily-termination-operations.md#grant-comparison-for-release-review-s01-57-t06-t08-t10).
-It links to the candidate map and
+builder emits a public projection instead of the raw run report. The daily workflow
+passes that report to the publisher with `--scientific-report`.
+
+The production review card requires a
+[verified grant comparison](daily-termination-operations.md#grant-comparison-for-release-review-s01-57-t06-t08-t10).
+To include the comparison link, the sender checks that `review_summary.release_id`
+matches the candidate. Only when `review_summary` is absent does it check
+`grant_diff.candidate_release_id` instead. The object used for the link must
+have schema version 1. The card links to the candidate map and
 `https://scienceimpacts.org/review/<release-id>`. The workflow still uses
 committed `data/` as its schema baseline, not a verified prior upstream capture.
 Source column changes are therefore reported as `not_compared`.
@@ -183,7 +187,7 @@ To rehearse Slack approval and website selection for an uploaded release, follow
    `ALLOWED_PREVIEW_HOSTS` includes both `terminations-candidate.scimap.pages.dev`
    and `scienceimpacts.org` (comma-separated hostnames, no schemes or paths).
    The first host serves the exact candidate preview; the second serves
-   `/review/<release-id>` when the manifest has a matching `review_summary`.
+   `/review/<release-id>` for the verified grant comparison.
 2. In `scimap-candidates` configure the `SCIMAP_OPERATIONS_URL` variable and
    `SCIMAP_REVIEW_API_TOKEN` and `SCIMAP_PRODUCTION_REVIEWER_IDS` secrets.
    Confirm the list matches the production Worker's full required set and that

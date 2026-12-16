@@ -36,10 +36,15 @@ def preview_link(release_id):
 
 
 def comparison_url(manifest, release_id):
-    summary = manifest.get('review_summary')
     safe_id = release_name(release_id)
+    if 'review_summary' in manifest:
+        summary, key = manifest['review_summary'], 'release_id'
+    else:
+        summary, key = manifest.get('grant_diff'), 'candidate_release_id'
+        if manifest.get('release_id') != release_id:
+            return ''
     if (safe_id and isinstance(summary, dict) and summary.get('schema_version') == 1
-            and summary.get('release_id') == release_id):
+            and summary.get(key) == release_id):
         return f'https://scienceimpacts.org/review/{safe_id}'
     return ''
 
