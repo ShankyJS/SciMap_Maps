@@ -449,10 +449,12 @@ class StagingGateTests(unittest.TestCase):
             state = dict(state_code='MD', term_loss=10, term_job_loss=None, idc_loss=0, idc_job_loss=0)
             manifest['artifacts']['state_totals'] = artifact('state-total-losses.json', encode({'STATE_LOSSES': {'MD': state}}))
             table = dict(id='24', name='Maryland', nih_econ_loss=5, nih_funding_loss=8, nih_job_loss=None,
-                         nsf_econ_loss=None, nsf_funding_loss=2, nsf_job_loss=None, total_econ_loss=5,
+                         nsf_econ_loss=None, nsf_funding_loss=2, nsf_job_loss=None, total_econ_loss=None,
                          total_funding_loss=9.99, total_job_loss=None)
+            other = dict(table, id='51', name='Virginia', nih_econ_loss=None, nsf_econ_loss=5,
+                         nih_job_loss=5, nsf_job_loss=0, total_job_loss=5)
             for area in ('states', 'counties', 'districts'):
-                manifest['artifacts']['tables'][area] = artifact(f'tables/{area}.json', encode([table]))
+                manifest['artifacts']['tables'][area] = artifact(f'tables/{area}.json', encode([table, other]))
             (root / 'downloads').mkdir()
             downloads = [f'terminations_{area}{suffix}.csv' for area in ('state', 'county', 'district', 'org')
                          for suffix in ('', '_nsf')] + ['terminations_org_combined.csv']
@@ -609,9 +611,9 @@ class StagingGateTests(unittest.TestCase):
                 cases.append((None, 'institutions', encode({'GRANT_LOSSES': [invalid]})))
             for area in ('states', 'counties', 'districts'):
                 for kind in ('funding', 'econ', 'job'):
-                    cases.append(('tables', area, encode([{**table, f'total_{kind}_loss': 1000}])))
-                    missing = {**table, f'nih_{kind}_loss': 8, f'nsf_{kind}_loss': 0, f'total_{kind}_loss': None}
-                    cases.append(('tables', area, encode([missing])))
+                    for nih, nsf, total in [(8, 2, 1000), (8, 0, None), (5, None, 5), (None, 5, 5), (None, None, 0)]:
+                        invalid = {**table, f'nih_{kind}_loss': nih, f'nsf_{kind}_loss': nsf, f'total_{kind}_loss': total}
+                        cases.append(('tables', area, encode([invalid])))
                 cases.append(('tables', area, encode([dict(table, extra=diagnostic)])))
                 cases.append(('tables', area, encode([dict(table, total_job_loss=False)])))
             for invalid in (dict(state, state_code='VA'), dict(state, idc_loss=1), dict(state, extra=diagnostic)):

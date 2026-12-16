@@ -273,10 +273,10 @@ def check_download(source, name, week, totals):
 
 
 def check_loss(total, nih, nsf):
-    if total is None:
-        require(nih is None or nsf is None)
+    if nih is None or nsf is None:
+        require(total is None)
     else:
-        require(abs(Decimal(str(total)) - Decimal(str(nih or 0)) - Decimal(str(nsf or 0))) <= CENT)
+        require(total is not None and abs(Decimal(str(total)) - Decimal(str(nih)) - Decimal(str(nsf))) <= CENT)
 
 
 def check_public_json(name, data):
