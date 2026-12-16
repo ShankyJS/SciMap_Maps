@@ -78,7 +78,7 @@ def staging_links(deployment, release_id):
     return {'previewUrl': f'{site}/grants?release={release_id}', 'comparisonUrl': f'{site}/review/{release_id}'}
 
 
-def prepare_request(manifest_bytes, receipt, *, environ=os.environ, staging_deployment=None):
+def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time.sleep, staging_deployment=None):
     staging = staging_deployment is not None
     if staging:
         origin = TARGETS['staging'].operations_origin
@@ -90,7 +90,7 @@ def prepare_request(manifest_bytes, receipt, *, environ=os.environ, staging_depl
         origin = environ.get(OPERATIONS_URL_ENV, '').strip()
         token = environ.get(TOKEN_ENV, '').strip()
     if not origin or not token:
-        return None
+        return False
     if not re.fullmatch(r'[\x21-\x7e]{1,505}', token):
         raise ReviewRequestError(f'Invalid {TOKEN_ENV}')
     try:
@@ -111,26 +111,17 @@ def prepare_request(manifest_bytes, receipt, *, environ=os.environ, staging_depl
             require_production_comparison(json.loads(manifest_bytes))
     except (ValueError, KeyError, TypeError, AttributeError):
         raise ReviewRequestError('Invalid operations origin or published manifest data') from None
-    return Request(url, data=json.dumps(body).encode(), method='POST', headers={
+    request = Request(url, data=json.dumps(body).encode(), method='POST', headers={
         'Authorization': f'Bearer {token}', 'Content-Type': 'application/json', 'Accept': 'application/json',
         'User-Agent': 'scimap-daily-terminations/1.0 (+https://github.com/scienceimpacts/SciMap_Maps)',
     })
-
-
-def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time.sleep, staging_deployment=None):
-    request = prepare_request(manifest_bytes, receipt, environ=environ, staging_deployment=staging_deployment)
-    if request is None:
-        return False
-    staging = staging_deployment is not None
     open_request = opener or build_opener(ProxyHandler({}), RefuseRedirects()).open
     for attempt in range(1, 4):
         try:
             with open_request(request, timeout=30) as response:
                 if staging and response.status == 201:
-                    body = json.loads(request.data)
-                    channel = environ['SCIMAP_STAGING_CHANNEL_ID']
                     query = urlencode({key: body[key] for key in ('releaseId', 'manifestSha256')})
-                    status = Request(f'{request.full_url}?{query}', headers=request.headers)
+                    status = Request(f'{url}?{query}', headers=request.headers)
                     with open_request(status, timeout=30) as result:
                         review = json.loads(result.read(65537))['review']
                         return (result.status == 200 and review['slackChannelId'] == channel and bool(review['slackMessageTs'])

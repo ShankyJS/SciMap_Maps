@@ -196,17 +196,9 @@ To rehearse Slack approval and website selection for an uploaded release, follow
 Only a non-historical candidate that passed upload verification, private
 receipt retention and `latest-validated` selection triggers a request. The
 request uses the verified manifest's cutoff and NIH/NSF freshness and sends
-all three IDs explicitly as `reviewerIds`. There is no staging fallback. On a
-network error or `502 slack_post_failed`, only the daily workflow retries the
-same request up to twice; the service deduplicates by release ID and
+all three IDs explicitly as `reviewerIds`. There is no staging fallback. A network error or `502 slack_post_failed`
+retries the same request up to twice; the service deduplicates by release ID and
 manifest hash. Never regenerate or edit the request to work around a conflict.
-
-For the December 16 candidate only, **Recover December 16 termination review**
-on `main` checks the original receipt, pinned manifest, live comparison,
-latest pointer and Worker review status. Leave `send` off for verification.
-Only after a separate duplicate check and authorization, dispatch once with
-`send` enabled. Never retry an uncertain result. This workflow cannot build,
-select, approve or publish. All three approvals and separate Publish still apply.
 
 The card is the only review notification. Data-check and map-coverage
 warnings remain in the run diagnostics and summary; they do not post separate
