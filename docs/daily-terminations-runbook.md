@@ -22,7 +22,8 @@ not measured. The first manual run below is how the team confirms they fit.
 
 ## Release tooling pins
 
-Daily release tooling is pinned to `bd746bfafe06f1d2b625a57db16c6c97ac7bf634`. The
+Use the `clvcooke/scimap` checkout `ref` in the `candidate` job of the
+[daily workflow](../.github/workflows/daily-terminations.yml) for daily release tooling. The
 builder emits a public projection instead of the raw run report. Before
 uploading, the publisher checks `--scientific-report` and rederives the public
 manifest's `review_summary` from that exact report. The daily card requires both a matching
@@ -294,7 +295,7 @@ Retrieve the receipt from private records or an archived artifact. Put AWS CLI
 v2 on `PATH` and set `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and
 `R2_ENDPOINT` in a private shell. Do not commit those values.
 
-Read the current pointer before changing it. `latest-validated` is the daily pointer. `website-release` is the public site and needs `--approved-by` and `--reason` recording a real approval. The acceptance demonstration uses `latest-validated` only.
+Read the current pointer before changing it. `latest-validated` is the daily pointer. Before [website cutover](daily-termination-operations.md#grant-comparison-for-release-review-s01-57-t06-t08-t10), changing `website-release` does not switch the live `/grants` dataset. A `website-release` write still needs `--approved-by` and `--reason` recording a real approval. The acceptance demonstration uses `latest-validated` only.
 
 ```sh
 python scripts/select_termination_release.py \
@@ -367,7 +368,7 @@ For a frozen snapshot, run locally instead of the workflow:
 python scripts/run_daily_terminations.py \
   --as-of YYYY-MM-DD --historical \
   --source-snapshot /approved/snapshot \
-  --scimap /path/to/scimap-at-bd746bf \
+  --scimap /path/to/scimap-at-daily-workflow-pin \
   --source-baseline data --reference-output output \
   --county-commute /approved/county_commute_NIH.csv \
   --district-commute /approved/home_119_workTR.csv \
