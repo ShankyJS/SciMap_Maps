@@ -98,6 +98,11 @@ fixture in `scripts/test_verify_staging_candidate.py` for field types:
 - `baseline`, `candidate`: each has `release_id`, `manifest_sha256`,
   `nih_sha256` and `nsf_sha256` (cleaned CSV digests from the manifest-pinned
   scientific report). Only the baseline may use the legacy report path.
+  Without a manifest-pinned `grant_review` table, only the exact
+  `2026-10-23-s01-reviewed-20261118-guam-local` release is supported.
+  Its manifest and both cleaned-file hashes must match the trusted pins.
+  The verifier reads the public rows from Maps commit `1eeb67ef6e34b1f6917de6673c577c25575ebb5c`
+  and checks their digest before parsing. Organization totals alone do not establish grant IDs.
 - `diff_sha256`: the rows are in `tables/grant_changes.json`, pinned by the
   manifest. This is the SHA-256 of `json.dumps(manifest['grant_diff'], sort_keys=True,
   separators=(',', ':'), allow_nan=False).encode()` using Python defaults.

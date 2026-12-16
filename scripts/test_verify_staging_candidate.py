@@ -23,6 +23,8 @@ import verify_staging_candidate as gate
 MAPS = 'scienceimpacts/SciMap_Maps'
 WEBSITE = 'clvcooke/scimap'
 SITE = 'https://scienceimpacts.org/termination-selection.json'
+LEGACY_URL = ('https://raw.githubusercontent.com/scienceimpacts/SciMap_Maps/1eeb67ef6e34b1f6917de6673c577c25575ebb5c/'
+              'scripts/baselines/2026-10-23-s01-reviewed-20261118-guam-local.json')
 DATA = 'https://data.scienceimpacts.org/terminations'
 STAGING = 'https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/releases/'
 PRODUCTION = DATA + '/website-release.json'
@@ -130,6 +132,13 @@ class StagingGateTests(unittest.TestCase):
         self.responses['https://1234abcd.scimap.pages.dev/grants?release=new'] = b'grants'
         self.responses['https://1234abcd.scimap.pages.dev/review/new'] = b'review'
         self.pin_organizations()
+        self.pin_legacy(self.prior_snapshot())
+
+    def pin_legacy(self, prior):
+        raw = encode(prior)
+        self.responses[LEGACY_URL] = raw
+        self.enterContext(patch.dict(gate.LEGACY, self.receipt['baseline']))
+        self.enterContext(patch.object(gate, 'LEGACY_SHA256', digest(raw)))
 
     def pin_organizations(self, nih='10.01,2,0,0,10.01,2,0,0', nsf='20.09,3,0,0,20.09,3,0,0',
                           combined='30.10,5,0,0,30.10,5,0,0'):
@@ -280,6 +289,7 @@ class StagingGateTests(unittest.TestCase):
         base = DATA + '/releases/live/'
         path = 'inputs/scientific-run-report.json'
         self.set_report_path('baseline', path)
+        self.pin_legacy(self.prior_snapshot())
         self.responses[base + path] = self.responses.pop(base + 'inputs/scientific-run.json')
         gate.verify(self.approval(), self.inputs, self.fetch)
         self.responses[base + path] += b' '
@@ -459,9 +469,10 @@ class StagingGateTests(unittest.TestCase):
                     row = 'University,College Park,MD,39,-77,2026-12-11,' + organizations[name]
                 else:
                     location = {'state': 'MD', 'county': '24033', 'district': '2405'}[name.split('_')[1].split('.')[0]]
-                    loss = '20.09' if name.endswith('_nsf.csv') else '10.01'
+                    loss = '20.09' if name.endswith('_nsf.csv') else ('10.76' if location == 'MD' else '11.51')
                     row = f'{location},2026-12-11,{loss},0,0,{loss},0,0'
-                data = (header + row + '\n').encode()
+                earlier = row.replace('2026-12-11', '2026-12-04')
+                data = (header + earlier + '\n' + row + '\n').encode()
                 manifest['artifacts']['downloads'][name] = artifact('downloads/' + name, data)
                 index[name] = dict(bytes=len(data), sha256=digest(data))
             projection = json.loads((root / report).read_bytes())
@@ -533,12 +544,21 @@ class StagingGateTests(unittest.TestCase):
                 original = path.read_bytes()
                 mutations = [(original.replace(b'\n', b'\r\n'), False), (b'county,commuters\r\n1,2\r\n', True),
                              (original.replace(b'\n', b',private\n'), True)]
-                if name not in organizations:
-                    header, row = original.splitlines()
-                    for column in (2, 5):
-                        fields = row.split(b',')
-                        fields[column] = b'1.00'
-                        mutations.append((header + b'\n' + b','.join(fields) + b'\n', True))
+                header, earlier, latest = original.splitlines()
+                mutations.append((header + b'\n' + latest + b'\n', True))
+                if name in ('terminations_org.csv', 'terminations_org_nsf.csv'):
+                    for column in (6, 10):
+                        fields = earlier.split(b',')
+                        fields[column] = b'100.00'
+                        mutations.append((b'\n'.join([header, b','.join(fields), latest]) + b'\n', True))
+                elif name not in organizations:
+                    for week in (1, 2):
+                        for column in range(2, 8):
+                            lines = [header, earlier, latest]
+                            fields = lines[week].split(b',')
+                            fields[column] = b'100.00'
+                            lines[week] = b','.join(fields)
+                            mutations.append((b'\n'.join(lines) + b'\n', True))
                 for data, bind in mutations:
                     modified = deepcopy(manifest)
                     entry = dict(bytes=len(data), sha256=digest(data))
@@ -738,6 +758,9 @@ class StagingGateTests(unittest.TestCase):
         self.grants[1]['before']['current_dollars'] = '0.00'
         self.grants[1]['records'][0]['changes'].append(dict(field='date_reinstated', before='2026-12-01', after=None, delta=None))
         self.pin_organizations(nih='5.01,1,0,0,10.01,2,0,0', combined='25.10,4,0,0,30.10,5,0,0')
+        prior = self.prior_snapshot()
+        prior['NIH'][1][2]['date_reinstated'] = '2026-12-01'
+        self.pin_legacy(prior)
         gate.verify(self.approval(), self.inputs, self.fetch)
 
     def test_known_dollar_movements_and_field_deltas(self):
@@ -772,6 +795,15 @@ class StagingGateTests(unittest.TestCase):
         self.snapshot['NIH'][0][2]['date_reinstated'] = '2026-12-15'
         self.rejected()
 
+    def test_legacy_requires_pinned_membership_and_cleaned_evidence(self):
+        with patch.dict(self.grants[2], grant_id='invented'):
+            self.rejected()
+        for field in ('release_id', 'manifest_sha256', 'nih_sha256', 'nsf_sha256'):
+            with self.subTest(field=field), patch.dict(gate.LEGACY, {field: '0' * 64}):
+                self.rejected()
+        with patch.dict(self.responses, {LEGACY_URL: self.responses[LEGACY_URL] + b' '}):
+            self.rejected()
+
     def test_legacy_deleted_loss_cannot_rewrite_live_totals(self):
         deleted = self.grants[2]
         deleted['records'][0]['changes'][0]['before'] = '105.01'
@@ -779,8 +811,14 @@ class StagingGateTests(unittest.TestCase):
         for scope in ('current', 'cumulative'):
             self.diff['totals']['before']['NIH'][scope]['dollars'] = '110.01'
             self.diff['totals']['before']['combined'][scope]['dollars'] = '130.10'
+        prior = self.prior_snapshot()
+        prior['NIH'][0][2]['current_loss'] = '105.01'
+        self.pin_legacy(prior)
         self.rejected()
         self.pin_organizations(nih='110.01,2,0,0,110.01,2,0,0', combined='130.10,5,0,0,130.10,5,0,0')
+        self.pin_legacy(self.prior_snapshot())
+        self.rejected()
+        self.pin_legacy(prior)
         gate.verify(self.approval(), self.inputs, self.fetch)
 
     def test_legacy_before_impacts_cannot_cancel_each_other(self):
@@ -857,6 +895,7 @@ class StagingGateTests(unittest.TestCase):
         after['NIH']['cumulative'].update(grants=4, dollars='150.01')
         after['combined']['cumulative'].update(grants=7, dollars='170.10')
         self.pin_organizations(nih='110.01,3,0,0,110.01,3,0,0', combined='130.10,6,0,0,130.10,6,0,0')
+        self.pin_legacy(self.prior_snapshot())
         gate.verify(self.approval(), self.inputs, self.fetch)
         self.pin_snapshot(self.prior_snapshot())
         gate.verify(self.approval(), self.inputs, self.fetch)
@@ -884,6 +923,9 @@ class StagingGateTests(unittest.TestCase):
         self.diff['totals']['before']['NSF']['current'].update(grants=2, dollars='14.09')
         self.diff['totals']['before']['combined']['current'].update(grants=4, dollars='24.10')
         self.pin_organizations(nsf='14.09,2,0,0,20.09,3,0,0', combined='24.10,4,0,0,30.10,5,0,0')
+        prior = self.prior_snapshot()
+        prior['NSF'].append(['0', 'reinstatement_date', previous])
+        self.pin_legacy(prior)
         gate.verify(self.approval(), self.inputs, self.fetch)
         before['current_dollars'] = None
         self.rejected()
@@ -939,6 +981,9 @@ class StagingGateTests(unittest.TestCase):
                 self.diff['totals'][side]['NIH'][scope]['grants'] = count
                 self.diff['totals'][side]['combined'][scope]['grants'] = count + 3
         self.pin_organizations(nih='10.01,3,0,0,10.01,3,0,0', combined='30.10,6,0,0,30.10,6,0,0')
+        prior = self.prior_snapshot()
+        prior['NIH'].pop(2)
+        self.pin_legacy(prior)
         self.rejected()
         self.grants[0]['records'].append(dict(identity={'subgrant_id': 'second'}, changes=[
             dict(field='current_loss', before=None, after='0.00', delta=None)]))
@@ -996,11 +1041,15 @@ class StagingGateTests(unittest.TestCase):
         for scope in ('current', 'cumulative'):
             self.diff['totals']['after']['NIH'][scope]['dollars'] = '10.00'
             self.diff['totals']['after']['combined'][scope]['dollars'] = '30.09'
+        prior = self.prior_snapshot()
+        prior['NIH'][1][2]['full_award_number'] = 'A'
+        self.pin_legacy(prior)
         with patch.dict(renamed[0]['changes'][0], delta='1.00'):
             self.rejected()
         self.set_diff()
         gate.verify(self.approval(), self.inputs, self.fetch)
         renamed[0]['changes'][0]['before'] = 'B'
+        self.pin_legacy(self.prior_snapshot())
         self.rejected()
 
     def test_dates_must_be_canonical_in_snapshots_and_changes(self):
@@ -1039,14 +1088,13 @@ class StagingGateTests(unittest.TestCase):
                 prior['NIH'][1][2][field] = old
                 changes = [dict(field=field, before=old, after=new, delta='0.00')]
                 row['records'][0]['changes'] = changes
-                if pinned:
-                    self.pin_snapshot(prior)
+                pin = self.pin_snapshot if pinned else self.pin_legacy
+                pin(prior)
                 with self.subTest(pinned=pinned, field=field):
                     self.rejected()
                     prior['NIH'][1][2]['full_award_number'] = 'A'
                     changes.append(dict(field='full_award_number', before='A', after='B', delta=None))
-                    if pinned:
-                        self.pin_snapshot(prior)
+                    pin(prior)
                     self.set_diff()
                     gate.verify(self.approval(), self.inputs, self.fetch)
 
@@ -1079,6 +1127,10 @@ class StagingGateTests(unittest.TestCase):
             dict(field='current_loss', before='0.00', after=None, delta=None),
             dict(field='date_reinstated', before=None, after=None, delta=None)])
         modification['records'].append(removed)
+        prior = self.prior_snapshot()
+        prior['NIH'].append(['modification', 'old', dict(prior['NIH'][1][2], current_loss='0.00',
+                                                      earliest_date_impacted=None, latest_date_impacted=None)])
+        self.pin_legacy(prior)
         self.set_diff()
         gate.verify(self.approval(), self.inputs, self.fetch)
         removed['changes'][0]['after'] = '0.00'
