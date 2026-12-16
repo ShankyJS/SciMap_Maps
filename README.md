@@ -63,7 +63,7 @@ The demo uses the fictitious fixtures in `scripts/fixtures/row-comparison-demo/`
 - **Compared fields:** NIH `full_award_number`, `current_status`, the impact/reinstatement dates and three funding fields. NSF event `date`, `status` and `total_loss`. Dates must be ISO dates. Amounts are compared to the cent, so exponent spellings and sub-cent float residue are not changes. A null is not a zero.
 - **Output:** membership, award-number, status and date changes are listed. Funding-only changes, which affect many NIH rows each week, are counted and summarised. "Only in baseline/candidate" describes the two compared inputs, not new or deleted awards. A missing or incompatible baseline is reported as not available, never as "no changes".
 
-On real runs, pass `--baseline`, `--candidate` and a new private `--output` directory. Keys and values are written only there; the terminal shows counts. Use two compatible, validated weeks. These limits apply to this command only, not to the public release comparison.
+On real runs, pass `--baseline`, `--candidate` and a new private `--output` directory. Keys and values are written only there; the terminal shows counts. Do not compare real cleaned weeks until two independently retained, compatible validated weeks exist and reviewer access is verified. These limits apply to this command only, not to the public release comparison.
 
 ## Project Structure
 ```
