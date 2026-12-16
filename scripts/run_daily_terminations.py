@@ -430,6 +430,8 @@ def staging_handoff(env, inputs):
         pinned.add(name)
     gate.require(pinned == set(paths))
     gate.check_downloads(root, manifest, report)
+    diff = manifest['grant_diff']
+    gate.live_selection(gate.get, diff['baseline_release_id'], diff['baseline_manifest_sha256'])
     ready = root.parent / 'public'
     ready.mkdir()
     for path in allowed:

@@ -214,6 +214,12 @@ class StagingGateTests(unittest.TestCase):
             with self.subTest(field=field), patch.dict(self.receipt, {field: value}), self.assertRaises(ValueError):
                 gate.verify(self.approval(), self.inputs, self.fetch)
 
+    def test_receipt_cannot_substitute_the_production_pointer(self):
+        self.responses[PRODUCTION] = self.responses[SITE]
+        self.receipt.update(live_url=PRODUCTION, production_sha256=digest(self.responses[PRODUCTION]))
+        with self.assertRaises(ValueError):
+            gate.verify(self.approval(), self.inputs, self.fetch)
+
     def test_valid_manifest_digest_does_not_excuse_wrong_provenance(self):
         for key, source in [('candidate', 'scimap'), ('candidate', 'SciMap_Maps'),
                             ('candidate', 'report'), ('baseline', 'report')]:
@@ -463,8 +469,16 @@ class StagingGateTests(unittest.TestCase):
                        PUBLIC_TILE_LAYERS=json.dumps({'states': {'states': {'id': 'string'}}}),
                        PUBLIC_RELEASE_PATHS=json.dumps([report, 'institutions.json', tiles, *tables, *extra]), BUILT_MANIFEST_SHA256=digest(raw))
             baseline_urls = [self.base('live') + name for name in ('manifest.json', report, 'tables/grant_review.json')]
+            live = json.loads(self.responses[SITE])
+            moved = encode(dict(live, release_id='next', manifest_url=DATA + '/releases/next/manifest.json',
+                                manifest_sha256='c' * 64))
+            with patch.dict(self.responses, {SITE: moved}), self.assertRaises(ValueError):
+                daily.staging_handoff(env, inputs)
+            self.calls.clear()
             daily.staging_handoff(env, inputs)
-            self.assertEqual(self.calls, baseline_urls)
+            first_selection = self.calls[-1]
+            self.assertEqual(self.calls[:-1], baseline_urls)
+            self.assertEqual(first_selection.partition('?')[0], SITE)
             destination = Path(work) / 'review'
             env['RUNNER_TEMP'] = str(destination)
             root = Path(shutil.copytree(root.parent / 'public', destination / 'staging-1-1/release'))
@@ -619,12 +633,18 @@ class StagingGateTests(unittest.TestCase):
                 daily.staging_handoff(env, inputs)
             path.unlink()
             path.write_bytes(institutions)
+            for selection in (moved, encode(dict(live, release_id='next')), encode(dict(live, manifest_url='https://example.org/')),
+                              encode(dict(live, manifest_sha256='c' * 64)), b''):
+                with self.subTest(selection=selection), patch.dict(self.responses, {SITE: selection}), self.assertRaises(ValueError):
+                    daily.staging_handoff(env, inputs)
             for url in baseline_urls:
                 with self.subTest(url=url), patch.dict(self.responses, {url: self.responses[url] + b' '}), self.assertRaises(ValueError):
                     daily.staging_handoff(env, inputs)
             self.calls.clear()
             daily.staging_handoff(env, inputs)
-            self.assertEqual(self.calls, baseline_urls)
+            self.assertEqual(self.calls[:-1], baseline_urls)
+            self.assertEqual(self.calls[-1].partition('?')[0], SITE)
+            self.assertNotEqual(first_selection, self.calls[-1])
             self.assertEqual((root.parent / 'public/manifest.json').read_bytes(), raw)
 
     def test_daily_staging_only_posts_after_both_links_and_final_readback(self):
@@ -801,6 +821,14 @@ class StagingGateTests(unittest.TestCase):
         gate.verify(self.approval(), self.inputs, self.fetch)
         self.pin_snapshot(self.prior_snapshot())
         gate.verify(self.approval(), self.inputs, self.fetch)
+        active = dict(institutions=['University'], current=True, cumulative=True,
+                      current_dollars='100.00', cumulative_dollars='100.00')
+        unchanged = dict(field='current_loss', before='100.00', after='100.00', delta='0.00')
+        self.grants.append(dict(agency='NIH', grant_id='restored', category='modification', before=active,
+                                after=dict(active, current=False, current_dollars='0.00'),
+                                records=[dict(identity={'subgrant_id': None}, changes=[unchanged])]))
+        self.rejected(counts=dict(self.diff['counts'], modifications=2))
+        self.grants.pop()
         before['NIH']['current']['dollars'] = '50.01'
         before['combined']['current']['dollars'] = '70.10'
         self.rejected()
@@ -906,6 +934,19 @@ class StagingGateTests(unittest.TestCase):
         gate.verify(self.approval(), self.inputs, self.fetch)
         renamed[0]['changes'][0]['before'] = 'B'
         self.rejected()
+
+    def test_matching_noncanonical_grant_keys_and_legacy_deletions_fail(self):
+        insertion, _, deletion = self.grants
+        row = self.snapshot['NIH'][0]
+        for column, field, invalid in [(0, 'grant_id', ('12345.0', 'NA', ' padded')),
+                                       (1, 'subgrant_id', ('', 'NA', '1 '))]:
+            original = row[column]
+            for value in invalid:
+                for grant in (insertion, deletion):
+                    row[column] = value if grant is insertion else original
+                    target = grant if column == 0 else grant['records'][0]['identity']
+                    with self.subTest(field=field, value=value, category=grant['category']), patch.dict(target, {field: value}):
+                        self.rejected()
 
     def test_changes_agree_with_snapshot_and_absent_sides(self):
         insertion, modification, deletion = self.grants

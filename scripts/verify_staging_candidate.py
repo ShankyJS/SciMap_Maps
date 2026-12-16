@@ -10,7 +10,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
-from compare_termination_rows import AGENCIES, CENT
+from compare_termination_rows import AGENCIES, CENT, _identity
 from select_published_termination_release import PUBLIC_BASE, RefuseRedirects, STAGING_PUBLIC_BASE, TARGETS
 from termination_notifications import release_name
 from termination_reviews import staging_links
@@ -139,6 +139,16 @@ def check_receipt_outputs(record, report):
         require(matches(digest, SHA) and digest == record[f'{agency}_sha256'])
 
 
+def live_selection(fetch, release_id, digest):
+    raw = fetch(f'{SITE}?verify={uuid4().hex}')
+    live = parse(raw)
+    require(type(live['schema_version']) is int and live['schema_version'] == 1
+            and live['release_id'] == release_id
+            and live['manifest_url'] == f'{PUBLIC_BASE}/releases/{release_id}/manifest.json'
+            and live['manifest_sha256'] == digest)
+    return raw
+
+
 def verify(env, inputs, fetch=get):
     require(set(inputs) == {'maps_sha', 'website_sha'})
     receipt = parse(checked(env['STAGING_RECEIPT'].encode(), env['APPROVED_SHA256']))
@@ -150,26 +160,24 @@ def verify(env, inputs, fetch=get):
             and receipt['channel'] == '#scimap-alerts-staging'
             and receipt['operations'] == TARGETS['staging'].operations_origin
             and receipt['staging_route_verified'] is True and receipt['preview_verified'] is True
-            and receipt['live_url'] in (SITE, PRODUCTION)
+            and receipt['live_url'] == SITE
             and re.fullmatch('[0-9a-f]{64}', receipt['diff_sha256'])
             and re.fullmatch('[0-9a-f]{8}', receipt['deployment']))
     for repo, revision in ((MAPS, inputs['maps_sha']), (WEBSITE, inputs['website_sha'])):
         require(re.fullmatch('[0-9a-f]{40}', revision) and revision == receipt[repo])
         require(parse(fetch(f'https://api.github.com/repos/{repo}/commits/{revision}'))['sha'] == revision)
 
-    def selections():
-        values = {}
-        for url, key in ((SITE, 'site_sha256'), (PRODUCTION, 'production_sha256'), (LATEST, 'latest_sha256')):
-            values[url] = checked(fetch(f'{url}?verify={uuid4().hex}'), receipt[key])
-        return parse(values[receipt['live_url']])
-
-    live = selections()
     baseline = receipt['baseline']
     candidate = receipt['candidate']
     before, after = baseline['release_id'], candidate['release_id']
-    require(live['schema_version'] == 1 and live['release_id'] == before != after
-            and live['manifest_url'] == f'{PUBLIC_BASE}/releases/{before}/manifest.json'
-            and live['manifest_sha256'] == baseline['manifest_sha256'])
+    require(before != after)
+
+    def selections():
+        checked(live_selection(fetch, before, baseline['manifest_sha256']), receipt['site_sha256'])
+        for url, key in ((PRODUCTION, 'production_sha256'), (LATEST, 'latest_sha256')):
+            checked(fetch(f'{url}?verify={uuid4().hex}'), receipt[key])
+
+    selections()
     manifest, raw, report = release(after, candidate['manifest_sha256'], fetch)
     check_receipt_outputs(candidate, report)
     diff = manifest['grant_diff']
@@ -341,10 +349,10 @@ def check_release(manifest, release_id, read, *, baseline=False):
     return report
 
 
-def component_ok(spec, component):
-    if spec.allowed_kinds is None:
-        return nullable_text(component)
-    return isinstance(component, str) and component in spec.allowed_kinds
+def check_identity(spec, grant, component):
+    require(isinstance(grant, str) and nullable_text(component))
+    key, _ = _identity(spec, {'grant_id': grant, spec.key[1]: component or ''})
+    require(key == (grant, component))
 
 
 def check_snapshot(snapshot):
@@ -356,7 +364,7 @@ def check_snapshot(snapshot):
         for row in rows:
             require(isinstance(row, list) and len(row) == 3)
             grant, component, values = row
-            require(isinstance(grant, str) and grant.strip() and component_ok(AGENCY[agency], component))
+            check_identity(AGENCY[agency], grant, component)
             components = index[agency].setdefault(grant, {})
             require(component not in components)
             components[component] = values
@@ -411,9 +419,9 @@ def check_records(row, components, live):
     require(isinstance(records, list) and records)
     for record in records:
         require(isinstance(record, dict) and record.keys() == {'identity', 'changes'}
-                and isinstance(record['identity'], dict) and record['identity'].keys() == {identity}
-                and component_ok(spec, record['identity'][identity]))
+                and isinstance(record['identity'], dict) and record['identity'].keys() == {identity})
         component = record['identity'][identity]
+        check_identity(spec, row['grant_id'], component)
         require(component not in seen)
         seen.add(component)
         values = components.get(component, {})
@@ -518,7 +526,7 @@ def comparison(manifest, read, fetch):
     for row in rows:
         require(isinstance(row, dict) and row.keys() == {'agency', 'grant_id', 'category', 'before', 'after', 'records'})
         key = row['agency'], row['grant_id']
-        require(key[0] in ('NIH', 'NSF') and isinstance(key[1], str) and key[1].strip() and key not in seen)
+        require(key[0] in AGENCY and isinstance(key[1], str) and key not in seen)
         seen.add(key)
         agency, grant = key
         components = snapshot[agency].pop(grant, {})
@@ -542,9 +550,7 @@ def comparison(manifest, read, fetch):
                         balance = balances[side][group][scope]
                         if balance is not None:
                             balances[side][group][scope] = None if amount is None else balance - Decimal(amount)
-        # A title or date edit changes the records but not the impact summary in before/after.
-        require(category != 'modification' or row['before'] != row['after'] or any(
-            change['before'] != change['after'] for record in row['records'] for change in record['changes']))
+        require(category != 'modification' or previous != components)
     require(all(type(count) is int for count in diff['counts'].values()) and counts == diff['counts'])
     require(baseline is None or baseline == snapshot)
     for scope in ('current', 'cumulative'):

@@ -91,8 +91,9 @@ fixture in `scripts/test_verify_staging_candidate.py` for field types:
 - `site_sha256`, `production_sha256`, `latest_sha256`: raw response digests
   of the site's `/termination-selection.json`, data origin's
   `website-release.json` and `latest-validated.json`. `live_url` is the
-  verified deployed selection URL, either `https://scienceimpacts.org/termination-selection.json`
-  or `https://data.scienceimpacts.org/terminations/website-release.json`.
+  fixed site selector `https://scienceimpacts.org/termination-selection.json`.
+  Before artifact upload, before staging publication and at review, a fresh
+  read must match the baseline release ID, canonical manifest URL and digest.
   Never infer it from recency. All three are rechecked after both previews.
 - `baseline`, `candidate`: each has `release_id`, `manifest_sha256`,
   `nih_sha256` and `nsf_sha256` (cleaned CSV digests from the manifest-pinned
