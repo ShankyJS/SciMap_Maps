@@ -80,7 +80,7 @@ class GrantDiffTests(unittest.TestCase):
 
     def prepare(self, old, side='candidate', totals=None):
         with patch.object(diff, 'load_baseline', return_value=('synthetic-baseline', 'a' * 64, totals, old)):
-            diff.prepare(self.root / side, self.release, self.outputs(side), online=True)
+            diff.prepare(self.root / side, self.release, self.outputs(side))
 
     def comparison(self):
         manifest = json.loads(self.manifest_path.read_bytes())
@@ -101,7 +101,18 @@ class GrantDiffTests(unittest.TestCase):
         snapshot = (self.release / 'tables/grant_review.json').read_bytes()
         self.assertEqual(body['artifacts']['tables']['grant_review'], {
             'path': 'tables/grant_review.json', 'bytes': len(snapshot), 'sha256': sha256(snapshot).hexdigest()})
-        self.assertEqual(json.loads(snapshot), self.snapshot('candidate'))
+        records = json.loads(snapshot)
+        self.assertIn(['SYN-NIH-0002', None, {
+            'full_award_number': 'SYNTH-1-0002-01', 'current_status': 'reinstated',
+            'earliest_date_impacted': '2025-05-02', 'latest_date_impacted': '2025-05-02',
+            'date_reinstated': '2026-10-14', 'obligated_at_disruption': '300000.00',
+            'spent_at_disruption': '120000.00', 'current_loss': '180000.00',
+            'org_name': 'Synthetic University',
+        }], records['NIH'])
+        self.assertIn(['SYN-NSF-0002', 'reinstatement_date', {
+            'date': '2026-10-16', 'status': 'reinstated', 'total_loss': '-150000.00',
+            'org_name': 'Synthetic University',
+        }], records['NSF'])
         self.assertNotIn('not review data', self.manifest_path.read_text() + snapshot.decode())
         rows = (self.release / 'tables/grant_changes.json').read_bytes()
         self.assertEqual(body['artifacts']['tables']['grant_changes'], {
@@ -206,7 +217,7 @@ class GrantDiffTests(unittest.TestCase):
 
         load = diff.load_baseline
         with patch.object(diff, 'load_baseline', side_effect=lambda: load(get=missing)):
-            diff.prepare(self.root / 'candidate', self.release, self.outputs('candidate'), online=True)
+            diff.prepare(self.root / 'candidate', self.release, self.outputs('candidate'))
         result = json.loads(self.manifest_path.read_bytes())['grant_diff']
         self.assertEqual(result['reason'], 'public_baseline_unavailable')
         self.assertIsNone(result['baseline_release_id'])
@@ -240,19 +251,6 @@ class GrantDiffTests(unittest.TestCase):
         self.assertEqual(result['counts'], {'modifications': 0, 'insertions': 0, 'deletions': 0})
         self.assertEqual(json.loads((self.release / 'tables/grant_changes.json').read_bytes()), [])
 
-    def test_offline_build_only_needs_local_totals(self):
-        log = io.StringIO()
-        with patch.object(diff, 'load_baseline') as load, redirect_stderr(log):
-            diff.prepare(self.root / 'missing', self.release, {})
-        load.assert_not_called()
-        self.assertEqual(log.getvalue(), '')
-        result = json.loads(self.manifest_path.read_bytes())['grant_diff']
-        self.assertEqual(result['totals']['after'], EXPECTED_TOTALS)
-        self.assertEqual(result['status'], 'not_available')
-        self.assertEqual(result['reason'], 'public_baseline_unavailable')
-        self.assertFalse((self.release / 'tables').exists())
-        self.assertEqual(json.loads(self.manifest_path.read_bytes())['artifacts']['tables'], {})
-
     def test_public_reads_retry_only_transient_failures(self):
         url = 'https://data.example.org/manifest.json'
 
@@ -280,7 +278,7 @@ class GrantDiffTests(unittest.TestCase):
                 opener.return_value.open.side_effect = error
                 log = io.StringIO()
                 with redirect_stderr(log):
-                    diff.prepare(self.root / 'candidate', self.release, self.outputs('candidate'), online=True)
+                    diff.prepare(self.root / 'candidate', self.release, self.outputs('candidate'))
                 self.assertEqual(opener.return_value.open.call_count, attempts)
                 self.assertEqual(log.getvalue(), 'grant comparison: public baseline unavailable (HTTPError)\n')
 

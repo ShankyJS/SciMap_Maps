@@ -83,7 +83,8 @@ class DailyTests(unittest.TestCase):
                 }
                 if summary_release is not None:
                     manifest['review_summary'] = {'schema_version': 1, 'release_id': summary_release}
-                (root / 'run/release/manifest.json').write_text(json.dumps(manifest))
+                self.builder_manifest = json.dumps(manifest).encode()
+                (root / 'run/release/manifest.json').write_bytes(self.builder_manifest)
             if log.stem == 'publish':
                 (root / 'run/upload-record.json').write_text(json.dumps({
                     'status': 'published', 'release_id': RELEASE_ID,
@@ -135,8 +136,10 @@ class DailyTests(unittest.TestCase):
                     daily.run(args, executor)
             else:
                 daily.run(args, executor)
-            if not publish and not compare_live:
+            if (not publish or historical) and not compare_live:
                 baseline.assert_not_called()
+                if not fail:
+                    self.assertEqual((root / 'run/release/manifest.json').read_bytes(), self.builder_manifest)
             self.messages = [call.args[1] for call in send.call_args_list if call.args[1]]
             if fail:
                 self.assertIn('Hold publication', self.messages[-1])
@@ -180,8 +183,8 @@ class DailyTests(unittest.TestCase):
         self.assertIn('test build finished', self.messages[-1])
         self.assert_grant_tables(Path(dict(commands)['build'][-1]))
 
-    def test_account_only_historical_upload_compares_live_snapshot_without_selecting(self):
-        calls, commands, _ = self.exercise(historical=True,
+    def test_account_only_historical_upload_explicitly_compares_without_selecting(self):
+        calls, commands, _ = self.exercise(historical=True, compare_live=True,
                                            review_config={'R2_ENDPOINT': '', 'R2_ACCOUNT_ID': 'abc123'})
         self.assertNotIn(('latest', True), calls)
         self.assertFalse(self.requests)
@@ -275,7 +278,8 @@ class DailyTests(unittest.TestCase):
                 self.assertEqual(self.requests, [])
 
     def test_historical_publication_skips_pointer(self):
-        calls, _, report = self.exercise(historical=True, coverage_warning=False)
+        calls, commands, report = self.exercise(historical=True, coverage_warning=False)
+        self.assertFalse((Path(dict(commands)['publish'][2]) / 'tables').exists())
         self.assertEqual(calls[-2:], [('publish', True), ('retain-upload-record', True)])
         self.assertEqual(self.requests, [])
         self.assertNotIn('review_request', report)

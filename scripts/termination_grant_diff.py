@@ -322,26 +322,25 @@ def require_comparison(manifest, read):
     return result
 
 
-def prepare(analysis: Path, release: Path, outputs, *, online=False):
+def prepare(analysis: Path, release: Path, outputs):
     """Augment the built manifest before the existing publisher hashes it."""
     path = release / 'manifest.json'
     manifest = json.loads(path.read_text())
     candidate = None
     old_id, old_digest, before_totals, before = None, None, None, None
-    if online:
-        try:
-            old_id, old_digest, before_totals, before = load_baseline()
-        except INPUT_ERRORS as error:
-            log_unavailable('public baseline', error)
-        try:
-            candidate = snapshot(analysis, manifest['as_of'], manifest['reporting_week'], outputs)
-        except INPUT_ERRORS as error:
-            log_unavailable('candidate snapshot', error)
+    try:
+        old_id, old_digest, before_totals, before = load_baseline()
+    except INPUT_ERRORS as error:
+        log_unavailable('public baseline', error)
+    try:
+        candidate = snapshot(analysis, manifest['as_of'], manifest['reporting_week'], outputs)
+    except INPUT_ERRORS as error:
+        log_unavailable('candidate snapshot', error)
     result = {
         'schema_version': SCHEMA_VERSION, 'baseline_release_id': old_id,
         'baseline_manifest_sha256': old_digest,
         'candidate_release_id': manifest['release_id'], 'status': 'not_available',
-        'reason': ('candidate_snapshot_unavailable' if online and candidate is None else
+        'reason': ('candidate_snapshot_unavailable' if candidate is None else
                    'baseline_snapshot_unavailable' if old_id else 'public_baseline_unavailable'),
         'totals': {'before': before_totals, 'after': org_totals(manifest, lambda p: (release / p).read_bytes())},
         'counts': None,

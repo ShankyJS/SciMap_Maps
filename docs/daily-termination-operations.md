@@ -56,10 +56,9 @@ selected manifest and its organization downloads by SHA-256. Neither the
 separate `website-release.json` rollback/test marker nor `latest-validated`
 is a fallback. Brief network failures are retried. For caught read or comparison
 errors, the private run log names the affected part and exception type.
-By default a local build reports candidate totals only and writes neither grant
-table. Pass `--compare-live` to read the public selection and build the same
-grant tables as `--publish` without credentials, uploads or pointer changes.
-`--publish` implies the comparison. See [daily review configuration](daily-terminations-runbook.md#enable-daily-slack-review-cards).
+Daily `--publish` runs compare automatically. Local builds and historical
+uploads preserve the builder manifest and skip live comparison unless you pass
+`--compare-live`. This flag alone does not upload or change pointers. See [daily review configuration](daily-terminations-runbook.md#enable-daily-slack-review-cards).
 
 **At website cutover:** update `PUBLIC_SELECTION` in `scripts/termination_grant_diff.py`
 and its selection test together with production `VITE_TERMINATION_SELECTION_URL`.
