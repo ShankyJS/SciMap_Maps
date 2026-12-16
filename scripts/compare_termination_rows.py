@@ -21,10 +21,14 @@ Funding fields move on many rows every week, so funding-only differences are
 summarised as counts and a distribution; the rows listed individually are
 membership, award-number, status and date changes.
 
-The tool is read-only and offline. It is not wired into the daily workflow or
-any release. Real comparisons write keys and values only to a new private
-``--output`` directory; ``--demo`` runs the bundled synthetic fixtures, whose
-IDs and values are fictitious.
+This command is read-only and offline, and the daily workflow does not run it.
+Real comparisons write keys and values only to a new private ``--output``
+directory. ``termination_grant_diff.py`` reuses the field list and row reader
+for the public release comparison described in
+``docs/daily-termination-operations.md``.
+
+``--demo`` runs the bundled synthetic fixtures, whose IDs and values are
+fictitious.
 """
 
 from __future__ import annotations

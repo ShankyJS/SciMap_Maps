@@ -21,7 +21,8 @@ RELEASE_ID = '2026-10-26-daily-20261026T131500Z-1234abcd'
 class DailyTests(unittest.TestCase):
     def exercise(self, fail=None, publish=True, historical=False, *, reference_match=False,
                  data_warning=False, coverage_warning=True, summary_release=RELEASE_ID,
-                 review_config=None, review_response=201, alert_delivered=True):
+                 review_config=None, review_response=201, alert_delivered=True, grant_snapshot=True,
+                 compare_live=False, review_failure=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -29,10 +30,14 @@ class DailyTests(unittest.TestCase):
         website.mkdir(parents=True)
         for name in ('build_termination_release.py', 'publish_termination_release.py', 'select_termination_release.py'):
             (website / name).touch()
-        args = argparse.Namespace(as_of='2026-10-26', scimap=website.parent, output=root / 'run',
-            notify=True, release_id=RELEASE_ID, source_snapshot=None, source_baseline=root,
-            county_commute=root / 'county', district_commute=root / 'district', reference_output=root,
-            release_python='python', publish=publish, historical=historical)
+        public_read = self.public_snapshot(root / 'run/release')
+        flags = [flag for flag, enabled in (('--publish', publish), ('--historical', historical),
+                                            ('--compare-live', compare_live)) if enabled]
+        args = daily.parse_args(['--as-of', '2026-10-26', '--scimap', str(website.parent),
+            '--output', str(root / 'run'), '--notify', '--release-id', RELEASE_ID,
+            '--source-baseline', str(root), '--county-commute', str(root / 'county'),
+            '--district-commute', str(root / 'district'), '--reference-output', str(root),
+            '--release-python', 'python', *flags])
         calls = []
         commands = []
 
@@ -43,7 +48,17 @@ class DailyTests(unittest.TestCase):
                 raise RuntimeError('Institution Example has material loss with zero grants')
             if log.stem == 'science':
                 (root / 'run/analysis').mkdir()
+                outputs = {}
+                if grant_snapshot:
+                    for spec in daily.grant_diff.FIELDS:
+                        row = {'grant_id': 'demo', 'date_status': 'termination_date', 'date': '2026-10-01',
+                               'earliest_date_impacted': '2026-10-01', 'latest_date_impacted': '2026-10-01'}
+                        columns = spec.required_columns
+                        body = (','.join(columns) + '\n' + ','.join(row.get(c, '') for c in columns) + '\n').encode()
+                        (root / 'run/analysis' / spec.filename).write_bytes(body)
+                        outputs[spec.filename] = {'sha256': sha256(body).hexdigest()}
                 (root / 'run/analysis/run-report.json').write_text(json.dumps({
+                    'outputs': outputs,
                     'status': 'passed',
                     'validation': {'mode': 'enforce', 'status': 'passed', 'errors': [],
                                    'warnings': ['Example warning'] if data_warning else [], 'checks': []},
@@ -55,8 +70,10 @@ class DailyTests(unittest.TestCase):
             if log.stem == 'build':
                 (root / 'run/release').mkdir()
                 manifest = {
-                    'release_id': RELEASE_ID,
+                    'schema_version': 1, 'release_id': RELEASE_ID,
                     'as_of': '2026-10-26',
+                    'reporting_week': '2026-10-23',
+                    'artifacts': {'tables': {}},
                     'sources': {'freshness': {
                         'nih_v3_terminations.csv': {'latest_event_on_or_before_as_of': '2026-10-22', 'rows': 5736},
                         'nsf_terminations.csv': {'latest_event_on_or_before_as_of': '2026-05-13', 'rows': 2018},
@@ -66,7 +83,8 @@ class DailyTests(unittest.TestCase):
                 }
                 if summary_release is not None:
                     manifest['review_summary'] = {'schema_version': 1, 'release_id': summary_release}
-                (root / 'run/release/manifest.json').write_text(json.dumps(manifest))
+                self.builder_manifest = json.dumps(manifest).encode()
+                (root / 'run/release/manifest.json').write_bytes(self.builder_manifest)
             if log.stem == 'publish':
                 (root / 'run/upload-record.json').write_text(json.dumps({
                     'status': 'published', 'release_id': RELEASE_ID,
@@ -79,7 +97,8 @@ class DailyTests(unittest.TestCase):
                 'R2_SECRET_ACCESS_KEY': 'test-secret',
                 'R2_ENDPOINT': 'https://example.invalid',
             }
-        publish_env.update(SCIMAP_OPERATIONS_URL='', SCIMAP_REVIEW_API_TOKEN='', SCIMAP_REVIEW_CARDS_ENABLED='true')
+        publish_env.update(SCIMAP_OPERATIONS_URL='', SCIMAP_REVIEW_API_TOKEN='', SCIMAP_REVIEW_CARDS_ENABLED='true',
+                           SCIMAP_PRODUCTION_REVIEWER_IDS='U33333333,U11111111,U22222222', GITHUB_EVENT_NAME='schedule')
         publish_env.update(review_config if review_config is not None else {
             'SCIMAP_OPERATIONS_URL': 'https://ops.example.org', 'SCIMAP_REVIEW_API_TOKEN': 'test-review-token',
         })
@@ -87,9 +106,15 @@ class DailyTests(unittest.TestCase):
         publish_env.update(GITHUB_OUTPUT=str(output), GITHUB_SERVER_URL='https://github.com',
                            GITHUB_REPOSITORY='scienceimpacts/SciMap_Maps', GITHUB_RUN_ID='123')
         with (patch.dict(daily.os.environ, publish_env),
+              patch.object(daily.grant_diff, 'build_opener') as baseline,
+              patch.object(daily.grant_diff, 'sleep'),
+              patch.object(daily.grant_diff, 'org_totals', return_value={
+                  agency: {model: {'grants': 0, 'dollars': '0.00'} for model in ('current', 'cumulative')}
+                  for agency in daily.grant_diff.ORG_DOWNLOADS}),
               patch.object(daily.alerts, 'webhook_from_env', return_value='test'),
               patch.object(daily.alerts, 'send', return_value=alert_delivered) as send,
               patch.object(daily.reviews, 'build_opener') as opener):
+            baseline.return_value.open.side_effect = public_read
             self.requests = []
             response = opener.return_value.open.return_value
             response.__enter__.return_value.status = 201
@@ -106,11 +131,15 @@ class DailyTests(unittest.TestCase):
             if fail:
                 with self.assertRaises(RuntimeError):
                     daily.run(args, executor)
-            elif review_response != 201:
+            elif review_response != 201 or review_failure:
                 with self.assertRaises(daily.reviews.ReviewRequestError):
                     daily.run(args, executor)
             else:
                 daily.run(args, executor)
+            if (not publish or historical) and not compare_live:
+                baseline.assert_not_called()
+                if not fail:
+                    self.assertEqual((root / 'run/release/manifest.json').read_bytes(), self.builder_manifest)
             self.messages = [call.args[1] for call in send.call_args_list if call.args[1]]
             if fail:
                 self.assertIn('Hold publication', self.messages[-1])
@@ -120,6 +149,55 @@ class DailyTests(unittest.TestCase):
         if self.requests:
             self.manifest_sha = sha256((root / 'run/release/manifest.json').read_bytes()).hexdigest()
         return calls, commands, report
+
+    def public_snapshot(self, release):
+        diff = daily.grant_diff
+        old = json.dumps({spec.agency: [['old', 'termination_date' if spec.agency == 'NSF' else None,
+                                        {field.name: None for field in spec.fields}]]
+                          for spec in diff.FIELDS}).encode()
+        manifest = json.dumps({'schema_version': 1, 'release_id': 'live', 'reporting_week': '2026-10-23',
+                               'grant_diff': {'schema_version': 1}, 'artifacts': {'tables': {'grant_review': {
+                                   'path': 'tables/grant_review.json', 'bytes': len(old),
+                                   'sha256': sha256(old).hexdigest()}}}}).encode()
+        base = 'https://data.scienceimpacts.org/terminations/releases/live'
+        selection = json.dumps({'schema_version': 1, 'release_id': 'live', 'manifest_url': f'{base}/manifest.json',
+                                'manifest_sha256': sha256(manifest).hexdigest()}).encode()
+        bodies = {'https://scienceimpacts.org/termination-selection.json': selection,
+                  f'{base}/manifest.json': manifest, f'{base}/tables/grant_review.json': old}
+
+        def public_read(request, timeout):
+            prefix = f'{diff.PUBLIC_BASE}/releases/{RELEASE_ID}/'
+            body = ((release / request.full_url[len(prefix):]).read_bytes()
+                    if request.full_url.startswith(prefix) else bodies[request.full_url])
+            response = io.BytesIO(body)
+            response.headers = {'Content-Length': str(len(body))}
+            return response
+
+        return public_read
+
+    def test_compare_live_builds_public_tables_without_publishing(self):
+        calls, commands, report = self.exercise(publish=False, compare_live=True)
+        self.assertEqual(calls, [('capture', False), ('science', False), ('build', False)])
+        self.assertFalse(report['publish'])
+        self.assertFalse(self.requests)
+        self.assertIn('test build finished', self.messages[-1])
+        self.assert_grant_tables(Path(dict(commands)['build'][-1]))
+
+    def test_account_only_historical_upload_explicitly_compares_without_selecting(self):
+        calls, commands, _ = self.exercise(historical=True, compare_live=True,
+                                           review_config={'R2_ENDPOINT': '', 'R2_ACCOUNT_ID': 'abc123'})
+        self.assertNotIn(('latest', True), calls)
+        self.assertFalse(self.requests)
+        self.assertIn('https://abc123.r2.cloudflarestorage.com', dict(commands)['retain-upload-record'])
+        self.assert_grant_tables(Path(dict(commands)['publish'][2]))
+
+    def assert_grant_tables(self, release):
+        manifest = json.loads((release / 'manifest.json').read_bytes())
+        public = manifest['grant_diff']
+        self.assertEqual(public['counts'], {'insertions': 2, 'deletions': 2, 'modifications': 0})
+        self.assertEqual(len(json.loads((release / 'tables/grant_changes.json').read_bytes())), 4)
+        self.assertEqual(manifest['artifacts']['tables']['grant_review']['sha256'],
+                         sha256((release / 'tables/grant_review.json').read_bytes()).hexdigest())
 
     def run_with(self, executor, publish_env, publish=True):
         tmp = tempfile.TemporaryDirectory()
@@ -132,7 +210,7 @@ class DailyTests(unittest.TestCase):
         args = argparse.Namespace(as_of='2026-10-26', scimap=website.parent, output=root / 'run',
             notify=True, release_id='test', source_snapshot=None, source_baseline=root,
             county_commute=root / 'county', district_commute=root / 'district', reference_output=root,
-            release_python='python', publish=publish, historical=False)
+            release_python='python', publish=publish, historical=False, compare_live=False)
         with patch.dict(daily.os.environ, publish_env), patch.object(daily.alerts, 'webhook_from_env', return_value='test'), patch.object(daily.alerts, 'send') as send:
             with self.assertRaises(RuntimeError):
                 daily.run(args, executor)
@@ -142,8 +220,9 @@ class DailyTests(unittest.TestCase):
         self.assertFalse((root / 'run/selection-record.json').exists())
         return report, message
 
-    def test_success_publishes_then_advances_latest_only(self):
+    def test_schedule_publishes_then_advances_latest_only(self):
         calls, commands, report = self.exercise()
+        self.assert_grant_tables(Path(dict(commands)['publish'][2]))
         self.assertEqual([name for name, _ in calls], ['capture', 'science', 'build', 'publish', 'retain-upload-record', 'latest'])
         self.assertEqual([credentials for _, credentials in calls], [False, False, False, True, True, True])
         self.assertEqual(report['status'], 'passed')
@@ -160,6 +239,7 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(json.loads(request.data), {
             'releaseId': RELEASE_ID,
             'manifestSha256': self.manifest_sha,
+            'reviewerIds': ['U33333333', 'U11111111', 'U22222222'],
             'dataCutoff': '2026-10-26',
             'previewUrl': f'https://terminations-candidate.scimap.pages.dev/grants?release={RELEASE_ID}',
             'comparisonUrl': f'https://scienceimpacts.org/review/{RELEASE_ID}',
@@ -198,26 +278,37 @@ class DailyTests(unittest.TestCase):
                 self.assertEqual(self.requests, [])
 
     def test_historical_publication_skips_pointer(self):
-        calls, _, report = self.exercise(historical=True, coverage_warning=False)
+        calls, commands, report = self.exercise(historical=True, coverage_warning=False)
+        self.assertFalse((Path(dict(commands)['publish'][2]) / 'tables').exists())
         self.assertEqual(calls[-2:], [('publish', True), ('retain-upload-record', True)])
         self.assertEqual(self.requests, [])
         self.assertNotIn('review_request', report)
         self.assertEqual(self.messages, [])
 
     def test_local_default_never_publishes(self):
-        calls, _, _ = self.exercise(publish=False)
+        calls, commands, _ = self.exercise(publish=False, grant_snapshot=True)
+        tables = Path(dict(commands)['build'][-1]) / 'tables'
+        for name in ('grant_changes.json', 'grant_review.json'):
+            self.assertFalse((tables / name).exists())
         self.assertEqual(calls[-1][0], 'build')
         self.assertIn('test build finished', self.messages[-1])
         self.assertNotIn('/review/', '\n'.join(self.messages))
         self.assertEqual(self.requests, [])
 
-    def test_published_candidate_without_its_own_summary_omits_review_link(self):
-        for summary_release in (None, 'different-release'):
-            with self.subTest(summary_release=summary_release):
-                self.exercise(summary_release=summary_release, coverage_warning=False)
-                self.assertEqual(self.messages, [])
-                request, = self.requests
-                self.assertNotIn('comparisonUrl', json.loads(request.data))
+    def test_review_requires_matching_summary_and_grant_tables(self):
+        for options in ({'summary_release': None}, {'summary_release': 'other'}, {'grant_snapshot': False}):
+            with self.subTest(options=options):
+                _, _, report = self.exercise(review_failure=True, **options)
+                self.assertEqual(report['failed_stage'], 'review-request')
+                self.assertFalse(self.requests)
+
+    def test_review_refuses_changed_live_baseline(self):
+        original = daily.grant_diff.live_selection
+        with patch.object(daily.grant_diff, 'live_selection',
+                          side_effect=lambda get=None: original(get) if get else ('live', 'b' * 64)):
+            _, _, report = self.exercise(review_failure=True)
+        self.assertFalse(self.requests)
+        self.assertIn('no longer live', report['review_request_error'])
 
     def test_review_cards_require_explicit_opt_in_even_with_credentials(self):
         for value in ('', 'false', 'TRUE', ' true '):
@@ -233,17 +324,13 @@ class DailyTests(unittest.TestCase):
                 self.assertEqual(self.requests, [])
                 self.assertEqual(self.messages, [])
 
-    def test_review_skips_when_either_setting_missing(self):
+    def test_enabled_review_fails_when_either_setting_missing(self):
         for config in ({'SCIMAP_OPERATIONS_URL': 'https://ops.example.org'},
                        {'SCIMAP_REVIEW_API_TOKEN': 'test-review-token'}):
             with self.subTest(config=config):
-                _, _, report = self.exercise(review_config=config, coverage_warning=False)
-                self.assertEqual(self.requests, [])
-                self.assertEqual(report['status'], 'passed')
-                self.assertEqual(report['review_request'], 'skipped_unconfigured')
-                self.assertEqual(report['stages'][-1], {'stage': 'review-request', 'status': 'skipped'})
-                self.assertEqual(self.messages, [])
-                self.assertEqual(self.slack_output, '')
+                _, _, report = self.exercise(review_config=config, review_failure=True)
+                self.assertFalse(self.requests)
+                self.assertEqual(report['failed_stage'], 'review-request')
 
     def test_review_refusal_fails_the_run_without_undoing_publish(self):
         for delivered in (True, False):
@@ -288,6 +375,7 @@ class DailyTests(unittest.TestCase):
             'R2_ENDPOINT': 'https://example.r2.cloudflarestorage.com',
             'SCIMAP_ALERT_WEBHOOK_URL': 'https://hooks.slack.com/services/example',
             'SCIMAP_REVIEW_API_TOKEN': 'test-review-token',
+            'SCIMAP_PRODUCTION_REVIEWER_IDS': 'private',
         }):
             plain = daily.child_environment()
             publishing = daily.child_environment(True)
@@ -297,6 +385,8 @@ class DailyTests(unittest.TestCase):
         self.assertNotIn('SCIMAP_ALERT_WEBHOOK_URL', publishing)
         self.assertNotIn('SCIMAP_REVIEW_API_TOKEN', plain)
         self.assertNotIn('SCIMAP_REVIEW_API_TOKEN', publishing)
+        self.assertNotIn(daily.reviews.REVIEWERS_ENV, plain)
+        self.assertNotIn(daily.reviews.REVIEWERS_ENV, publishing)
         self.assertNotIn('AWS_ACCESS_KEY_ID', publishing)
         self.assertNotIn('AWS_SECRET_ACCESS_KEY', publishing)
         self.assertEqual(publishing['R2_ACCESS_KEY_ID'], 'access')
