@@ -36,12 +36,15 @@ not measured. The first manual run below is how the team confirms they fit.
 
 Use the `clvcooke/scimap` checkout `ref` in the `candidate` job of the
 [daily workflow](../.github/workflows/daily-terminations.yml) for daily release tooling. The
-builder emits a public projection instead of the raw run report. The daily card requires a
+builder emits a public projection instead of the raw run report. The daily workflow
+passes that report to the publisher with `--scientific-report`.
+
+The production review card requires a
 [verified grant comparison](daily-termination-operations.md#grant-comparison-for-release-review-s01-57-t06-t08-t10).
-When `review_summary` is absent, the card derives the comparison link from
-`grant_diff.candidate_release_id`. If present, `review_summary` must use schema
-version 1 and its `release_id` must match the candidate; there is no fallback.
-It links to the candidate map and
+To include the comparison link, the sender checks that `review_summary.release_id`
+matches the candidate. Only when `review_summary` is absent does it check
+`grant_diff.candidate_release_id` instead. The object used for the link must
+have schema version 1. The card links to the candidate map and
 `https://scienceimpacts.org/review/<release-id>`. The workflow still uses
 committed `data/` as its schema baseline, not a verified prior upstream capture.
 Source column changes are therefore reported as `not_compared`.
