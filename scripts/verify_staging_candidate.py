@@ -1,6 +1,7 @@
 """Read-only check of an independently approved staging review receipt."""
 import csv
 import hashlib
+import io
 import json
 import math
 import re
@@ -14,7 +15,9 @@ from compare_termination_rows import AGENCIES, CENT, _identity
 from select_published_termination_release import PUBLIC_BASE, RefuseRedirects, STAGING_PUBLIC_BASE, TARGETS
 from termination_notifications import release_name
 from termination_reviews import staging_links
-from validate_termination_outputs import AGENCIES as SUFFIXES, GEO_MEASURES, LEVEL_KEYS, ORG_KEY, SOURCE_CONTRACT, reporting_week
+from validate_termination_outputs import (
+    AGENCIES as SUFFIXES, BASE_MEASURES, GEO_MEASURES, LEVEL_KEYS, ORG_KEY, SOURCE_CONTRACT, close, reporting_week,
+)
 
 MAPS = 'scienceimpacts/SciMap_Maps'
 WEBSITE = 'clvcooke/scimap'
@@ -37,6 +40,7 @@ MANIFEST_KEYS = set('approval_candidate artifacts as_of code created_at grant_di
 AGENCY = {spec.agency: spec for spec in AGENCIES}
 FIELDS = {spec.agency: {field.name for field in spec.fields} | {'org_name'} for spec in AGENCIES}
 MONETARY = {spec.agency: {field.name for field in spec.fields if field.kind == 'money'} for spec in AGENCIES}
+DATES = {spec.agency: {field.name for field in spec.fields if field.kind == 'date'} for spec in AGENCIES}
 TOTAL = {'grants': int, 'dollars': r'-?[0-9]+\.[0-9]{2}'}
 TOTALS = {agency: {'current': TOTAL, 'cumulative': TOTAL} for agency in (*AGENCY, 'combined')}
 
@@ -208,41 +212,55 @@ def check_downloads(root, manifest, report):
     downloads = manifest['artifacts']['downloads']
     require(matches(index, (NAME, FILE)) and index.keys() == DOWNLOADS.keys() and len(downloads) == len(index))
     require({entry['path'] for entry in downloads.values()} == {'downloads/' + name for name in index})
-    week = manifest['reporting_week']
+    sums = {}
     for entry in downloads.values():
         path = root / entry['path']
         require(index[path.name] == report['outputs'].get(path.name) == {key: entry.get(key) for key in FILE})
-        level, agency = DOWNLOADS[path.name]
-        keys = ORG_KEY if level == 'org' else LEVEL_KEYS[level]
-        measures = GEO_MEASURES
-        if level == 'org':
-            measures += ('current_grant_loss', 'overall_grant_loss')
-        parts = ('NIH', 'NSF', 'combined') if agency == 'combined' else (agency,)
-        suffixes = {part: '.' + part.lower() if agency == 'combined' else '' for part in parts}
-        numeric = {field + suffix for field in measures for suffix in suffixes.values()}
-        if level == 'org':
-            numeric.update(('lat', 'lon'))
-        columns = {*keys, 'week', *numeric}
-        sums = dict.fromkeys(numeric, Decimal(0))
         with path.open(encoding='utf-8', newline='') as source:
-            reader = csv.DictReader(source, strict=True)
-            require(reader.fieldnames and len(reader.fieldnames) == len(columns) and set(reader.fieldnames) == columns)
-            latest = ''
-            for row in reader:
-                require(None not in row and None not in row.values() and matches(row['week'], DATE))
-                require(reporting_week(date.fromisoformat(row['week'])).isoformat() == row['week'])
-                latest = max(latest, row['week'])
-                require(all(math.isfinite(float(row[key])) for key in numeric))
-                if level == 'org' and row['week'] == week:
-                    for key in numeric:
-                        sums[key] += Decimal(row[key])
-            require(latest == week)
-        if level == 'org':
-            for part, suffix in suffixes.items():
-                for scope, prefix in (('current', 'current'), ('cumulative', 'overall')):
-                    total = manifest['grant_diff']['totals']['after'][part][scope]
-                    require(sums[prefix + '_grant_loss' + suffix] == total['grants'])
-                    require(sums[prefix + '_loss' + suffix].quantize(CENT, rounding=ROUND_HALF_UP) == Decimal(total['dollars']))
+            sums[DOWNLOADS[path.name]] = check_download(source, path.name, manifest['reporting_week'],
+                                                        manifest['grant_diff']['totals']['after'])
+    for agency in AGENCY:
+        for field in BASE_MEASURES:
+            org = sums['org', agency][field]
+            state = sums['state', agency][field]
+            require(close(state, org))
+            for level in ('county', 'district'):
+                amount = sums[level, agency][field]
+                require(close(amount, state) and close(amount, org))
+
+
+def check_download(source, name, week, totals):
+    level, agency = DOWNLOADS[name]
+    keys = ORG_KEY if level == 'org' else LEVEL_KEYS[level]
+    measures = GEO_MEASURES
+    if level == 'org':
+        measures += ('current_grant_loss', 'overall_grant_loss')
+    parts = ('NIH', 'NSF', 'combined') if agency == 'combined' else (agency,)
+    suffixes = {part: '.' + part.lower() if agency == 'combined' else '' for part in parts}
+    numeric = {field + suffix for field in measures for suffix in suffixes.values()}
+    if level == 'org':
+        numeric.update(('lat', 'lon'))
+    columns = {*keys, 'week', *numeric}
+    sums = dict.fromkeys(numeric, Decimal(0))
+    reader = csv.DictReader(source, strict=True)
+    require(reader.fieldnames and len(reader.fieldnames) == len(columns) and set(reader.fieldnames) == columns)
+    latest = ''
+    for row in reader:
+        require(None not in row and None not in row.values() and matches(row['week'], DATE))
+        require(reporting_week(date.fromisoformat(row['week'])).isoformat() == row['week'])
+        latest = max(latest, row['week'])
+        require(all(math.isfinite(float(row[key])) for key in numeric))
+        if row['week'] == week:
+            for key in numeric:
+                sums[key] += Decimal(row[key])
+    require(latest == week)
+    if level == 'org':
+        for part, suffix in suffixes.items():
+            for scope, prefix in (('current', 'current'), ('cumulative', 'overall')):
+                total = totals[part][scope]
+                require(sums[prefix + '_grant_loss' + suffix] == total['grants'])
+                require(sums[prefix + '_loss' + suffix].quantize(CENT, rounding=ROUND_HALF_UP) == Decimal(total['dollars']))
+    return sums
 
 
 def check_public_json(name, data):
@@ -360,6 +378,10 @@ def amount_value(value):
     return Decimal(value) if value is not None else None
 
 
+def check_date(value):
+    require(value is None or date.fromisoformat(value).isoformat() == value)
+
+
 def check_snapshot(snapshot):
     require(isinstance(snapshot, dict) and snapshot.keys() == AGENCY.keys())
     index = {}
@@ -375,6 +397,8 @@ def check_snapshot(snapshot):
             components[component] = values
             require(isinstance(values, dict) and values.keys() == FIELDS[agency]
                     and all(nullable_text(value) for value in values.values()))
+            for field in DATES[agency]:
+                check_date(values[field])
             for field in MONETARY[agency]:
                 values[field] = amount_value(values[field])
         if agency == 'NSF':
@@ -441,6 +465,9 @@ def check_records(row, components, live):
             monetary = field in MONETARY[agency]
             if monetary:
                 before, after = amount_value(before), amount_value(after)
+            elif field in DATES[agency]:
+                check_date(before)
+                check_date(after)
             require(field not in fields and after == values.get(field))
             require(row['category'] != 'insertion' or before is None)
             if live is not None:
@@ -504,10 +531,22 @@ def comparison(manifest, read, fetch):
     before = diff['baseline_release_id']
     previous_manifest, _, prior_report = release(before, diff['baseline_manifest_sha256'], fetch, baseline=True)
     previous_cutoff = date.fromisoformat(previous_manifest['as_of'])
+    base = f'{PUBLIC_BASE}/releases/{before}/'
     baseline = None
     if 'grant_review' in previous_manifest['artifacts'].get('tables', {}):
-        baseline = check_snapshot(grant_table(previous_manifest, 'grant_review',
-            lambda path: fetch(f'{PUBLIC_BASE}/releases/{before}/{path}')))
+        baseline = check_snapshot(grant_table(previous_manifest, 'grant_review', lambda path: fetch(base + path)))
+    else:
+        downloads = previous_manifest['artifacts']['downloads']
+        entries = {entry['path']: entry for entry in downloads.values()}
+        require(len(entries) == len(downloads))
+        for name, (level, _) in DOWNLOADS.items():
+            if level == 'org':
+                path = 'downloads/' + name
+                entry = entries[path]
+                raw = checked(fetch(base + path), entry['sha256'])
+                require(len(raw) == entry['bytes'])
+                with io.TextIOWrapper(io.BytesIO(raw), encoding='utf-8', newline='') as source:
+                    check_download(source, name, previous_manifest['reporting_week'], diff['totals']['before'])
     rows = grant_table(manifest, 'grant_changes', read)
     snapshot = check_snapshot(grant_table(manifest, 'grant_review', read))
     for side in ('before', 'after'):
