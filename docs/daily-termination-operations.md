@@ -50,14 +50,15 @@ agreement; no invented expiry or automatic retirement is enabled.
 candidate's immutable `terminations/releases/<candidate-release-id>/manifest.json`.
 This is additive; `review_summary` still has its previous meaning and shape.
 The daily publisher reads `https://scienceimpacts.org/termination-selection.json`
-before publication, matching the live `/grants` site. Before sending a production
-card, it rechecks the live release ID and digest and verifies both public grant tables. It verifies the
-selected manifest and its organization downloads by SHA-256. Neither the
+before publication, matching the live `/grants` site. It verifies the selected
+manifest and its organization downloads by SHA-256. Before sending a production
+card, it rechecks the live release ID and digest, verifies both public grant
+tables and requires complete, consistent totals for both releases. Neither the
 separate `website-release.json` rollback/test marker nor `latest-validated`
 is a fallback. Brief network failures are retried. For caught read or comparison
 errors, the private run log names the affected part and exception type.
-Daily `--publish` runs compare automatically. Local builds and historical
-uploads preserve the builder manifest and skip live comparison unless you pass
+Non-historical `--publish` runs compare automatically, even locally. Builds
+without `--publish` and historical runs skip live comparison unless you pass
 `--compare-live`. This flag alone does not upload or change pointers. See [daily review configuration](daily-terminations-runbook.md#enable-daily-slack-review-cards).
 
 **At website cutover:** update `PUBLIC_SELECTION` in `scripts/termination_grant_diff.py`
@@ -151,7 +152,7 @@ The schedule is proposed as 13:15 UTC; cutoff is the UTC date and recorded per r
 The concurrency group serializes publishers and does not cancel an active upload.
 The old website updater is not activated or modified here.
 
-Before setting either readiness/enablement flag:
+Before enabling the daily schedule:
 
 1. Assign a primary operations owner and backup, confirm source freshness,
    unmatched-location and retention rules, and agree the proposed schedule.
