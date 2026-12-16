@@ -15,10 +15,11 @@ from decimal import Decimal
 from functools import cache
 from pathlib import Path
 from hashlib import md5, sha256
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import run_daily_terminations as daily
 import verify_staging_candidate as gate
+import staging_preview
 
 MAPS = 'scienceimpacts/SciMap_Maps'
 WEBSITE = 'clvcooke/scimap'
@@ -85,8 +86,7 @@ class StagingGateTests(unittest.TestCase):
         self.receipt = {
             MAPS: 'a' * 40, WEBSITE: 'b' * 40, 'main_sha': 'd' * 40,
             'channel': '#scimap-alerts-staging', 'operations': 'https://scimap-release-approval-staging.scimap.workers.dev',
-            'staging_route_verified': True,
-            'preview_verified': True, 'deployment': '1234abcd', 'expires': int(time.time()) + 600,
+            'deployment': '1234abcd', 'expires': int(time.time()) + 600,
             'live_url': SITE, 'grants_sha256': digest(b'grants'), 'review_sha256': digest(b'review'),
         }
         for repo in (MAPS, WEBSITE):
@@ -177,7 +177,23 @@ class StagingGateTests(unittest.TestCase):
 
     def approval(self):
         raw = encode(self.receipt)
-        return {'STAGING_RECEIPT': raw.decode(), 'APPROVED_SHA256': digest(raw), 'GITHUB_SHA': 'd' * 40}
+        return {'STAGING_EVIDENCE': raw.decode(), 'EVIDENCE_SHA256': digest(raw), 'GITHUB_SHA': 'd' * 40}
+
+    def review_env(self):
+        self.enterContext(patch.object(daily.reviews, 'STAGING_CHANNEL_SHA256', digest(b'sandbox')))
+        run = 'staging-1-1'
+        self.responses = {key.replace('new', run): value for key, value in self.responses.items()}
+        url = STAGING + run + '/manifest.json'
+        manifest = json.loads(self.responses[url])
+        manifest['release_id'] = manifest['grant_diff']['candidate_release_id'] = run
+        self.responses[url] = encode(manifest)
+        self.receipt['candidate'].update(release_id=run, manifest_sha256=digest(self.responses[url]))
+        self.receipt['diff_sha256'] = digest(json.dumps(manifest['grant_diff'], sort_keys=True, separators=(',', ':')).encode())
+        return dict(self.approval(), GITHUB_RUN_ID='1', GITHUB_RUN_ATTEMPT='1', SCIMAP_STAGING_REVIEW_CARDS_ENABLED='true',
+                    SCIMAP_STAGING_REVIEW_API_TOKEN='staging', SCIMAP_REVIEW_API_TOKEN='production',
+                    SCIMAP_OPERATIONS_URL=self.receipt['operations'], SCIMAP_STAGING_CHANNEL_ID='sandbox',
+                    APPROVED_MAPS_SHA=self.inputs['maps_sha'], APPROVED_WEBSITE_SHA=self.inputs['website_sha'],
+                    STAGING_DEPLOYMENT=self.receipt['deployment'], BUILT_MANIFEST_SHA256=digest(self.responses[url]))
 
     def fetch(self, url):
         self.calls.append(url)
@@ -201,14 +217,17 @@ class StagingGateTests(unittest.TestCase):
             event = os.path.join(work, 'event.json')
             with open(event, 'wb') as file:
                 file.write(encode({'inputs': dict(self.inputs, target='staging', publish='false', historical='false')}))
-            env = dict(self.approval(), GITHUB_RUN_ATTEMPT='1', SCIMAP_STAGING_REVIEW_CARDS_ENABLED='true',
-                       SCIMAP_STAGING_REVIEW_API_TOKEN='staging', BUILT_MANIFEST_SHA256=self.receipt['candidate']['manifest_sha256'])
+            env = self.review_env()
             with patch.dict(os.environ, env, GITHUB_EVENT_PATH=event), patch.object(gate, 'build_opener') as opener, \
                     patch.object(sys, 'argv', ['run_daily_terminations.py', '--staging-review']), \
                     patch.object(daily.reviews, 'build_opener') as worker, \
                     contextlib.redirect_stdout(io.StringIO()) as log, contextlib.chdir(work):
                 opener.return_value.open.side_effect = request
-                worker.return_value.open.return_value.__enter__.return_value.status = 201
+                created = Response()
+                created.status = 201
+                review = daily.reviews.review_body(self.responses[STAGING + 'staging-1-1/manifest.json'], self.receipt['candidate'])
+                review.update(daily.reviews.staging_links('1234abcd', 'staging-1-1'), slackChannelId='sandbox', slackMessageTs='1')
+                worker.return_value.open.side_effect = [created, Response(encode({'review': review}))]
                 daily.main()
                 destinations = [url.partition('?verify=')[0] for url in self.calls]
                 self.assertCountEqual(destinations, [*self.responses, SITE, PRODUCTION, LATEST])
@@ -217,7 +236,7 @@ class StagingGateTests(unittest.TestCase):
                 opener.return_value.open.side_effect = ValueError('restricted grant row')
                 with self.assertRaises(SystemExit) as error:
                     daily.main()
-                worker.return_value.open.assert_called_once()
+                self.assertEqual(worker.return_value.open.call_count, 2)
                 self.assertNotIn('restricted', str(error.exception) + log.getvalue())
                 self.assertEqual(os.listdir(work), ['event.json'])
 
@@ -228,14 +247,14 @@ class StagingGateTests(unittest.TestCase):
                              ('channel', '#scimap-alerts'), ('target', 'production')]:
             with self.subTest(field=field), self.assertRaises(ValueError):
                 gate.verify(env, {**self.inputs, field: value}, self.fetch)
-        env['STAGING_RECEIPT'] = env['STAGING_RECEIPT'].replace(self.receipt['diff_sha256'], 'c' * 64)
+        env['STAGING_EVIDENCE'] = env['STAGING_EVIDENCE'].replace(self.receipt['diff_sha256'], 'c' * 64)
         with self.assertRaises(ValueError):
             gate.verify(env, self.inputs, self.fetch)
 
     def test_even_approved_invalid_handoffs_fail(self):
         for field, value in [('channel', '#scimap-alerts'), ('operations', 'https://production.example'),
                              ('main_sha', 'e' * 40), ('deployment', 'main'), ('live_url', LATEST), ('expires', 1),
-                             ('staging_route_verified', False), ('preview_verified', False),
+                             ('staging_route_verified', True), ('preview_verified', True),
                              ('baseline', {**self.receipt['baseline'], 'release_id': 'other'}),
                              ('candidate', {**self.receipt['candidate'], 'nih_sha256': '0' * 64})]:
             with self.subTest(field=field), patch.dict(self.receipt, {field: value}), self.assertRaises(ValueError):
@@ -397,6 +416,25 @@ class StagingGateTests(unittest.TestCase):
             self.assertEqual(stored, {'releases/staging-1-1/' + name: data for name, data in files.items()})
             self.assertEqual(order[-3:], [STAGING + 'staging-1-1/data.json', 'releases/staging-1-1/manifest.json',
                                           STAGING + 'staging-1-1/manifest.json'])
+            receipt = root.parent / 'upload-record.json'
+            self.assertEqual(json.loads(receipt.read_bytes()), {
+                'release_id': 'staging-1-1', 'status': 'published', 'manifest_sha256': digest(b'{}'),
+                'public_url': STAGING + 'staging-1-1',
+                'public_samples': [dict(path='data.json', sha256=digest(b'[]'), matches=True)]})
+            with patch.object(selector, 'aws_s3') as storage:
+                key = 'records/releases/staging-1-1/upload-record.json'
+                copy = receipt.with_suffix('.readback')
+                copy.write_bytes(receipt.read_bytes())
+                daily.staging_record(env, inputs)
+                put_call, get_call = storage.call_args_list
+                self.assertEqual(put_call.args, ('put-object', 'scimap-staging-receipts', '--key', key,
+                                 '--body', receipt, '--content-type', 'application/json', '--if-none-match', '*'))
+                self.assertEqual(get_call.args, ('get-object', 'scimap-staging-receipts', '--key', key, copy))
+                for call in (put_call, get_call):
+                    self.assertEqual(call.kwargs, dict(credential_prefix='R2_RECEIPTS_', endpoint=selector.STAGING_ENDPOINT))
+                copy.write_bytes(b'wrong')
+                with self.assertRaises(ValueError):
+                    daily.staging_record(env, inputs)
             for change in ({'BUILT_MANIFEST_SHA256': 'f' * 64}, {'R2_ENDPOINT': selector.PRODUCTION_ENDPOINT},
                            {'APPROVED_MAPS_SHA': 'c' * 40}, {'GITHUB_RUN_ATTEMPT': '2'}, {'R2_ACCESS_KEY_ID': ''}):
                 order.clear()
@@ -712,29 +750,86 @@ class StagingGateTests(unittest.TestCase):
             self.assertNotEqual(first_selection, self.calls[-1])
             self.assertEqual((root.parent / 'public/manifest.json').read_bytes(), raw)
 
+    def test_rendered_review_requires_totals_ids_and_before_after_detail(self):
+        page, totals, section = Mock(), Mock(), Mock()
+        page.locator.side_effect = lambda selector: totals if 'totals' in selector else section
+        bodies = Mock()
+        totals.locator.side_effect = lambda selector: bodies if selector == 'tbody' else Mock(all_inner_texts=lambda: ['live', 'new'])
+        bodies.count.return_value = 3
+        groups = []
+        for agency, count, amount in [('All agencies', '5', '$30.10'), ('NIH', '2', '$10.01'), ('NSF', '3', '$20.09')]:
+            group = Mock()
+            rows = group.locator.return_value
+            rows.first.inner_text.return_value = agency
+            items = [rows.first]
+            for scope in ('Current', 'Cumulative'):
+                for label, value, delta in [('grants', count, '0'), ('funding loss', amount, '$0')]:
+                    row = Mock()
+                    row.locator.return_value.all_inner_texts.return_value = [f'{scope} {label}', value, value, delta]
+                    items.append(row)
+            rows.all.return_value = items
+            groups.append(group)
+        bodies.nth.side_effect = groups.__getitem__
+        rows = section.locator.return_value
+        rows.count.return_value = 3
+        rendered = []
+        for kind, text in [('deletion', 'Before: $5.01'), ('modification', 'Before: $5\nAfter: $5.01'), ('insertion', 'After: $5')]:
+            row = Mock()
+            row.locator.side_effect = lambda selector, k=kind, t=text: Mock(
+                all_inner_texts=lambda: [k.title(), 'NIH ' + k] if selector.startswith('th') else [t])
+            rendered.append(row)
+        rows.all.return_value = rendered
+        staging_preview.check_review(page, self.diff, self.grants)
+        for key, value in [('grant_id', 'wrong'), ('agency', 'NSF')]:
+            with patch.dict(self.grants[0], {key: value}), self.assertRaises(ValueError):
+                staging_preview.check_review(page, self.diff, self.grants)
+        with patch.dict(self.diff['totals']['after']['NSF']['current'], dollars='20.10'), self.assertRaises(ValueError):
+            staging_preview.check_review(page, self.diff, self.grants)
+        rendered[1].locator.side_effect = lambda selector: Mock(all_inner_texts=lambda: (
+            ['Modification', 'NIH modification'] if selector.startswith('th') else ['After: $5.01']))
+        with self.assertRaises(ValueError):
+            staging_preview.check_review(page, self.diff, self.grants)
+
     def test_daily_staging_only_posts_after_both_links_and_final_readback(self):
         class Created(io.BytesIO):
             status = 201
 
-        env = dict(self.approval(), SCIMAP_STAGING_REVIEW_CARDS_ENABLED='true', GITHUB_RUN_ATTEMPT='1',
-                   SCIMAP_STAGING_REVIEW_API_TOKEN='staging', SCIMAP_REVIEW_API_TOKEN='production',
-                   SCIMAP_OPERATIONS_URL='https://scimap-release-approval.scimap.workers.dev',
-                   BUILT_MANIFEST_SHA256=self.receipt['candidate']['manifest_sha256'])
+        env = self.review_env()
         inputs = dict(self.inputs, target='staging')
-        posts = []
+        posts, status = [], {'slackChannelId': 'sandbox', 'slackMessageTs': '1'}
+        with tempfile.TemporaryDirectory() as work, patch.object(staging_preview, 'render') as render:
+            env['GITHUB_OUTPUT'] = str(Path(work) / 'output')
+            render.side_effect = ValueError('missing detail')
+            with self.assertRaises(ValueError):
+                daily.staging_preview(env, inputs, self.fetch)
+            self.assertFalse(Path(env['GITHUB_OUTPUT']).exists())
+            render.side_effect = None
+            render.return_value = dict(grants_sha256=digest(b'grants'), review_sha256=digest(b'review'))
+            daily.staging_preview(env, inputs, self.fetch)
+            self.assertEqual(render.call_args.args[-1], self.grants)
+            evidence = dict(line.split('=', 1) for line in Path(env['GITHUB_OUTPUT']).read_text().splitlines())
+            env.update(STAGING_EVIDENCE=evidence['evidence'], EVIDENCE_SHA256=evidence['digest'])
 
         def send(request, timeout):
-            posts.append(request.full_url)
             self.assertEqual(request.headers['Authorization'], 'Bearer staging')
+            if request.get_method() == 'GET':
+                self.assertEqual(request.full_url, posts[-1] + '?releaseId=staging-1-1&manifestSha256=' + env['BUILT_MANIFEST_SHA256'])
+                result = io.BytesIO(encode({'review': status}))
+                result.status = 200
+                return result
+            posts.append(request.full_url)
             body = json.loads(request.data)
             self.assertEqual(body['manifestSha256'], env['BUILT_MANIFEST_SHA256'])
-            self.assertEqual(body['releaseId'], 'new')
+            self.assertEqual(body['releaseId'], 'staging-1-1')
+            self.assertNotIn('reviewerIds', body)
+            status.update(body)
             self.assertEqual([body['previewUrl'], body['comparisonUrl']], self.calls[-5:-3])
             self.assertEqual([url.split('?')[0] for url in self.calls[-3:]], [SITE, PRODUCTION, LATEST])
             self.assertNotIn('grant_diff', body)
             return Created()
 
-        for override in ({'SCIMAP_STAGING_REVIEW_API_TOKEN': ''}, {'GITHUB_RUN_ATTEMPT': '2'},
+        for override in ({'SCIMAP_STAGING_REVIEW_API_TOKEN': ''}, {'GITHUB_RUN_ATTEMPT': '2'}, {'GITHUB_RUN_ID': '2'},
+                         {'STAGING_DEPLOYMENT': '12345678'}, {'APPROVED_MAPS_SHA': '0' * 40},
                          {'BUILT_MANIFEST_SHA256': 'a' * 64}, {'SCIMAP_STAGING_REVIEW_CARDS_ENABLED': ''}):
             with self.assertRaises(ValueError):
                 daily.staging_review({**env, **override}, inputs, self.fetch, send)
@@ -745,12 +840,19 @@ class StagingGateTests(unittest.TestCase):
             if '.pages.dev/' in url:
                 with patch.dict(self.responses, {url: b'wrong'}), self.assertRaises(ValueError):
                     daily.staging_review(env, inputs, self.fetch, send)
+        for override in ({'SCIMAP_STAGING_CHANNEL_ID': 'other'}, {'SCIMAP_OPERATIONS_URL': 'https://example.com'}):
+            with self.assertRaises(daily.reviews.ReviewRequestError):
+                daily.staging_review({**env, **override}, inputs, self.fetch, send)
         self.assertFalse(posts)
         daily.staging_review(env, inputs, self.fetch, send)
         self.assertEqual(posts, ['https://scimap-release-approval-staging.scimap.workers.dev/v1/reviews'])
         with patch.object(Created, 'status', 200), self.assertRaises(daily.reviews.ReviewRequestError):
             daily.staging_review(env, inputs, self.fetch, send)
         self.assertEqual(len(posts), 2)  # No retry or acceptance of an existing review.
+        status['slackChannelId'] = 'other'
+        with self.assertRaises(ValueError):
+            daily.staging_review(env, inputs, self.fetch, send)
+        self.assertEqual(len(posts), 3)
 
     def rejected(self, **changes):
         self.set_diff(**changes)

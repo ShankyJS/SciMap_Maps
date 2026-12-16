@@ -466,37 +466,75 @@ def staging_publish(env, inputs, fetch):
                     '--if-none-match': '*', '--endpoint-url': endpoint, '--region': 'auto'}, set(), [])
 
     def read_back(name):
-        gate.checked(fetch(f'{gate.STAGING_RELEASES}/{run}/{name}?verify={uuid.uuid4().hex}'),
-                     sha256((root / name).read_bytes()).hexdigest())
+        digest = sha256((root / name).read_bytes()).hexdigest()
+        gate.checked(fetch(f'{gate.STAGING_RELEASES}/{run}/{name}?verify={uuid.uuid4().hex}'), digest)
+        return dict(path=name, sha256=digest, matches=True)
 
     pool = ThreadPoolExecutor(32)
     try:
         list(pool.map(upload, names))
     finally:
         pool.shutdown(cancel_futures=True)
-    for name in names:
-        if not name.startswith('tiles/'):  # R2 checked each tile against its Content-MD5.
-            read_back(name)
+    # R2 checked each tile against its Content-MD5.
+    samples = [read_back(name) for name in names if not name.startswith('tiles/')]
     upload('manifest.json')
-    read_back('manifest.json')
+    manifest = read_back('manifest.json')
+    receipt = dict(status='published', release_id=run, public_url=f'{gate.STAGING_RELEASES}/{run}',
+                   manifest_sha256=manifest['sha256'], public_samples=samples)
+    with (root.parent / 'upload-record.json').open('x') as stream:
+        json.dump(receipt, stream)
+
+
+def staging_record(env, inputs):
+    import verify_staging_candidate as gate
+    from select_published_termination_release import RECEIPT_PREFIX, TARGETS, aws_s3
+
+    approved_revisions(env, inputs)
+    run = staging_run(env)
+    path = Path(env['RUNNER_TEMP']) / run / 'upload-record.json'
+    raw = path.read_bytes()
+    receipt = gate.parse(raw)
+    gate.require(receipt['release_id'] == run and receipt['manifest_sha256'] == env['BUILT_MANIFEST_SHA256']
+                 and receipt['status'] == 'published' and receipt['public_url'] == f'{gate.STAGING_RELEASES}/{run}')
+    target = TARGETS['staging']
+    key = upload_record_key(run)
+    settings = dict(credential_prefix=RECEIPT_PREFIX, endpoint=target.endpoint)
+    aws_s3('put-object', target.receipts_bucket, '--key', key, '--body', path, '--content-type',
+           'application/json', '--if-none-match', '*', **settings)
+    copy = path.with_suffix('.readback')
+    aws_s3('get-object', target.receipts_bucket, '--key', key, copy, **settings)
+    gate.require(copy.read_bytes() == raw)
+
+
+def staging_preview(env, inputs, fetch):
+    from hashlib import sha256
+    from staging_preview import evidence
+
+    receipt = evidence(env, approved_revisions(env, inputs), staging_run(env), fetch)
+    raw = json.dumps(receipt, separators=(',', ':'), allow_nan=False)
+    with open(env['GITHUB_OUTPUT'], 'a') as output:
+        print(f'evidence={raw}', file=output)
+        print(f'digest={sha256(raw.encode()).hexdigest()}', file=output)
 
 
 def staging_review(env, inputs, fetch, opener=None):
     import verify_staging_candidate as gate
 
     gate.require(env['SCIMAP_STAGING_REVIEW_CARDS_ENABLED'] == 'true')
-    manifest, candidate, deployment = gate.verify(env, staging_revisions(env, inputs), fetch)
-    gate.require(candidate['manifest_sha256'] == env['BUILT_MANIFEST_SHA256'])
+    manifest, candidate, deployment = gate.verify(env, approved_revisions(env, inputs), fetch)
+    gate.require(candidate['manifest_sha256'] == env['BUILT_MANIFEST_SHA256']
+                 and candidate['release_id'] == staging_run(env) and deployment == env['STAGING_DEPLOYMENT'])
     gate.require(reviews.send(manifest, candidate, environ=env, opener=opener, staging_deployment=deployment))
 
 
 def main():
     staging = {'--staging-inputs': staging_inputs, '--staging-handoff': staging_handoff,
-               '--staging-publish': staging_publish, '--staging-review': staging_review}
+               '--staging-publish': staging_publish, '--staging-record': staging_record,
+               '--staging-preview': staging_preview, '--staging-review': staging_review}
     if len(sys.argv) == 2 and sys.argv[1] in staging:
         import verify_staging_candidate as gate
         stage = staging[sys.argv[1]]
-        network = (gate.get,) if stage in (staging_publish, staging_review) else ()
+        network = (gate.get,) if stage in (staging_publish, staging_preview, staging_review) else ()
         try:
             event = gate.parse(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
             stage(os.environ, event['inputs'], *network)

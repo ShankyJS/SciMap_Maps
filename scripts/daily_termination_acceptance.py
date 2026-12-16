@@ -208,7 +208,7 @@ def workflow_checks(text):
         ),
         'hosted_runner': check(
             set(jobs) == {'preflight', 'candidate', 'report-unalerted-failure', 'staging-build',
-                          'staging-publish', 'staging'}
+                          'staging-publish', 'staging-preview', 'staging'}
             and all(job.get('runs-on') == 'ubuntu-latest' for job in jobs.values())
             and candidate.get('timeout-minutes') == 180
             and candidate.get('permissions', workflow.get('permissions')) == {'contents': 'read', 'actions': 'write'},

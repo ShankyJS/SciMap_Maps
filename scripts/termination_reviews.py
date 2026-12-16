@@ -6,6 +6,7 @@ import time
 from hashlib import sha256
 from http.client import HTTPException
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 
 from select_published_termination_release import (
@@ -14,6 +15,8 @@ from select_published_termination_release import (
 import termination_notifications as notifications
 
 TOKEN_ENV = 'SCIMAP_REVIEW_API_TOKEN'
+# Pin the staging channel without exposing the workspace identifier in public logs.
+STAGING_CHANNEL_SHA256 = '224c1d27c1a39dfe843ed536865011e0698b0c86a12049ba6765c4789d5b8faa'
 
 
 class ReviewRequestError(RuntimeError):
@@ -62,6 +65,9 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
     staging = staging_deployment is not None
     if staging:
         origin = TARGETS['staging'].operations_origin
+        channel = environ.get('SCIMAP_STAGING_CHANNEL_ID', '')
+        if environ.get(OPERATIONS_URL_ENV) != origin or sha256(channel.encode()).hexdigest() != STAGING_CHANNEL_SHA256:
+            raise ReviewRequestError('Unexpected staging route')
         token = environ.get('SCIMAP_STAGING_REVIEW_API_TOKEN', '').strip()
     else:
         origin = environ.get(OPERATIONS_URL_ENV, '').strip()
@@ -85,7 +91,15 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
     for attempt in range(1, 4):
         try:
             with open_request(request, timeout=30) as response:
-                if response.status == 201 or (not staging and response.status == 200):
+                if staging and response.status == 201:
+                    query = urlencode({key: body[key] for key in ('releaseId', 'manifestSha256')})
+                    status = Request(f'{url}?{query}', headers=request.headers)
+                    with open_request(status, timeout=30) as result:
+                        review = json.loads(result.read(65537))['review']
+                        return (result.status == 200 and review['slackChannelId'] == channel and bool(review['slackMessageTs'])
+                                and all(review[key] == body[key] for key in ('releaseId', 'manifestSha256',
+                                                                           'previewUrl', 'comparisonUrl', 'dataCutoff')))
+                if not staging and response.status in (200, 201):
                     return True
                 raise ReviewRequestError(f'Review service returned HTTP {response.status}')
         except HTTPError as error:

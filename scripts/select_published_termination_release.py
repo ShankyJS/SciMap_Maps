@@ -32,6 +32,7 @@ RECEIPT_PREFIX = 'R2_RECEIPTS_'
 PRODUCTION_ENDPOINT = 'https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com'
 STAGING_ENDPOINT = 'https://06044e3b62abc41231b5a29a84ac7061.r2.cloudflarestorage.com'
 STAGING_PUBLIC_BASE = 'https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/terminations'
+STAGING_RELEASES = STAGING_PUBLIC_BASE.removesuffix('/terminations') + '/releases'
 REQUEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,80}')
 MANIFEST_SHA256 = re.compile(r'[0-9a-f]{64}')
 # Written into the public pointer instead of Slack user IDs or free text.
@@ -142,7 +143,14 @@ def receipt_guidance(target):
 
 def guarded_prepare(prepare, target, upload):
     with receipt_guidance(target):
-        return prepare(upload)
+        release_id = upload['release_id']
+        base = f'{STAGING_RELEASES}/{release_id}'
+        if not re.fullmatch(r'staging-[1-9][0-9]*-1', release_id) or upload['public_url'] != base:
+            raise ValueError('Unexpected staging receipt location')
+        # The pinned selector uses its production namespace internally. selector_fetch
+        # maps that exact manifest to staging; never persist the internal URL.
+        selection = prepare(dict(upload, public_url=f'{PUBLIC_BASE}/releases/{release_id}'))
+        return dict(selection, manifest_url=f'{base}/manifest.json')
 
 
 def r2_settings(credential_prefix, endpoint, environ=os.environ):
@@ -237,9 +245,14 @@ def selector_transport(operation, *args, target=PRODUCTION):
     raise ValueError(f'Unexpected selector operation: {operation}')
 
 
-def selector_fetch(fetch, target, release_id, pointer, url):
+def selector_fetch(target, release_id, pointer, url):
     if url == f'{PUBLIC_BASE}/releases/{release_id}/manifest.json':
-        return fetch(url)
+        request = Request(f'{STAGING_RELEASES}/{release_id}/manifest.json', headers={
+            'Cache-Control': 'no-cache', 'User-Agent': 'scimap-release-selector'})
+        with build_opener(ProxyHandler({}), RefuseRedirects()).open(request, timeout=30) as response:
+            if response.status != 200:
+                raise ValueError('Unexpected staging manifest response')
+            return response.read()
     match = re.fullmatch(re.escape(f'{PUBLIC_BASE}/{pointer}.json?verify=') + r'([0-9a-f]{32})', url)
     if not match:
         raise ValueError('Unexpected selector readback URL')
@@ -478,7 +491,7 @@ def run(args, webhook=None):
             remote, fetch = selector.remote, selector.fetch
             selector.remote = transport
             if target.public_base != PUBLIC_BASE:
-                selector.fetch = partial(selector_fetch, fetch, target, args.release_id, args.pointer)
+                selector.fetch = partial(selector_fetch, target, args.release_id, args.pointer)
             if target.private_audit:
                 prepare = selector.prepare
                 selector.prepare = partial(guarded_prepare, prepare, target)

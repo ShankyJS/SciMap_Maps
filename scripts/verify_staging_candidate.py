@@ -1,4 +1,4 @@
-"""Read-only check of an independently approved staging review receipt."""
+"""Independently recheck same-run staging evidence before requesting Slack review."""
 import csv
 import hashlib
 import io
@@ -13,7 +13,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
 from compare_termination_rows import AGENCIES, CENT, _identity
-from select_published_termination_release import PUBLIC_BASE, RefuseRedirects, STAGING_PUBLIC_BASE, TARGETS
+from select_published_termination_release import PUBLIC_BASE, RefuseRedirects, STAGING_RELEASES, TARGETS
 from termination_notifications import release_name
 from termination_reviews import staging_links
 from validate_termination_outputs import (
@@ -26,7 +26,6 @@ WEBSITE = 'clvcooke/scimap'
 SITE = 'https://scienceimpacts.org/termination-selection.json'
 PRODUCTION = f'{PUBLIC_BASE}/website-release.json'
 LATEST = f'{PUBLIC_BASE}/latest-validated.json'
-STAGING_RELEASES = STAGING_PUBLIC_BASE.removesuffix('/terminations') + '/releases'
 MAX_BYTES = 64 * 1024 * 1024
 LEGACY = {
     'release_id': '2026-10-23-s01-reviewed-20261118-guam-local',
@@ -166,15 +165,14 @@ def live_selection(fetch, release_id, digest):
 
 def verify(env, inputs, fetch=get):
     require(set(inputs) == {'maps_sha', 'website_sha'})
-    receipt = parse(checked(env['STAGING_RECEIPT'].encode(), env['APPROVED_SHA256']))
-    require(set(receipt) == {MAPS, WEBSITE, 'main_sha', 'channel', 'operations', 'staging_route_verified',
-                             'preview_verified', 'live_url', 'diff_sha256', 'deployment', 'expires',
+    receipt = parse(checked(env['STAGING_EVIDENCE'].encode(), env['EVIDENCE_SHA256']))
+    require(set(receipt) == {MAPS, WEBSITE, 'main_sha', 'channel', 'operations',
+                             'live_url', 'diff_sha256', 'deployment', 'expires',
                              'site_sha256', 'production_sha256', 'latest_sha256', 'baseline',
                              'candidate', 'grants_sha256', 'review_sha256'})
     require(receipt['main_sha'] == env['GITHUB_SHA']
             and receipt['channel'] == '#scimap-alerts-staging'
             and receipt['operations'] == TARGETS['staging'].operations_origin
-            and receipt['staging_route_verified'] is True and receipt['preview_verified'] is True
             and receipt['live_url'] == SITE
             and re.fullmatch('[0-9a-f]{64}', receipt['diff_sha256'])
             and re.fullmatch('[0-9a-f]{8}', receipt['deployment']))

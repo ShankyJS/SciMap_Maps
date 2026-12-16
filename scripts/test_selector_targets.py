@@ -25,7 +25,7 @@ SELECTIONS = 'scimap-staging-selection'
 RECEIPTS = 'scimap-staging-receipts'
 KEY = 'terminations/staging-release.json'
 PUBLIC_URL = 'https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/terminations/staging-release.json'
-PUBLIC_RELEASES = 'https://data.scienceimpacts.org/terminations/releases'
+PUBLIC_RELEASES = 'https://pub-cab794f486094a0ab3ede3e7ceb28ab4.r2.dev/releases'
 WORKER = 'https://scimap-release-approval-staging.scimap.workers.dev'
 STAGING_ENV = {**ENV, 'R2_ENDPOINT': ENDPOINT, 'SCIMAP_OPERATIONS_URL': WORKER, 'PUBLISH_EXECUTOR_TOKEN': 'staging-token'}
 
@@ -216,13 +216,12 @@ class TargetBoundaryTests(unittest.TestCase):
         self.assertEqual((child['AWS_ACCESS_KEY_ID'], child['AWS_SECRET_ACCESS_KEY']), ('production', 'production-secret'))
 
     def test_public_readback_rejects_shared_urls_and_redirects(self):
-        fetch = Mock()
         nonce = 'a' * 32
         with patch.object(staging, 'build_opener') as opener:
             opener.return_value.open.return_value = FakeResponse(200, b'pointer')
             base = 'https://data.scienceimpacts.org/terminations'
             target = f'{base}/staging-release.json?verify={nonce}'
-            self.assertEqual(staging.selector_fetch(fetch, staging.TARGETS['staging'], 'release-B', 'staging-release', target), b'pointer')
+            self.assertEqual(staging.selector_fetch(staging.TARGETS['staging'], 'release-B', 'staging-release', target), b'pointer')
             req = opener.return_value.open.call_args.args[0]
             self.assertEqual(req.full_url, f'{PUBLIC_URL}?verify={nonce}')
             self.assertEqual(req.get_header('Cache-control'), 'no-cache')
@@ -230,9 +229,9 @@ class TargetBoundaryTests(unittest.TestCase):
             self.assertIsNone(handler.redirect_request(None, None, 302, '', {}, base))
             for pointer in ('website-release', 'latest-validated'):
                 with self.assertRaises(ValueError):
-                    staging.selector_fetch(fetch, staging.TARGETS['staging'], 'release-B', 'staging-release',
+                    staging.selector_fetch(staging.TARGETS['staging'], 'release-B', 'staging-release',
                                            f'{base}/{pointer}.json?verify={nonce}')
-            fetch.assert_not_called()
+            opener.return_value.open.assert_called_once()
 
     def test_public_readback_sends_selector_user_agent_on_the_wire(self):
         body = b'{"release_id":"release-B"}'
@@ -269,7 +268,7 @@ class TargetBoundaryTests(unittest.TestCase):
             self.assertEqual(response.code, 403)
 
         url = f'https://data.scienceimpacts.org/terminations{path}'
-        self.assertEqual(staging.selector_fetch(Mock(), target, 'release-B', 'staging-release', url), body)
+        self.assertEqual(staging.selector_fetch(target, 'release-B', 'staging-release', url), body)
         self.assertEqual(user_agents, [default_agent, 'scimap-release-selector'])
 
     def test_slack_dispatch_dry_runs_do_not_contact_the_worker_or_storage(self):
@@ -388,7 +387,7 @@ class PinnedSelectorTests(unittest.TestCase):
         self.manifests = {}
         self.receipts = {}
         artifact = {'path': 'data.parquet', 'sha256': 'a' * 64}
-        for release, day in [('release-A', '2026-07-01'), ('release-B', '2026-07-08')]:
+        for release, day in [('staging-1-1', '2026-07-01'), ('staging-2-1', '2026-07-08')]:
             manifest = {
                 'schema_version': 1, 'release_id': release, 'as_of': day, 'reporting_week': day,
                 'validation': {'status': 'passed'}, 'release_validation': {'status': 'passed'},
@@ -402,13 +401,13 @@ class PinnedSelectorTests(unittest.TestCase):
                 'release_id': release, 'status': 'published', 'public_url': f'{PUBLIC_RELEASES}/{release}',
                 'manifest_sha256': hashlib.sha256(body).hexdigest(), 'public_samples': [{**artifact, 'matches': True}],
             }
-        self.initial = {'release_id': 'release-A', 'manifest_sha256': self.receipts['release-A']['manifest_sha256']}
+        self.initial = {'release_id': 'staging-1-1', 'manifest_sha256': self.receipts['staging-1-1']['manifest_sha256']}
         self.production = b'{"release_id":"production-A"}'
         self.selection_puts = []
         self.store = {KEY: json.dumps(self.initial).encode(), 'terminations/website-release.json': self.production}
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
-    def exercise(self, release='release-B', *, attempt=1, grant=True, receipt_failure=None, writer_failure=None,
+    def exercise(self, release='staging-2-1', *, attempt=1, grant=True, receipt_failure=None, writer_failure=None,
                  stale_readback=None, public_reply=None, lost_put_response=False, audit_failure=False,
                  truncate_audit=False, results=((200, {'state': 'published'}),), error=None, retained_audit=None):
         events = []
@@ -448,6 +447,7 @@ class PinnedSelectorTests(unittest.TestCase):
                 private_fields = {
                     'id': {'release_id': 'private release'}, 'hash': {'manifest_sha256': 'f' * 64},
                     'samples': {'public_samples': []},
+                    'origin': {'public_url': f'https://data.scienceimpacts.org/terminations/releases/{release}'},
                 }
                 body = json.dumps(upload | private_fields.get(receipt_failure, {}))
                 Path(flags[-1]).write_text('invalid JSON' if receipt_failure == 'json' else body)
@@ -524,10 +524,11 @@ class PinnedSelectorTests(unittest.TestCase):
                 patch('select_published_termination_release.subprocess.run', side_effect=aws), \
                 patch.object(staging, 'build_opener') as opener, \
                 patch.object(staging, 'CALLBACK_RETRY_SECONDS', 0), \
-                patch('urllib.request.urlopen', side_effect=manifest), patch.object(Path, 'write_text', write_record), \
+                patch('urllib.request.urlopen', side_effect=AssertionError), patch.object(Path, 'write_text', write_record), \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             opener.return_value.open.side_effect = lambda req, timeout: (
-                ops(req, timeout) if req.full_url.startswith(WORKER) else readback(req, timeout))
+                ops(req, timeout) if req.full_url.startswith(WORKER) else
+                manifest(req, timeout) if req.full_url.startswith(PUBLIC_RELEASES) else readback(req, timeout))
             if error:
                 with self.assertRaises(SystemExit) as exit_error:
                     staging.main()
@@ -552,7 +553,7 @@ class PinnedSelectorTests(unittest.TestCase):
 
     def test_a_to_b_to_a_archives_both_previous_pointers_and_verifies_readback(self):
         previous = self.initial
-        for attempt, release in enumerate(('release-B', 'release-A'), 1):
+        for attempt, release in enumerate(('staging-2-1', 'staging-1-1'), 1):
             with self.subTest(release=release):
                 events, _ = self.exercise(release, attempt=attempt)
                 history_key = events[5][1]
@@ -578,7 +579,7 @@ class PinnedSelectorTests(unittest.TestCase):
     def test_receipt_failures_and_different_manifest_bytes_never_write(self):
         receipt_error = ('^Could not verify the release; check the authorized durable receipt in scimap-staging-receipts, '
                          'the public manifest, and R2_RECEIPTS_ACCESS_KEY_ID')
-        for attempt, failure in enumerate(('missing', 'id', 'hash', 'json', 'samples', 'manifest bytes'), 1):
+        for attempt, failure in enumerate(('missing', 'id', 'hash', 'json', 'origin', 'samples', 'manifest bytes'), 1):
             with self.subTest(failure=failure):
                 events, _ = self.exercise(attempt=attempt, receipt_failure=failure, error=receipt_error)
                 manifest = [('manifest',)] if failure in ('samples', 'manifest bytes') else []
@@ -610,7 +611,7 @@ class PinnedSelectorTests(unittest.TestCase):
         events, _ = self.exercise(lost_put_response=True, error='^Selection storage put-object failed')
         self.assertEqual(events.count(('write', KEY)), 1)
         self.assertEqual(events[-1], ('callback', 'result', 'unconfirmed'))
-        self.assertEqual(json.loads(self.store[KEY])['release_id'], 'release-B')
+        self.assertEqual(json.loads(self.store[KEY])['release_id'], 'staging-2-1')
         self.assertEqual(json.loads(self.store['records/selections/staging-release/9001-1.json'])['status'], 'unconfirmed')
 
     def test_same_release_with_stale_request_reason_is_unconfirmed_at_either_readback(self):

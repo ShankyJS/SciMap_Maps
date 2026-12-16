@@ -179,9 +179,46 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: python3 -Es scripts/run_daily_terminations.py --staging-publish
+      - name: Retain and read back the private staging upload record
+        env:
+          APPROVED_MAPS_SHA: ${{ vars.SCIMAP_STAGING_MAPS_SHA }}
+          APPROVED_WEBSITE_SHA: ${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}
+          BUILT_MANIFEST_SHA256: ${{ needs.staging-build.outputs.manifest }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_RECEIPTS_ACCESS_KEY_ID: ${{ secrets.R2_RECEIPTS_ACCESS_KEY_ID }}
+          R2_RECEIPTS_SECRET_ACCESS_KEY: ${{ secrets.R2_RECEIPTS_SECRET_ACCESS_KEY }}
+        run: python3 -Es scripts/run_daily_terminations.py --staging-record
+
+  staging-preview:
+    needs: [staging-build, staging-publish]
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: scimap-staging-publish
+    outputs:
+      evidence: ${{ steps.preview.outputs.evidence }}
+      digest: ${{ steps.preview.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Install browser driver on the preview runner only
+        run: |
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install --only-binary=:all: playwright==1.56.0
+      - name: Render both immutable previews and collect public evidence
+        id: preview
+        env:
+          APPROVED_MAPS_SHA: ${{ vars.SCIMAP_STAGING_MAPS_SHA }}
+          APPROVED_WEBSITE_SHA: ${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}
+          BUILT_MANIFEST_SHA256: ${{ needs.staging-build.outputs.manifest }}
+          STAGING_DEPLOYMENT: ${{ vars.SCIMAP_STAGING_DEPLOYMENT }}
+        run: '"$RUNNER_TEMP/browser/bin/python" -Es scripts/run_daily_terminations.py --staging-preview'
 
   staging:
-    needs: [staging-build, staging-publish]
+    needs: [staging-build, staging-preview]
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -195,8 +232,13 @@ jobs:
       - name: Verify exact public candidate and request staging review
         env:
           BUILT_MANIFEST_SHA256: ${{ needs.staging-build.outputs.manifest }}
-          STAGING_RECEIPT: ${{ secrets.SCIMAP_STAGING_REVIEW_RECEIPT }}
-          APPROVED_SHA256: ${{ vars.SCIMAP_STAGING_APPROVED_SHA256 }}
+          APPROVED_MAPS_SHA: ${{ vars.SCIMAP_STAGING_MAPS_SHA }}
+          APPROVED_WEBSITE_SHA: ${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}
+          STAGING_DEPLOYMENT: ${{ vars.SCIMAP_STAGING_DEPLOYMENT }}
+          STAGING_EVIDENCE: ${{ needs.staging-preview.outputs.evidence }}
+          EVIDENCE_SHA256: ${{ needs.staging-preview.outputs.digest }}
+          SCIMAP_OPERATIONS_URL: ${{ vars.SCIMAP_OPERATIONS_URL }}
+          SCIMAP_STAGING_CHANNEL_ID: ${{ vars.SCIMAP_STAGING_CHANNEL_ID }}
           SCIMAP_STAGING_REVIEW_API_TOKEN: ${{ secrets.SCIMAP_STAGING_REVIEW_API_TOKEN }}
           SCIMAP_STAGING_REVIEW_CARDS_ENABLED: ${{ vars.SCIMAP_STAGING_REVIEW_CARDS_ENABLED }}
         run: python3 scripts/run_daily_terminations.py --staging-review

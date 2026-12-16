@@ -481,12 +481,14 @@ class DailyTests(unittest.TestCase):
         self.assertFalse(acceptance.routed(build, manual, 'staging', ref='refs/heads/topic'))
         self.assertFalse(acceptance.routed(build, manual, 'staging', repo='fork/maps'))
         self.assertEqual(publish['needs'], 'staging-build')
-        self.assertEqual(review['needs'], ['staging-build', 'staging-publish'])
-        for job, target in [(publish, 'staging'), (review, 'staging'), (jobs['candidate'], 'daily')]:
+        preview = jobs['staging-preview']
+        self.assertEqual(preview['needs'], ['staging-build', 'staging-publish'])
+        self.assertEqual(review['needs'], ['staging-build', 'staging-preview'])
+        for job, target in [(publish, 'staging'), (preview, 'staging'), (review, 'staging'), (jobs['candidate'], 'daily')]:
             for result in ('success', 'skipped', 'failure', 'cancelled'):
                 self.assertEqual(acceptance.routed(job, manual, target, result=result), result == 'success')
         self.assertFalse(workflow.get('env'))
-        for job in (build, publish, review):
+        for job in (build, publish, preview, review):
             self.assertEqual(job['permissions'], {'contents': 'read'})
             self.assertEqual(job['environment'], 'scimap-staging-publish')
             self.assertFalse(job.get('env'))
@@ -494,7 +496,12 @@ class DailyTests(unittest.TestCase):
                 self.assertNotIn('if', step)
                 self.assertFalse(step.get('continue-on-error'))
         trusted, pins, python, pip, r, tools, maps, website, generate, check, upload = build['steps']
-        main, download, recheck, store = publish['steps']
+        main, download, recheck, store, retain = publish['steps']
+        checkout, driver, render = preview['steps']
+        self.assertNotIn('secrets.', str(preview))
+        self.assertIn('--staging-preview', render['run'])
+        self.assertEqual(render['id'], 'preview')
+        self.assertEqual(preview['outputs'], {key: '${{ steps.preview.outputs.' + key + ' }}' for key in ('digest', 'evidence')})
         reviewer, send = review['steps']
         self.assertEqual(reviewer['uses'], main['uses'])
         self.assertEqual(reviewer['with'], {'persist-credentials': False, 'sparse-checkout': 'scripts'})
@@ -546,14 +553,20 @@ class DailyTests(unittest.TestCase):
                              PUBLIC_TILE_LAYERS='${{ vars.SCIMAP_STAGING_PUBLIC_TILE_LAYERS }}'))
         self.assertEqual(store['env'], {**approved, **endpoint, 'BUILT_MANIFEST_SHA256': built, **{
             name: '${{ secrets.' + name + ' }}' for name in ('R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY')}})
-        self.assertEqual(send['env'], {
-            'BUILT_MANIFEST_SHA256': built, 'STAGING_RECEIPT': '${{ secrets.SCIMAP_STAGING_REVIEW_RECEIPT }}',
-            'APPROVED_SHA256': '${{ vars.SCIMAP_STAGING_APPROVED_SHA256 }}',
+        self.assertEqual(retain['env'], dict(pins['env'], BUILT_MANIFEST_SHA256=built))
+        self.assertEqual(render['env'], dict(approved, BUILT_MANIFEST_SHA256=built,
+                                             STAGING_DEPLOYMENT='${{ vars.SCIMAP_STAGING_DEPLOYMENT }}'))
+        self.assertEqual(send['env'], {**render['env'],
+            'STAGING_EVIDENCE': '${{ needs.staging-preview.outputs.evidence }}',
+            'EVIDENCE_SHA256': '${{ needs.staging-preview.outputs.digest }}',
+            'SCIMAP_OPERATIONS_URL': '${{ vars.SCIMAP_OPERATIONS_URL }}',
+            'SCIMAP_STAGING_CHANNEL_ID': '${{ vars.SCIMAP_STAGING_CHANNEL_ID }}',
             'SCIMAP_STAGING_REVIEW_API_TOKEN': '${{ secrets.SCIMAP_STAGING_REVIEW_API_TOKEN }}',
             'SCIMAP_STAGING_REVIEW_CARDS_ENABLED': '${{ vars.SCIMAP_STAGING_REVIEW_CARDS_ENABLED }}'})
         runner = 'scripts/run_daily_terminations.py'
         for step, argv in [(pins, [runner, '--staging-inputs']), (check, ['-Es', runner, '--staging-handoff']),
                            (recheck, ['-Es', runner, '--staging-handoff']),
+                           (retain, ['-Es', runner, '--staging-record']),
                            (store, ['-Es', runner, '--staging-publish']), (send, [runner, '--staging-review'])]:
             self.assertEqual(acceptance.run_steps([step], {}), (0, [argv]))
         name = 'staging-${{ github.run_id }}-${{ github.run_attempt }}'
