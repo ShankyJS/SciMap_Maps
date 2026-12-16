@@ -4,7 +4,8 @@ import re
 
 import alerts
 
-PREVIEW = 'https://terminations-candidate.scimap.pages.dev/grants'
+PREVIEW_SITE = 'https://terminations-candidate.scimap.pages.dev'
+COMPARISON_SITE = 'https://scienceimpacts.org'
 OPERATIONS = 'Ask the SciMap operations owner in this channel'
 DAILY_STAGES = {
     'setup': 'setting up the run',
@@ -25,9 +26,9 @@ def release_name(release_id):
     return None
 
 
-def preview_url(release_id):
+def preview_url(release_id, site=PREVIEW_SITE):
     safe_id = release_name(release_id)
-    return f'{PREVIEW}?release={safe_id}' if safe_id else ''
+    return f'{site}/grants?release={safe_id}' if safe_id else ''
 
 
 def preview_link(release_id):
@@ -35,7 +36,7 @@ def preview_link(release_id):
     return f'<{url}|Open the exact release preview>' if url else ''
 
 
-def comparison_url(manifest, release_id):
+def comparison_url(manifest, release_id, site=COMPARISON_SITE):
     safe_id = release_name(release_id)
     if 'review_summary' in manifest:
         summary, key = manifest['review_summary'], 'release_id'
@@ -45,7 +46,7 @@ def comparison_url(manifest, release_id):
             return ''
     if (safe_id and isinstance(summary, dict) and summary.get('schema_version') == 1
             and summary.get(key) == release_id):
-        return f'https://scienceimpacts.org/review/{safe_id}'
+        return f'{site}/review/{safe_id}'
     return ''
 
 

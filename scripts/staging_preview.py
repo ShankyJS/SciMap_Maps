@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import verify_staging_candidate as gate
 from select_published_termination_release import TARGETS
-from termination_reviews import staging_links
+from termination_reviews import review_links
 
 
 def digest(data):
@@ -92,10 +92,10 @@ def render(links, base, manifest, manifest_sha, changes):
 
 def evidence(env, revisions, run, fetch):
     deployment = env['STAGING_DEPLOYMENT']
-    links = staging_links(deployment, run)
     manifest_sha = env['BUILT_MANIFEST_SHA256']
     manifest, _, report = gate.release(run, manifest_sha, fetch)
     gate.check_code(manifest, revisions)
+    links = review_links(manifest, deployment)
     diff = manifest['grant_diff']
     before, prior_sha = diff['baseline_release_id'], diff['baseline_manifest_sha256']
     site = gate.live_selection(fetch, before, prior_sha)

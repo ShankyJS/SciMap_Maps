@@ -25,7 +25,20 @@ class ReviewRequestError(RuntimeError):
     pass
 
 
-def review_body(manifest_bytes, receipt):
+def review_links(manifest, staging_deployment=None):
+    preview_site, comparison_site = notifications.PREVIEW_SITE, notifications.COMPARISON_SITE
+    if staging_deployment is not None:
+        if not re.fullmatch('[0-9a-f]{8}', staging_deployment):
+            raise ReviewRequestError('Invalid staging preview')
+        preview_site = comparison_site = f'https://{staging_deployment}.scimap.pages.dev'
+    release_id = manifest['release_id']
+    comparison = notifications.comparison_url(manifest, release_id, comparison_site)
+    if not comparison:
+        raise ReviewRequestError('Missing matching release comparison link')
+    return {'previewUrl': notifications.preview_url(release_id, preview_site), 'comparisonUrl': comparison}
+
+
+def review_body(manifest_bytes, receipt, staging_deployment=None):
     digest = receipt.get('manifest_sha256', '')
     if not (isinstance(digest, str) and MANIFEST_SHA256.fullmatch(digest)
             and sha256(manifest_bytes).hexdigest() == digest):
@@ -39,11 +52,8 @@ def review_body(manifest_bytes, receipt):
         'releaseId': release_id,
         'manifestSha256': digest,
         'dataCutoff': manifest['as_of'],
-        'previewUrl': notifications.preview_url(release_id),
+        **review_links(manifest, staging_deployment),
     }
-    comparison = notifications.comparison_url(manifest, release_id)
-    if comparison:
-        body['comparisonUrl'] = comparison
     freshness = (manifest.get('sources') or {}).get('freshness') or {}
     sources = {}
     for agency, filename in (('nih', 'nih_v3_terminations.csv'), ('nsf', 'nsf_terminations.csv')):
@@ -71,13 +81,6 @@ def require_production_comparison(manifest):
         raise ReviewRequestError('Cannot verify production grant comparison') from None
 
 
-def staging_links(deployment, release_id):
-    if not re.fullmatch('[0-9a-f]{8}', deployment) or not notifications.release_name(release_id):
-        raise ReviewRequestError('Invalid staging preview')
-    site = f'https://{deployment}.scimap.pages.dev'
-    return {'previewUrl': f'{site}/grants?release={release_id}', 'comparisonUrl': f'{site}/review/{release_id}'}
-
-
 def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time.sleep, staging_deployment=None):
     staging = staging_deployment is not None
     if staging:
@@ -96,18 +99,14 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
     try:
         origin = operations_origin(origin)
         url = f'{origin}/v1/reviews'
-        body = review_body(manifest_bytes, receipt)
-        if staging:
-            body.update(staging_links(staging_deployment, receipt['release_id']))
-        else:
+        body = review_body(manifest_bytes, receipt, staging_deployment)
+        if not staging:
             if origin.rstrip('.') == TARGETS['staging'].operations_origin:
                 raise ReviewRequestError('Unexpected production route')
             ids = environ.get(REVIEWERS_ENV, '').split(',')
             if len(ids) != 3 or len(set(ids)) != 3 or not all(re.fullmatch('[UW][A-Z0-9]{8,}', i) for i in ids):
                 raise ReviewRequestError(f'Expected three distinct Slack IDs in {REVIEWERS_ENV}')
             body['reviewerIds'] = ids
-            if 'comparisonUrl' not in body:
-                raise ReviewRequestError('Missing matching release comparison link')
             require_production_comparison(json.loads(manifest_bytes))
     except (ValueError, KeyError, TypeError, AttributeError):
         raise ReviewRequestError('Invalid operations origin or published manifest data') from None

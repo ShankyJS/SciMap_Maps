@@ -15,7 +15,7 @@ from uuid import uuid4
 from compare_termination_rows import AGENCIES, CENT, _identity
 from select_published_termination_release import PUBLIC_BASE, RefuseRedirects, STAGING_RELEASES, TARGETS
 from termination_notifications import release_name
-from termination_reviews import staging_links
+from termination_reviews import review_links
 from validate_termination_outputs import (
     AGENCIES as SUFFIXES, GEO_MEASURES, LEVEL_KEYS, ORG_KEY, SOURCE_CONTRACT, Report,
     check_geography, check_institutions, reporting_week,
@@ -199,7 +199,7 @@ def verify(env, inputs, fetch=get):
     prior_report = comparison(manifest, lambda path: fetch(f'{STAGING_RELEASES}/{after}/{path}'), fetch)
     check_receipt_outputs(baseline, prior_report)
     check_code(manifest, inputs)
-    links = staging_links(receipt['deployment'], after)
+    links = review_links(manifest, receipt['deployment'])
     checked(fetch(links['previewUrl']), receipt['grants_sha256'])
     checked(fetch(links['comparisonUrl']), receipt['review_sha256'])
     selections()

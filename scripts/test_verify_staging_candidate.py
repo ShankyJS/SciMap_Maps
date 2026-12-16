@@ -248,8 +248,12 @@ class StagingGateTests(unittest.TestCase):
                 opener.return_value.open.side_effect = request
                 created = Response()
                 created.status = 201
-                review = daily.reviews.review_body(self.responses[STAGING + 'staging-1-1/manifest.json'], self.receipt['candidate'])
-                review.update(daily.reviews.staging_links('1234abcd', 'staging-1-1'), slackChannelId='sandbox', slackMessageTs='1')
+                manifest = json.loads(self.responses[STAGING + 'staging-1-1/manifest.json'])
+                self.assertNotIn('review_summary', manifest)
+                review = dict(releaseId='staging-1-1', manifestSha256=env['BUILT_MANIFEST_SHA256'],
+                              dataCutoff=manifest['as_of'], slackChannelId='sandbox', slackMessageTs='1',
+                              previewUrl='https://1234abcd.scimap.pages.dev/grants?release=staging-1-1',
+                              comparisonUrl='https://1234abcd.scimap.pages.dev/review/staging-1-1')
                 worker.return_value.open.side_effect = [created, Response(encode({'review': review}))]
                 daily.main()
                 destinations = [url.partition('?verify=')[0] for url in self.calls]
