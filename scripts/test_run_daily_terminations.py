@@ -98,7 +98,7 @@ class DailyTests(unittest.TestCase):
                 'R2_ENDPOINT': 'https://example.invalid',
             }
         publish_env.update(SCIMAP_OPERATIONS_URL='', SCIMAP_REVIEW_API_TOKEN='', SCIMAP_REVIEW_CARDS_ENABLED='true',
-                           SCIMAP_PRODUCTION_REVIEWER_IDS='U33333333,U11111111,U22222222', GITHUB_EVENT_NAME='schedule')
+                           SCIMAP_PRODUCTION_REVIEWER_IDS='U33333333,U11111111,U22222222', GITHUB_EVENT_NAME='workflow_dispatch')
         publish_env.update(review_config if review_config is not None else {
             'SCIMAP_OPERATIONS_URL': 'https://ops.example.org', 'SCIMAP_REVIEW_API_TOKEN': 'test-review-token',
         })
@@ -220,7 +220,7 @@ class DailyTests(unittest.TestCase):
         self.assertFalse((root / 'run/selection-record.json').exists())
         return report, message
 
-    def test_schedule_publishes_then_advances_latest_only(self):
+    def test_daily_dispatch_publishes_then_advances_latest_only(self):
         calls, commands, report = self.exercise()
         self.assert_grant_tables(Path(dict(commands)['publish'][2]))
         self.assertEqual([name for name, _ in calls], ['capture', 'science', 'build', 'publish', 'retain-upload-record', 'latest'])
@@ -567,7 +567,7 @@ class DailyTests(unittest.TestCase):
         manual = 'workflow_dispatch'
         self.assertTrue(acceptance.routed(build, manual, 'staging'))
         self.assertFalse(acceptance.routed(build, manual, 'daily'))
-        self.assertFalse(acceptance.routed(build, 'schedule', '', enabled=True))
+        self.assertFalse(acceptance.routed(build, 'schedule', 'staging'))
         self.assertFalse(acceptance.routed(build, manual, 'staging', ref='refs/heads/topic'))
         self.assertFalse(acceptance.routed(build, manual, 'staging', repo='fork/maps'))
         self.assertEqual(publish['needs'], 'staging-build')

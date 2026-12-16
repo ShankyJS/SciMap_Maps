@@ -25,9 +25,6 @@ on:
         description: 'Historical replay: never advance latest-validated'
         type: boolean
         default: false
-  schedule:
-    # Proposed UTC time; job stays off until the team enables SCIMAP_DAILY_ENABLED.
-    - cron: '15 13 * * *'
 
 permissions:
   contents: read
@@ -244,7 +241,7 @@ jobs:
         run: python3 scripts/run_daily_terminations.py --staging-review
 
   preflight:
-    if: (github.event_name == 'workflow_dispatch' && inputs.target == 'daily' && !inputs.maps_sha && !inputs.website_sha) || (github.event_name == 'schedule' && vars.SCIMAP_DAILY_ENABLED == 'true')
+    if: github.event_name == 'workflow_dispatch' && inputs.target == 'daily' && !inputs.maps_sha && !inputs.website_sha
     runs-on: ubuntu-latest
     steps:
       - name: Require operations acceptance before a hosted run
@@ -338,7 +335,7 @@ jobs:
         env:
           INPUT_DIR: ${{ runner.temp }}/daily-inputs
           AS_OF: ${{ inputs.as_of }}
-          PUBLISH: ${{ github.event_name == 'schedule' || inputs.publish }}
+          PUBLISH: ${{ inputs.publish }}
           HISTORICAL: ${{ inputs.historical }}
           SCIMAP_ALERT_WEBHOOK_URL: ${{ secrets.SCIMAP_ALERT_WEBHOOK_URL }}
           SCIMAP_OPERATIONS_URL: ${{ vars.SCIMAP_OPERATIONS_URL }}
@@ -415,7 +412,7 @@ jobs:
 
   report-unalerted-failure:
     needs: [preflight, candidate]
-    if: "(github.event_name == 'schedule' || (inputs.target == 'daily' && !inputs.maps_sha && !inputs.website_sha)) && (failure() || cancelled()) && needs.candidate.outputs.slack_reported != 'true'"
+    if: "inputs.target == 'daily' && !inputs.maps_sha && !inputs.website_sha && (failure() || cancelled()) && needs.candidate.outputs.slack_reported != 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: scimap-candidates

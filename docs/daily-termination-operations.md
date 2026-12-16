@@ -118,8 +118,8 @@ October release is no longer needed.
 This section covers the `daily` target. The [staging target](staging-candidate.md) has separate prerequisites and storage.
 
 The workflow runs on GitHub-hosted `ubuntu-latest`.
-This change does not register a runner. Scheduled execution remains off until
-`SCIMAP_DAILY_ENABLED=true`. A manual run first requires
+A Cloudflare Cron Trigger dispatches the same workflow as a manual operator
+(see [daily runbook](daily-terminations-runbook.md)). Both daily paths require
 `SCIMAP_RUNTIME_READY=true`, which means the team accepts GitHub-hosted runs.
 
 The workflow installs and caches R matching `r-version.txt`, every package in
@@ -147,11 +147,11 @@ the environment variables. Configure suitable environment reviewers before enabl
 publication. No secret or repository access policy is changed by this PR.
 The workflow records the analysis revision through checkout and pins the website
 revision explicitly. Update that pin through review when website tooling changes.
-The schedule is proposed as 13:15 UTC; cutoff is the UTC date and recorded per run.
+Cloudflare owns the schedule; the UTC cutoff date is recorded per run.
 The concurrency group serializes publishers and does not cancel an active upload.
 The old website updater is not activated or modified here.
 
-Before setting either readiness/enablement flag:
+Before enabling automated daily runs:
 
 1. Assign a primary operations owner and backup, confirm source freshness,
    unmatched-location and retention rules, and agree the proposed schedule.
@@ -162,7 +162,7 @@ Before setting either readiness/enablement flag:
 5. Review [website selection and rollback](daily-terminations-runbook.md#promote-and-roll-back)
    and complete the [isolated Slack publication rehearsal](staging-termination-publish.md#live-rehearsal-checkpoints-pending)
    before production cutover.
-6. Enable the daily flag only after acceptance and observe successful scheduled runs.
+6. Enable the Cloudflare trigger only after acceptance and observe successful scheduled runs.
 
 An upload/pointer timeout is uncertain. Inspect saved records and current objects
 before retrying; never reuse the same immutable release ID or blindly replay a

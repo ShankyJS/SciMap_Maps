@@ -7,11 +7,23 @@ before merging the workflow changes. These instructions cover the default
 `daily` target. For `target=staging`, follow the [staging candidate runbook](staging-candidate.md)
 instead: `publish=false` does not prevent a staging upload.
 
-The schedule stays off until
-`SCIMAP_DAILY_ENABLED=true`. A manual candidate run stays off until
-`SCIMAP_RUNTIME_READY=true`. Candidate publication stays off unless the run is scheduled
-or the manual `publish` input is true. This document does not enable either
-flag and does not create GitHub secrets or variables.
+Cloudflare Cron Triggers and manual operators use the same `workflow_dispatch`
+on upstream `main`. GitHub has no native schedule. Daily runs require
+`SCIMAP_RUNTIME_READY=true` and default to `publish=false`.
+
+For a production candidate, send `target=daily`, `publish=true`,
+`historical=false` and `as_of` set to the current UTC date (`YYYY-MM-DD`;
+blank uses the runner's UTC date). Omit `maps_sha` and `website_sha`.
+This compares against live data, advances `latest-validated` and, with review
+cards enabled, requests one review for all three reviewers. Website selection
+requires separate Publish after approval.
+
+Before enabling Cloudflare, confirm this dispatch-only workflow is on `main`
+and check for queued, running or completed candidates for the UTC day.
+Pause automation at Cloudflare, not via the retired `SCIMAP_DAILY_ENABLED`
+variable. Before a manual retry inspect Actions, `latest-validated` and the
+review status: a run can fail after publication, and concurrency does not
+prevent a second candidate for the same day.
 
 The workflow installs the pinned toolchain on the runner and caches it: R
 4.6.1 from `r-version.txt`, every package in `r-packages.lock.csv`, Python
@@ -80,7 +92,6 @@ workflow have drained. Leave `SCIMAP_REVIEW_CARDS_ENABLED` unset or `false`.
 | `R2_RECEIPTS_ACCESS_KEY_ID` / `R2_RECEIPTS_SECRET_ACCESS_KEY` | Environment secrets | Repository admin | Separate selector key pair for reading durable receipts and retaining selection audits in `scimap-private-inputs`. |
 | `R2_ENDPOINT` | Environment variable | Repository admin | `https://17067e7373bbfee2043fe5186d66aeb9.r2.cloudflarestorage.com`. The daily job and the production selector refuse any other value before their first R2 request. |
 | `SCIMAP_RUNTIME_READY` | Repository variable | Operations owner, after the team accepts GitHub-hosted runs | Must be `true` or every run fails preflight. |
-| `SCIMAP_DAILY_ENABLED` | Repository variable | Operations owner, after this acceptance and team sign-off | Must be `true` before the 13:15 UTC schedule can start. Leave unset until then. |
 | `SCIMAP_OPERATIONS_URL` | Environment variable | Operations owner | Bare HTTPS origin of the production approval Worker. Shared by the daily review sender and Slack Publish. |
 | `SCIMAP_PRODUCTION_REVIEWER_IDS` | Environment secret | Operations owner | Three distinct Slack member IDs in provisioned order, comma-separated without spaces. |
 | `SCIMAP_REVIEW_CARDS_ENABLED` | Environment variable | Operations owner, only after review delivery is authorized | Defaults off. Only the exact value `true` enables cards. |
@@ -132,7 +143,7 @@ those paths.
 
 ## Manual run
 
-1. Confirm the private bucket and object exist, the environment secrets above are set, and `SCIMAP_RUNTIME_READY=true`. Leave `SCIMAP_DAILY_ENABLED` unset.
+1. Confirm the private bucket and object exist, the environment secrets above are set, and `SCIMAP_RUNTIME_READY=true`. Keep the Cloudflare trigger paused during the drill.
 2. Actions → **Daily termination candidate** → **Run workflow** on the reviewed branch. Keep `target=daily` and leave `maps_sha` and `website_sha` blank; either pin skips the daily jobs.
 3. `as_of` blank uses the current UTC date. Set `YYYY-MM-DD` to replay a cutoff.
 4. Leave `publish` false for the first hosted run. That run still downloads the private county file, so it reads R2. It does not upload a release or move a pointer. Use it to confirm the toolchain, the scientific job, and the 180-minute hosted-runner memory and disk limit. That fit was not measured in this change.
@@ -401,4 +412,4 @@ Live steps, in order, when the window is open:
 2. Follow [Staging release only](#staging-release-only) with a fresh cutoff. Verify the upload receipt, absence of a selection record, and unchanged shared pointers.
 3. Forced schema failure: copy an approved snapshot, delete the `spent_at_disruption` column from `nih_v3_terminations.csv`, and run with `--source-snapshot` pointing at that copy, `--publish`, and `--notify`. The run must fail at `science`, alert as above, and leave both pointers unchanged. Do not repair the snapshot in place. Use a new output directory for the corrected rerun.
 4. For the daily workflow drill, do A-B-A on `latest-validated` only, using releases with the same cutoff or applying the manual checks in an isolated staging deployment. Save A, apply B and check its public `release_id`, then apply A and check it again. The selector refuses older cutoffs; do not work around the guard. `website-release.json` stays unchanged for this daily drill. Test the new website button separately, before the frontend switches to the live pointer, or in a team-approved window.
-5. Team sign-off before anyone sets `SCIMAP_DAILY_ENABLED=true`.
+5. Obtain team sign-off before enabling the Cloudflare trigger.

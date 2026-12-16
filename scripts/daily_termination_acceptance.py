@@ -77,11 +77,10 @@ def run_steps(steps, env, *, tools=None, expected_files=None):
     return code, calls
 
 
-def routed(job, event, target, *, result='success', enabled=False, reported=False,
+def routed(job, event, target, *, result='success', reported=False,
            maps='', website='', ref='refs/heads/main', repo='scienceimpacts/SciMap_Maps'):
     values = {'github.event_name': event, 'github.ref': ref, 'github.repository': repo,
               'inputs.target': target, 'inputs.maps_sha': maps, 'inputs.website_sha': website,
-              'vars.SCIMAP_DAILY_ENABLED': str(enabled).lower(),
               'needs.candidate.outputs.slack_reported': str(reported).lower(),
               'failure()': result == 'failure', 'cancelled()': result == 'cancelled',
               'success()': result == 'success', 'always()': True, 'true': True, 'false': False}
@@ -176,13 +175,14 @@ def workflow_checks(text):
             and daily_env.get('SCIMAP_PRODUCTION_REVIEWER_IDS') == '${{ secrets.SCIMAP_PRODUCTION_REVIEWER_IDS }}',
             'daily review delivery uses the environment opt-in, Worker origin, and review token',
         ),
-        'schedule_gate': check(
-            inputs['target']['default'] == 'daily' and inputs['target']['options'] == ['daily', 'staging']
+        'dispatch_gate': check(
+            set(workflow['on']) == {'workflow_dispatch'}
+            and inputs['target']['default'] == 'daily' and inputs['target']['options'] == ['daily', 'staging']
             and routed(preflight, 'workflow_dispatch', 'daily')
             and not routed(preflight, 'workflow_dispatch', 'staging')
             and not any(routed(preflight, 'workflow_dispatch', 'daily', **{key: 'pin'}) for key in ('maps', 'website'))
-            and not routed(preflight, 'schedule', '') and routed(preflight, 'schedule', '', enabled=True),
-            'schedule stays behind SCIMAP_DAILY_ENABLED',
+            and not routed(preflight, 'schedule', 'daily'),
+            'only daily dispatches without staging pins enter candidate preflight',
         ),
         'r2_endpoint_pin': check(
             'r2_endpoint' in order and 'inputs' in order and order.index('r2_endpoint') < order.index('inputs')
@@ -219,7 +219,7 @@ def workflow_checks(text):
             set(alert.get('needs', [])) == {'preflight', 'candidate'}
             and alert.get('environment') == 'scimap-candidates'
             and all(routed(alert, event, target, result=status, reported=sent)
-                    == (target != 'staging' and status != 'success' and not sent)
+                    == (target == 'daily' and status != 'success' and not sent)
                     for event, target in [('schedule', ''), ('workflow_dispatch', 'daily'), ('workflow_dispatch', 'staging')]
                     for status in ('success', 'failure', 'cancelled') for sent in (True, False))
             and not any(routed(alert, 'workflow_dispatch', 'daily', result='failure', **{key: 'pin'})
@@ -237,10 +237,12 @@ def workflow_checks(text):
         ),
         'publish_default_off': check(
             publish.get('type') == 'boolean' and publish.get('default') is False
-            and daily_env.get('PUBLISH') == "${{ github.event_name == 'schedule' || inputs.publish }}"
+            and daily_env.get('PUBLISH') == '${{ inputs.publish }}'
+            and daily_env.get('AS_OF') == '${{ inputs.as_of }}'
             and off is not None and '--publish' not in off
-            and on is not None and '--publish' in on,
-            'manual publish defaults to false and omits --publish; scheduled runs publish',
+            and on is not None and '--publish' in on
+            and '--as-of 2026-01-02' in ' '.join(on),
+            'dispatch defaults to no publication and forwards the requested cutoff',
         ),
         'aws_cli_check': check(
             runtime_checks(raw_steps.get('Check pinned runtime', {})),
