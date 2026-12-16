@@ -38,8 +38,9 @@ Use the `clvcooke/scimap` checkout `ref` in the `candidate` job of the
 [daily workflow](../.github/workflows/daily-terminations.yml) for daily release tooling. The
 builder emits a public projection instead of the raw run report. The daily card requires a
 [verified grant comparison](daily-termination-operations.md#grant-comparison-for-release-review-s01-57-t06-t08-t10).
-It derives the comparison link from `grant_diff.candidate_release_id` when the
-legacy `review_summary` is absent. If present, that summary must still match.
+When `review_summary` is absent, the card derives the comparison link from
+`grant_diff.candidate_release_id`. If present, `review_summary` must use schema
+version 1 and its `release_id` must match the candidate; there is no fallback.
 It links to the candidate map and
 `https://scienceimpacts.org/review/<release-id>`. The workflow still uses
 committed `data/` as its schema baseline, not a verified prior upstream capture.
@@ -195,8 +196,9 @@ To rehearse Slack approval and website selection for an uploaded release, follow
 Only a non-historical candidate that passed upload verification, private
 receipt retention and `latest-validated` selection triggers a request. The
 request uses the verified manifest's cutoff and NIH/NSF freshness and sends
-all three IDs explicitly as `reviewerIds`. There is no staging fallback. A network error or `502 slack_post_failed`
-retries the same request up to twice; the service deduplicates by release ID and
+all three IDs explicitly as `reviewerIds`. There is no staging fallback. On a
+network error or `502 slack_post_failed`, only the daily workflow retries the
+same request up to twice; the service deduplicates by release ID and
 manifest hash. Never regenerate or edit the request to work around a conflict.
 
 For the December 16 candidate only, **Recover December 16 termination review**
