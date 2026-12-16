@@ -537,7 +537,8 @@ class DailyTests(unittest.TestCase):
         built = '${{ needs.staging-build.outputs.manifest }}'
         for step, digest in [(check, '${{ steps.build.outputs.manifest }}'), (recheck, built)]:
             self.assertEqual(step['env'], dict(approved, BUILT_MANIFEST_SHA256=digest,
-                             PUBLIC_RELEASE_PATHS='${{ vars.SCIMAP_STAGING_PUBLIC_RELEASE_PATHS }}'))
+                             PUBLIC_RELEASE_PATHS='${{ vars.SCIMAP_STAGING_PUBLIC_RELEASE_PATHS }}',
+                             PUBLIC_TILE_LAYERS='${{ vars.SCIMAP_STAGING_PUBLIC_TILE_LAYERS }}'))
         self.assertEqual(store['env'], {**approved, **endpoint, 'BUILT_MANIFEST_SHA256': built, **{
             name: '${{ secrets.' + name + ' }}' for name in ('R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY')}})
         self.assertEqual(send['env'], {

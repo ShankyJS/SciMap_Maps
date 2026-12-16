@@ -368,6 +368,7 @@ def staging_handoff(env, inputs):
     import fetch_daily_inputs as sources
     import verify_staging_candidate as gate
     from hashlib import file_digest, sha256
+    from staging_tiles import check_tile
 
     revisions = approved_revisions(env, inputs)
     run = staging_run(env)
@@ -389,6 +390,9 @@ def staging_handoff(env, inputs):
             digests[path.relative_to(root)] = file_digest(stream, 'sha256')
 
     # A tile level is one approved path template, pinned by the digest of its whole tree.
+    layers = gate.parse(env['PUBLIC_TILE_LAYERS'])
+    gate.require(gate.matches(layers, (gate.NAME, (gate.NAME, (gate.NAME, 'string|number|boolean')))))
+    gate.require(layers.keys() == {name.split('/')[1] for name in paths if name.startswith('tiles/')})
     members = {}
     for name in paths:
         tiles = re.fullmatch(r'(tiles/[a-z]+/)\{z\}/\{x\}/\{y\}\.pbf', name)
@@ -415,6 +419,7 @@ def staging_handoff(env, inputs):
         if '{z}' in name:
             tree = sha256()
             for path in matched:
+                check_tile((root / path).read_bytes(), layers[path.parts[1]])
                 tree.update(Path(*path.parts[2:]).as_posix().encode() + b'\0' + digests[path].digest())
             gate.require(len(matched) == entry['file_count'])
         else:

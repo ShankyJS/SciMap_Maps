@@ -165,8 +165,12 @@ def verify(env, inputs, fetch=get):
     diff = manifest['grant_diff']
     checked(json.dumps(diff, sort_keys=True, separators=(',', ':'), allow_nan=False).encode(), receipt['diff_sha256'])
     require(diff['baseline_release_id'] == before and diff['baseline_manifest_sha256'] == baseline['manifest_sha256'])
+    baseline_snapshot = None
+    if 'grant_review' in previous_manifest['artifacts'].get('tables', {}):
+        baseline_snapshot = check_snapshot(grant_table(previous_manifest, 'grant_review',
+            lambda path: fetch(f'{PUBLIC_BASE}/releases/{before}/{path}')))
     comparison(manifest, lambda path: fetch(f'{STAGING_RELEASES}/{after}/{path}'),
-               previous_cutoff=date.fromisoformat(previous_manifest['as_of']))
+               previous_cutoff=date.fromisoformat(previous_manifest['as_of']), baseline=baseline_snapshot)
     check_code(manifest, inputs)
     links = staging_links(receipt['deployment'], after)
     checked(fetch(links['previewUrl']), receipt['grants_sha256'])
@@ -376,7 +380,15 @@ def contribution(agency, components, scope, cutoff):
     return units, sum(known, Decimal(0)) if known or not amounts else None
 
 
-def check_records(row, components):
+def grant_table(manifest, name, read):
+    entry = manifest['artifacts']['tables'][name]
+    require(matches(entry, {'path': re.escape(f'tables/{name}.json'), **FILE}))
+    raw = checked(read(entry['path']), entry['sha256'])
+    require(len(raw) == entry['bytes'])
+    return parse(raw)
+
+
+def check_records(row, components, live):
     agency, records = row['agency'], row['records']
     require(bool(components) == (row['category'] != 'deletion'))
     spec = AGENCY[agency]
@@ -392,6 +404,8 @@ def check_records(row, components):
         require(component not in seen)
         seen.add(component)
         values = components.get(component, {})
+        if live is not None:
+            require(component in components or component in live)
         require(isinstance(record['changes'], list) and record['changes'])
         fields = {}
         for change in record['changes']:
@@ -402,6 +416,8 @@ def check_records(row, components):
             before, after, delta = change['before'], change['after'], change['delta']
             require(field not in fields and after == values.get(field))
             require(row['category'] != 'insertion' or before is None)
+            if live is not None:
+                require(before == live.get(component, {}).get(field))
             monetary = field in MONETARY[agency]
             require(not monetary or money(before))
             if monetary and before is not None and after is not None:
@@ -409,16 +425,49 @@ def check_records(row, components):
             else:
                 require(delta is None)
             fields[field] = before
-        if fields.keys() == FIELDS[agency] and all(value is None for value in fields.values()):
+        if (live is not None and component not in live) or (
+                live is None and fields.keys() == FIELDS[agency] and all(value is None for value in fields.values())):
             previous.pop(component, None)
         else:
             previous[component] = values | fields
     if row['category'] == 'insertion':
         require(seen == components.keys())
+        previous = {}
+    if live is not None:
+        require(live.keys() == previous.keys())
+        for component, values in previous.items():
+            require(values.items() <= live[component].items())
+        previous = live
+    require(bool(previous) == (row['category'] != 'insertion'))
     return previous
 
 
-def comparison(manifest, read, *, previous_cutoff=None):
+def impact_units(agency, components, scope, cutoff, impact):
+    amount = impact[scope + '_dollars']
+    declared = Decimal(amount) if amount is not None else None
+    field = AGENCY[agency].loss_field
+    dates = {'date'} if agency == 'NSF' else (
+        {'latest_date_impacted', 'date_reinstated'} if scope == 'current' else {'earliest_date_impacted'})
+    if cutoff is not None and all(dates | {field} <= values.keys() for values in components.values()):
+        units, dollars = contribution(agency, components, scope, cutoff)
+        require(bool(units) == impact[scope] and declared == dollars)
+        return units
+    if agency == 'NSF' and 'termination_date' in components and all(field in v for v in components.values()):
+        events = [components['termination_date']]
+        if scope == 'current' and not impact[scope] and 'reinstatement_date' in components:
+            events.append(components['reinstatement_date'])
+        known = [Decimal(v[field]) for v in events if v[field] is not None]
+        require(declared == (sum(known) if known else None))
+    elif agency == 'NIH' and not impact[scope]:
+        require(declared == 0)
+    elif len(components) == 1 and impact[scope]:
+        values = next(iter(components.values()))
+        if field in values:
+            require(declared == (None if values[field] is None else Decimal(values[field])))
+    return int(impact[scope])
+
+
+def comparison(manifest, read, *, previous_cutoff=None, baseline=None):
     """Require the public grant comparison: its pinned row file must agree with the manifest."""
     diff = manifest['grant_diff']
     require(diff.keys() == {'schema_version', 'baseline_release_id', 'baseline_manifest_sha256', 'candidate_release_id',
@@ -428,13 +477,8 @@ def comparison(manifest, read, *, previous_cutoff=None):
             and matches(diff['totals'], {'before': TOTALS, 'after': TOTALS})
             and release_name(diff['baseline_release_id'])
             and diff['baseline_release_id'] != diff['candidate_release_id'] == manifest['release_id'])
-    files = {}
-    for name in ('grant_changes', 'grant_review'):
-        entry = manifest['artifacts']['tables'][name]
-        require(matches(entry, {'path': re.escape(f'tables/{name}.json'), **FILE}))
-        files[name] = checked(read(entry['path']), entry['sha256'])
-        require(len(files[name]) == entry['bytes'])
-    snapshot = check_snapshot(parse(files['grant_review']))
+    rows = grant_table(manifest, 'grant_changes', read)
+    snapshot = check_snapshot(grant_table(manifest, 'grant_review', read))
     for side in ('before', 'after'):
         for scope in ('current', 'cumulative'):
             totals = {}
@@ -444,7 +488,6 @@ def comparison(manifest, read, *, previous_cutoff=None):
             (nih, nih_cents), (nsf, nsf_cents), (grants, cents) = totals.values()
             # Each dollar total is rounded separately, so the sum may be one cent off.
             require(grants == nih + nsf and abs(cents - nih_cents - nsf_cents) <= 1)
-    rows = parse(files['grant_changes'])
     require(isinstance(rows, list))
     counts = {'insertions': 0, 'deletions': 0, 'modifications': 0}
     seen = set()
@@ -461,7 +504,8 @@ def comparison(manifest, read, *, previous_cutoff=None):
         seen.add(key)
         agency, grant = key
         components = snapshot[agency].pop(grant, {})
-        previous = check_records(row, components)
+        live = baseline[agency].pop(grant, {}) if baseline is not None else None
+        previous = check_records(row, components, live)
         category = row['category']
         require(category + 's' in counts)
         counts[category + 's'] += 1
@@ -469,21 +513,14 @@ def comparison(manifest, read, *, previous_cutoff=None):
             require(row[side] is None if category == absent else matches(row[side], IMPACT))
             impact = row[side]
             if impact is not None:
-                if side == 'after':
-                    require(impact['institutions'] == sorted({v['org_name'] for v in components.values() if v['org_name']}))
+                records, as_of = (components, cutoff) if side == 'after' else (previous, previous_cutoff)
+                if all('org_name' in v for v in records.values()):
+                    require(impact['institutions'] == sorted({v['org_name'] for v in records.values() if v['org_name']}))
                 for scope in ('current', 'cumulative'):
                     amount = impact[scope + '_dollars']
-                    units = int(impact[scope])
-                    if side == 'after':
-                        units, dollars = contribution(agency, components, scope, cutoff)
-                        require(bool(units) == impact[scope])
-                        require((Decimal(amount) if amount is not None else None) == dollars)
-                    elif agency == 'NIH' and len(previous) > 1 and impact[scope]:
-                        if previous_cutoff is None:
-                            additional_subgrants[scope] += len(previous) - 1
-                        else:
-                            units, _ = contribution(agency, previous, scope, previous_cutoff)
-                            require(units > 0)
+                    units = impact_units(agency, records, scope, as_of, impact)
+                    if as_of is None and agency == 'NIH' and impact[scope]:
+                        additional_subgrants[scope] += len(records) - 1
                     remaining[side][agency][scope] -= units
                     for group in (agency, 'combined'):
                         balance = balances[side][group][scope]
@@ -493,22 +530,27 @@ def comparison(manifest, read, *, previous_cutoff=None):
         require(category != 'modification' or row['before'] != row['after'] or any(
             change['before'] != change['after'] for record in row['records'] for change in record['changes']))
     require(all(type(count) is int for count in diff['counts'].values()) and counts == diff['counts'])
-    for agency, scopes in remaining['after'].items():
-        for scope, count in scopes.items():
-            extra = additional_subgrants[scope] if agency == 'NIH' else 0
-            require(count <= remaining['before'][agency][scope] <= count + extra)
-            require(count == sum(contribution(agency, components, scope, cutoff)[0]
-                                 for components in snapshot[agency].values()))
-    unchanged = {agency: len(grants) for agency, grants in snapshot.items()}
-    unchanged['combined'] = sum(unchanged.values())
-    for agency in unchanged:
-        for scope in ('current', 'cumulative'):
-            before = balances['before'][agency][scope]
-            after = balances['after'][agency][scope]
+    require(baseline is None or baseline == snapshot)
+    for scope in ('current', 'cumulative'):
+        for side, as_of in (('after', cutoff), ('before', previous_cutoff or cutoff)):
+            sums = {}
+            for agency, grants in snapshot.items():
+                contributions = [contribution(agency, components, scope, as_of) for components in grants.values()]
+                count = sum(units for units, _ in contributions)
+                extra = additional_subgrants[scope] if side == 'before' and agency == 'NIH' else 0
+                require(count <= remaining[side][agency][scope] <= count + extra)
+                amounts = [amount for _, amount in contributions]
+                sums[agency] = None if None in amounts else sum(amounts, Decimal(0))
+            sums['combined'] = None if None in sums.values() else sum(sums.values(), Decimal(0))
+            for group, expected in sums.items():
+                residual = balances[side][group][scope]
+                if residual is not None and expected is not None:
+                    require(abs(residual - expected) <= CENT)
+        for group in TOTALS:
+            before = balances['before'][group][scope]
+            after = balances['after'][group][scope]
             if before is not None and after is not None:
-                require(abs(after - before) <= Decimal('0.01'))
-            if not unchanged[agency]:
-                require(all(value is None or abs(value) <= Decimal('0.01') for value in (before, after)))
+                require(abs(after - before) <= CENT)
 
 
 def check_code(manifest, inputs):

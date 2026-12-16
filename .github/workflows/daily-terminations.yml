@@ -127,6 +127,7 @@ jobs:
           APPROVED_WEBSITE_SHA: ${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}
           PUBLIC_RELEASE_PATHS: ${{ vars.SCIMAP_STAGING_PUBLIC_RELEASE_PATHS }}
           BUILT_MANIFEST_SHA256: ${{ steps.build.outputs.manifest }}
+          PUBLIC_TILE_LAYERS: ${{ vars.SCIMAP_STAGING_PUBLIC_TILE_LAYERS }}
         run: python3 -Es scripts/run_daily_terminations.py --staging-handoff
       - uses: actions/upload-artifact@v4
         with:
@@ -157,6 +158,7 @@ jobs:
           APPROVED_WEBSITE_SHA: ${{ vars.SCIMAP_STAGING_WEBSITE_SHA }}
           PUBLIC_RELEASE_PATHS: ${{ vars.SCIMAP_STAGING_PUBLIC_RELEASE_PATHS }}
           BUILT_MANIFEST_SHA256: ${{ needs.staging-build.outputs.manifest }}
+          PUBLIC_TILE_LAYERS: ${{ vars.SCIMAP_STAGING_PUBLIC_TILE_LAYERS }}
         run: python3 -Es scripts/run_daily_terminations.py --staging-handoff
       - name: Upload the checked release to the staging bucket only
         env:

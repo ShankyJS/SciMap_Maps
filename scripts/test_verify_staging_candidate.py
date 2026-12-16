@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import gzip
 import io
 import json
 import os
@@ -419,10 +420,12 @@ class StagingGateTests(unittest.TestCase):
             manifest['artifacts']['inputs']['scientific_run']['sha256'] = digest(encode(projection))
             manifest['artifacts']['inputs']['analysis_files'] = artifact('inputs/analysis-files.json', encode(index))
             tree = sha256()  # The website's digest_tree: path order, not string order.
-            for tile in ('2/1/1', '10/1/1'):
+            polygon = bytes.fromhex('1a2a 7802 0a06 737461746573 1211 12020000 1803 2209 09000012140000140f '
+                                    '1a026964 22040a024d44 288020')
+            for tile, data in [('2/1/1', polygon), ('10/1/1', gzip.compress(polygon))]:
                 path = root / f'tiles/states/{tile}.pbf'
                 path.parent.mkdir(parents=True)
-                path.write_bytes(tile.encode())
+                path.write_bytes(data)
             for path in sorted((root / 'tiles/states').rglob('*.pbf')):
                 tree.update(path.relative_to(root / 'tiles/states').as_posix().encode() + b'\0' + sha256(path.read_bytes()).digest())
             tiles = 'tiles/states/{z}/{x}/{y}.pbf'
@@ -432,6 +435,7 @@ class StagingGateTests(unittest.TestCase):
             tables = ['tables/grant_changes.json', 'tables/grant_review.json']
             env = dict(RUNNER_TEMP=work, GITHUB_RUN_ID='1', GITHUB_RUN_ATTEMPT='1',
                        APPROVED_MAPS_SHA=inputs['maps_sha'], APPROVED_WEBSITE_SHA=inputs['website_sha'],
+                       PUBLIC_TILE_LAYERS=json.dumps({'states': {'states': {'id': 'string'}}}),
                        PUBLIC_RELEASE_PATHS=json.dumps([report, 'institutions.json', tiles, *tables, *extra]), BUILT_MANIFEST_SHA256=digest(raw))
             daily.staging_handoff(env, inputs)
             destination = Path(work) / 'review'
@@ -507,6 +511,12 @@ class StagingGateTests(unittest.TestCase):
                 cases.append((None, 'state_totals', encode({'STATE_LOSSES': {'MD': invalid}})))
             cases.append(('inputs', 'analysis_files', encode({})))
             cases.append(('inputs', 'analysis_files', encode({**index, downloads[0]: dict(bytes=3, sha256='0' * 64)})))
+            changed = deepcopy(self.snapshot)
+            changed['NSF'][0][2]['total_loss'] = '700.00'
+            cases.append(('tables', 'grant_review', encode(changed)))
+            swapped = deepcopy(self.grants)
+            swapped[1]['before'], swapped[2]['before'] = swapped[2]['before'], swapped[1]['before']
+            cases.append(('tables', 'grant_changes', encode(swapped)))
             for group, name, data in cases:
                 rehashed = deepcopy(manifest)
                 artifacts = rehashed['artifacts']
@@ -527,7 +537,11 @@ class StagingGateTests(unittest.TestCase):
             for name in ('institutions.json', 'tiles/states/2/1/1.pbf'):
                 path = root / name
                 kept = path.read_bytes()
-                for data in (private, county):
+                for data in (private, county, gzip.compress(county), gzip.compress(private),
+                             gzip.compress(polygon.replace(b'states', b'secret')),
+                             gzip.compress(polygon.replace(b'id', b'xx')),
+                             gzip.compress(polygon.replace(b'\x0f\x1a', b'\x00\x1a')),
+                             gzip.compress(polygon) + gzip.compress(county)):
                     path.write_bytes(data)
                     rehashed = deepcopy(manifest)
                     if name == 'institutions.json':
@@ -627,8 +641,11 @@ class StagingGateTests(unittest.TestCase):
                         self.rejected(totals=totals)
         self.grants[1]['before'].update(current=False, current_dollars=None)
         self.rejected()
-        self.diff['totals']['before']['NIH']['current']['grants'] = 1
-        self.diff['totals']['before']['combined']['current']['grants'] = 4
+        self.diff['totals']['before']['NIH']['current'].update(grants=1, dollars='5.01')
+        self.diff['totals']['before']['combined']['current'].update(grants=4, dollars='25.10')
+        self.rejected()
+        self.grants[1]['before']['current_dollars'] = '0.00'
+        self.grants[1]['records'][0]['changes'].append(dict(field='date_reinstated', before='2026-12-01', after=None, delta=None))
         self.set_diff()
         gate.verify(self.approval(), self.inputs, self.fetch)
 
@@ -662,6 +679,70 @@ class StagingGateTests(unittest.TestCase):
         self.set_diff()
         gate.verify(self.approval(), self.inputs, self.fetch)
         self.snapshot['NIH'][0][2]['date_reinstated'] = '2026-12-15'
+        self.rejected()
+
+    def test_legacy_before_impacts_cannot_cancel_each_other(self):
+        first, second = [row['before'] for row in self.grants[1:]]
+        for field in ('current_dollars', 'cumulative_dollars'):
+            with patch.dict(first, {field: '5.01'}), patch.dict(second, {field: '5.00'}):
+                self.rejected()
+            with patch.dict(first, {field: None}):
+                self.rejected()
+        with patch.dict(first, institutions=['Other']):
+            self.rejected()
+
+    def test_live_snapshot_binds_prior_fields_categories_and_unchanged_ids(self):
+        base = self.base('live')
+        path = 'tables/grant_review.json'
+        manifest = json.loads(self.responses[base + 'manifest.json'])
+        prior = deepcopy(self.snapshot)
+        prior['NIH'][0][0] = 'deletion'
+        prior['NIH'][0][2]['current_loss'] = '5.01'
+        prior['NIH'][1][2]['current_loss'] = '5.00'
+
+        def pin(snapshot):
+            data = encode(snapshot)
+            self.responses[base + path] = data
+            manifest['artifacts']['tables']['grant_review'] = dict(path=path, bytes=len(data), sha256=digest(data))
+            self.set_manifest('baseline', manifest)
+
+        pin(prior)
+        gate.verify(self.approval(), self.inputs, self.fetch)
+        self.responses[base + path] += b' '
+        with self.assertRaises(ValueError):
+            gate.verify(self.approval(), self.inputs, self.fetch)
+        for agency, index, field, value in [('NIH', 0, 'org_name', 'Other'), ('NIH', 1, 'current_loss', '5.20'),
+                                             ('NSF', 0, 'status', 'different')]:
+            wrong = deepcopy(prior)
+            wrong[agency][index][2][field] = value
+            pin(wrong)
+            with self.assertRaises(ValueError):
+                gate.verify(self.approval(), self.inputs, self.fetch)
+        for column, value in [(0, 'insertion'), (1, 'missing')]:
+            wrong = deepcopy(prior)
+            wrong['NIH'][0][column] = value
+            pin(wrong)
+            with self.assertRaises(ValueError):
+                gate.verify(self.approval(), self.inputs, self.fetch)
+
+    def test_prior_nsf_reinstatement_uses_signed_adjustment(self):
+        previous = dict(self.snapshot['NSF'][0][2], date='2026-02-01', total_loss='-6.00', status='reinstated')
+        record = dict(identity={'date_status': 'reinstatement_date'}, changes=[
+            dict(field=key, before=value, after=None, delta=None) for key, value in previous.items()])
+        before = dict(institutions=['University'], current=False, cumulative=True,
+                      current_dollars='1.00', cumulative_dollars='7.00')
+        self.grants.append(dict(agency='NSF', grant_id='0', category='modification', records=[record],
+                                before=before, after=dict(before, current=True, current_dollars='7.00')))
+        self.diff['counts']['modifications'] += 1
+        self.diff['totals']['before']['NSF']['current'].update(grants=2, dollars='14.09')
+        self.diff['totals']['before']['combined']['current'].update(grants=4, dollars='24.10')
+        self.set_diff()
+        gate.verify(self.approval(), self.inputs, self.fetch)
+        before['current_dollars'] = None
+        self.rejected()
+
+    def test_unchanged_snapshot_must_explain_residual_dollars(self):
+        self.snapshot['NSF'][0][2]['total_loss'] = '700.00'
         self.rejected()
 
     def test_unknown_component_loss_is_not_zero(self):

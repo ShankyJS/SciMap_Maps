@@ -72,6 +72,14 @@ grant comparison, and that `scientific-run.json` holds only the public
 projection fields. The receipt and public readback must match the original
 manifest digest.
 
+Set the protected `SCIMAP_STAGING_PUBLIC_TILE_LAYERS` from the independently
+reviewed website release definitions, never from candidate tiles. It maps each
+tile directory to allowed layer names and their public property types (`string`,
+`number`, `boolean`). For example, `{"states":{"states":{"id":"string"}}}`
+illustrates the format only. Both handoffs decode each raw or gzip MVT 2
+polygon tile against this contract before transfer. Missing definitions block
+publication.
+
 Before review, an independent owner must approve the exact UTF-8 bytes of
 `SCIMAP_STAGING_REVIEW_RECEIPT` (environment secret) with their SHA-256 in
 `SCIMAP_STAGING_APPROVED_SHA256` (environment variable). No receipt, token,
