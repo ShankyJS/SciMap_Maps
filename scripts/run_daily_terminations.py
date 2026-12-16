@@ -407,7 +407,7 @@ def staging_handoff(env, inputs):
     report = gate.check_release(manifest, run, lambda name: (root / name).read_bytes())
     private = {sources.read_lock(sources.LOCK)[sources.COUNTY_NAME][1], report['report_sha256']}
     gate.require(all(digest.hexdigest() not in private for digest in digests.values()))
-    gate.comparison(manifest, lambda name: (root / name).read_bytes())
+    gate.comparison(manifest, lambda name: (root / name).read_bytes(), gate.get)
     for name in gate.PUBLIC_JSON - {'inputs/scientific-run.json', 'inputs/analysis-files.json',
                                     'tables/grant_review.json', 'tables/grant_changes.json'}:
         gate.check_public_json(name, gate.parse((root / name).read_bytes()))
