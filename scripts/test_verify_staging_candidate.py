@@ -583,6 +583,16 @@ class StagingGateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 daily.staging_handoff({**env, 'REQUESTED_CUTOFF': '2026-12-16'}, inputs)
             self.assertFalse((root.parent / 'public').exists())
+            # A plausible one-cent rounding residual cannot override the organization CSV sum.
+            wrong = deepcopy(manifest)
+            wrong['grant_diff']['totals']['after']['combined']['cumulative']['dollars'] = '30.11'
+            value = encode(wrong)
+            (root / 'manifest.json').write_bytes(value)
+            checks = []
+            with self.assertRaises(ValueError):
+                daily.staging_handoff({**env, 'BUILT_MANIFEST_SHA256': digest(value)}, inputs, checks.append)
+            self.assertEqual(checks[-1], 'downloads')
+            (root / 'manifest.json').write_bytes(raw)
             baseline_urls = [self.base('live') + name for name in ('manifest.json', report, 'tables/grant_review.json')]
             live = json.loads(self.responses[SITE])
             moved = encode(dict(live, release_id='next', manifest_url=DATA + '/releases/next/manifest.json',
@@ -1087,6 +1097,56 @@ class StagingGateTests(unittest.TestCase):
         self.pin_legacy(prior)
         gate.verify(self.approval(), self.inputs, self.fetch)
         before['current_dollars'] = None
+        self.rejected()
+
+    def test_component_rounding_does_not_replace_organization_totals(self):
+        for raw, rounded, total in [('1.000', '1.00', '4.00'), ('1.003', '1.00', '4.01'),
+                                    ('1.004', '1.00', '4.02'), ('1.005', '1.01', '4.02')]:
+            with self.subTest(raw=raw):
+                values = dict(self.snapshot['NSF'][0][2], total_loss=rounded)
+                self.snapshot['NSF'] = [[str(i), 'termination_date', values] for i in range(4)]
+                combined = str(Decimal(total) + Decimal('10.01'))
+                for totals in self.diff['totals'].values():
+                    for scope in ('current', 'cumulative'):
+                        totals['NSF'][scope].update(grants=4, dollars=total)
+                        totals['combined'][scope].update(grants=6, dollars=combined)
+                full = Decimal(raw) * 4
+                self.pin_organizations(nsf=','.join([f'{full},4,0,0'] * 2),
+                                       combined=','.join([f'{full + Decimal("10.01")},6,0,0'] * 2))
+                self.pin_legacy(self.prior_snapshot())
+                self.set_diff()
+                gate.verify(self.approval(), self.inputs, self.fetch)
+        # Inside the rounding bound, but wrong against the pinned baseline downloads.
+        wrong = deepcopy(self.diff['totals'])
+        wrong['before']['NSF']['current']['dollars'] = '4.03'
+        wrong['before']['combined']['current']['dollars'] = '14.04'
+        self.rejected(totals=wrong)
+        self.pin_snapshot(self.prior_snapshot())
+        # Four rounded rows cannot explain a three-cent error, even with no movement.
+        wrong = deepcopy(self.diff['totals'])
+        for totals in wrong.values():
+            totals['NSF']['current']['dollars'] = '4.01'
+            totals['combined']['current']['dollars'] = '14.02'
+        self.rejected(totals=wrong)
+
+    def test_rounding_movement_tracks_only_contributing_components(self):
+        self.earlier_cutoff()
+        values = dict(self.snapshot['NSF'][0][2], date='2026-12-12', total_loss='1.00')
+        self.snapshot['NSF'] = [[str(i), 'termination_date', values] for i in range(4)]
+        before, after = self.diff['totals']['before'], self.diff['totals']['after']
+        for scope in ('current', 'cumulative'):
+            before['NSF'][scope].update(grants=0, dollars='0.00')
+            before['combined'][scope].update(grants=2, dollars='10.01')
+            after['NSF'][scope].update(grants=4, dollars='4.02')
+            after['combined'][scope].update(grants=6, dollars='14.03')
+        self.pin_snapshot(self.prior_snapshot())
+        self.set_diff()
+        gate.verify(self.approval(), self.inputs, self.fetch)
+        values['date'] = '2026-12-01'
+        for scope in ('current', 'cumulative'):
+            before['NSF'][scope].update(grants=4, dollars='4.00')
+            before['combined'][scope].update(grants=6, dollars='14.01')
+        self.pin_snapshot(self.prior_snapshot())
         self.rejected()
 
     def test_unchanged_snapshot_must_explain_residual_dollars(self):

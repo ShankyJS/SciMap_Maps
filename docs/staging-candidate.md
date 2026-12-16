@@ -78,6 +78,13 @@ expanding the allowlist. For `release-validation`, check the `candidate`
 manifest, metric definitions, point policy and tile descriptors against the
 website builder. Scientific and release validation must both be `passed`.
 
+For `comparison`, the producer rounds individual review amounts to cents
+but sums full-precision organization amounts before rounding. The check
+bounds the resulting difference by half a cent per contributing rounded
+amount plus final rounding. Unchanged amounts cancel when checking movement
+between cutoffs. This bound does not apply to `downloads`: organization
+sums must match the reported totals exactly after rounding once.
+
 A failure before POST means no card. A reused review, uncertain POST or failed
 readback is not success: inspect the Worker and Slack before another dispatch.
 Do not retry blindly. **Approve** and authorized **Publish** on the Slack card
