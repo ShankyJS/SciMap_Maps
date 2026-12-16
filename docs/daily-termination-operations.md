@@ -46,7 +46,9 @@ agreement; no invented expiry or automatic retirement is enabled.
 
 ## Workflow setup and enablement
 
-The workflow is committed for review. It runs on GitHub-hosted `ubuntu-latest`.
+This section covers the `daily` target. The [staging target](staging-candidate.md) has separate prerequisites and storage.
+
+The workflow runs on GitHub-hosted `ubuntu-latest`.
 This change does not register a runner. Scheduled execution remains off until
 `SCIMAP_DAILY_ENABLED=true`. A manual run first requires
 `SCIMAP_RUNTIME_READY=true`, which means the team accepts GitHub-hosted runs.

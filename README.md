@@ -161,10 +161,10 @@ NIH\_raw: large file of active NIH grants for fiscal year 2024 downloaded from R
 
 ## Scientific tooling CI
 
-`termination-validation.yml` runs the standard-library regression suite on pull requests to main, pushes to main and manual dispatch with Python 3.12 and 3.13, retaining the verbose test log as a workflow artifact. It requires no credentials and sends no live Slack messages. Run locally with Ruby on `PATH` for the workflow YAML checks:
+`termination-validation.yml` runs the standard-library regression suite on pull requests to main, pushes to main and manual dispatch with Python 3.12 and 3.13, retaining the verbose test log as a workflow artifact. It requires no credentials and sends no live Slack messages. On Linux in GitHub Actions, the staging isolation check runs a fixture in Docker; local runs skip that check. Run locally with Ruby on `PATH` for the workflow YAML checks:
 
 ```bash
 python3 -m unittest discover -s scripts -p 'test_*.py' -v
 ```
 
-This checks ingestion, comparisons, validation and alerts using fixtures and mocked network calls. The selector’s public readback check uses a loopback HTTP server to verify the request header without contacting staging. The suite does not run the full R model or approve a dataset; the separate pinned-R offline run and `run-report.json` provide that evidence. For the pinned selector check in CI, see the [release tooling notes](docs/daily-terminations-runbook.md#release-tooling-pins). For publication, see [production promotion and rollback](docs/daily-terminations-runbook.md#promote-and-roll-back) or [staging Slack publication](docs/staging-termination-publish.md#dispatch-and-verification).
+This checks ingestion, comparisons, validation and alerts using fixtures and mocked network calls. The selector’s public readback check uses a loopback HTTP server to verify the request header without contacting staging. The suite does not run the full R model or approve a dataset; the separate pinned-R offline run and `run-report.json` provide that evidence. For the pinned selector check in CI, see the [release tooling notes](docs/daily-terminations-runbook.md#release-tooling-pins). For a staging preview without changing a pointer, see the [daily staging target and its prerequisites](docs/staging-candidate.md). For publication, see [production promotion and rollback](docs/daily-terminations-runbook.md#promote-and-roll-back) or [staging Slack publication](docs/staging-termination-publish.md#dispatch-and-verification).
