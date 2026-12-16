@@ -364,16 +364,18 @@ def staging_run(env):
     return f"staging-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
 
 
-def staging_handoff(env, inputs):
+def staging_handoff(env, inputs, check=lambda label: None):
     import fetch_daily_inputs as sources
     import verify_staging_candidate as gate
     from hashlib import file_digest, sha256
     from staging_tiles import check_tile
 
+    check('identity')
     revisions = approved_revisions(env, inputs)
     run = staging_run(env)
     root = Path(env['RUNNER_TEMP']) / run / 'release'
     gate.require(not root.parent.is_symlink() and not root.is_symlink())
+    check('inventory')
     paths = gate.parse(env['PUBLIC_RELEASE_PATHS'])
     gate.require(isinstance(paths, list) and gate.PUBLIC_FILES < set(paths) and len(set(paths)) == len(paths))
     digests = {}
@@ -401,19 +403,25 @@ def staging_handoff(env, inputs):
         members[name] = sorted(path for path in digests if re.fullmatch(pattern, path.as_posix()))
     allowed = [Path('manifest.json'), *(path for matched in members.values() for path in matched)]
     gate.require(all(members.values()) and len(allowed) == len(digests) and set(allowed) == set(digests))
+    check('manifest-identity')
     raw = gate.checked((root / 'manifest.json').read_bytes(), env['BUILT_MANIFEST_SHA256'])
     manifest = gate.parse(raw)
     gate.require(manifest['as_of'] == env['REQUESTED_CUTOFF'])
     gate.check_code(manifest, revisions)
+    check('release-validation')
     report = gate.check_release(manifest, run, lambda name: (root / name).read_bytes())
+    check('privacy')
     private = {sources.read_lock(sources.LOCK)[sources.COUNTY_NAME][1], report['report_sha256']}
     gate.require(all(digest.hexdigest() not in private for digest in digests.values()))
+    check('comparison')
     gate.comparison(manifest, lambda name: (root / name).read_bytes(), gate.get)
+    check('public-json')
     for name in gate.PUBLIC_JSON - {'inputs/scientific-run.json', 'inputs/analysis-files.json',
                                     'tables/grant_review.json', 'tables/grant_changes.json'}:
         gate.check_public_json(name, gate.parse((root / name).read_bytes()))
     pinned = set()
 
+    check('artifacts-and-tiles')
     for entry in gate.artifact_entries(manifest):
         name = entry['path']
         matched = members[name]
@@ -430,9 +438,12 @@ def staging_handoff(env, inputs):
         gate.require(tree.hexdigest() == entry['sha256'])
         pinned.add(name)
     gate.require(pinned == set(paths))
+    check('downloads')
     gate.check_downloads(root, manifest, report)
+    check('live-selection')
     diff = manifest['grant_diff']
     gate.live_selection(gate.get, diff['baseline_release_id'], diff['baseline_manifest_sha256'])
+    check('public-copy')
     ready = root.parent / 'public'
     ready.mkdir()
     for path in allowed:
@@ -534,12 +545,16 @@ def main():
     if len(sys.argv) == 2 and sys.argv[1] in staging:
         import verify_staging_candidate as gate
         stage = staging[sys.argv[1]]
-        network = (gate.get,) if stage in (staging_publish, staging_preview, staging_review) else ()
+        checks = []
+        args = (gate.get,) if stage in (staging_publish, staging_preview, staging_review) else ()
+        if stage is staging_handoff:
+            args = (checks.append,)
         try:
             event = gate.parse(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes())
-            stage(os.environ, event['inputs'], *network)
+            stage(os.environ, event['inputs'], *args)
         except Exception:
-            sys.exit(f'{sys.argv[1][2:]} failed. See docs/staging-candidate.md before retrying.')
+            label = f' ({checks[-1]})' if checks else ''
+            sys.exit(f'{sys.argv[1][2:]} failed{label}. See docs/staging-candidate.md before retrying.')
     else:
         run(parse_args())
 

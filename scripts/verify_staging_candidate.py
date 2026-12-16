@@ -321,9 +321,12 @@ def check_evidence(validation):
             require((item['problem_count'] > 0) == (item['status'] == 'warning'))
 
 
+TILE_LEVELS = {'states': ('state', 7), 'counties': ('FIPS', 9), 'districts': ('GEOID', 9)}
+
+
 def check_manifest(manifest, report):
-    require(manifest.keys() == MANIFEST_KEYS and manifest['status'] == 'validated')
-    require(type(manifest['schema_version']) is int
+    require(manifest.keys() == MANIFEST_KEYS and manifest['status'] == 'candidate')
+    require(type(manifest['schema_version']) is int and manifest['schema_version'] == 1
             and manifest['reporting_week'] == reporting_week(date.fromisoformat(manifest['as_of'])).isoformat()
             and isinstance(manifest['created_at'], str))
     require(matches(manifest['code'], {repo: PUBLIC_RUN['code'] for repo in ('scimap', 'SciMap_Maps')}))
@@ -338,28 +341,41 @@ def check_manifest(manifest, report):
     require(isinstance(manifest['sources'], dict) and manifest['sources'].items() <= report['sources'].items())
     check_freshness(manifest['sources'], date.fromisoformat(manifest['as_of']))
     require(matches(manifest['limitations'], [lambda item: isinstance(item, str)]))
-    points = manifest['institution_points']
-    require(isinstance(points, dict) and points.keys() <= {'minimum_current_loss_dollars', 'requires_positive_current_grant_count'}
-            and finite(points.get('minimum_current_loss_dollars', 0))
-            and type(points.get('requires_positive_current_grant_count', True)) is bool)
-    require(matches(manifest['metrics'], (NAME, metric)))
-    for entry in artifact_entries(manifest):
+    require(matches(manifest['institution_points'], {
+        'minimum_current_loss_dollars': lambda value: value == 0.005,
+        'requires_positive_current_grant_count': lambda value: value is True,
+        'description': re.escape('Suppress sub-half-cent numerical residues; never invent grant counts. Scientific CSVs are unchanged.'),
+    }))
+    require(matches(manifest['metrics'], {
+        'overall': {'description': 'Cumulative impact that does not decrease after restoration',
+                    'tile_property': 'terminated_econ_loss'},
+        'current': {'description': 'Impact still active after restorations',
+                    'tile_property': 'terminated_current_econ_loss',
+                    'tables': lambda value: value is True, 'institutions': lambda value: value is True},
+    }))
+    tiles = manifest['artifacts'].get('tiles')
+    require(isinstance(tiles, dict) and tiles.keys() == TILE_LEVELS.keys())
+    for level, (identifier, maximum) in TILE_LEVELS.items():
+        require(matches(tiles[level], {
+            'path': re.escape(f'tiles/{level}/{{z}}/{{x}}/{{y}}.pbf'), 'layer': f'terminations_{level}',
+            'id_property': identifier, 'min_zoom': int, 'max_zoom': int, 'sha256': SHA, 'file_count': int,
+        }))
+        require(tiles[level]['min_zoom'] == 0 and tiles[level]['max_zoom'] == maximum and tiles[level]['file_count'] > 0)
+    for entry in artifact_entries(manifest, include_tiles=False):
         require(isinstance(entry, dict) and {'path', 'sha256'} <= entry.keys() <= {'path', 'sha256', 'bytes', 'file_count', 'rows'}
                 and matches(entry['sha256'], SHA) and isinstance(entry['path'], str)
                 and all(matches(entry[key], int) for key in entry.keys() - {'path', 'sha256'}))
 
 
-def artifact_entries(manifest):
-    for group in manifest['artifacts'].values():
+def artifact_entries(manifest, *, include_tiles=True):
+    for key, group in manifest['artifacts'].items():
+        if key == 'tiles' and not include_tiles:
+            continue
         require(isinstance(group, dict))
         if 'path' in group:
             yield group
         else:
             yield from group.values()
-
-
-def metric(value):
-    return finite(value) or (bool(value) and matches(value, (NAME, metric)))
 
 
 def check_release(manifest, release_id, read, *, baseline=False):
