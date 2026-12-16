@@ -1,17 +1,38 @@
 import io
 from hashlib import sha256
 import unittest
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError, URLError
 
 import termination_reviews as reviews
 
-MANIFEST = b'{"release_id":"daily-1","as_of":"2026-10-26"}\n'
+MANIFEST = (b'{"release_id":"daily-1","as_of":"2026-10-26",'
+            b'"review_summary":{"release_id":"daily-1","schema_version":1}}\n')
 RECEIPT = {'release_id': 'daily-1', 'manifest_sha256': sha256(MANIFEST).hexdigest()}
-CONFIG = {'SCIMAP_OPERATIONS_URL': 'https://ops.example.org', 'SCIMAP_REVIEW_API_TOKEN': 'test-token'}
+CONFIG = {'SCIMAP_OPERATIONS_URL': 'https://ops.example.org', 'SCIMAP_REVIEW_API_TOKEN': 'test-token',
+          reviews.REVIEWERS_ENV: 'U11111111,U22222222,U33333333'}
 
 
 class ReviewDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(reviews, 'require_production_comparison'))
+
+    def test_production_requires_exactly_three_distinct_ids_and_never_routes_to_staging(self):
+        opener = Mock()
+        for ids in (None, '', 'U11111111', 'U11111111,U22222222', 'U11111111,U22222222,U11111111',
+                    'U11111111,U22222222,C33333333', 'U11111111,U22222222,U33333333,U44444444'):
+            config = CONFIG.copy()
+            if ids is None:
+                del config[reviews.REVIEWERS_ENV]
+            else:
+                config[reviews.REVIEWERS_ENV] = ids
+            with self.subTest(ids=ids), self.assertRaisesRegex(reviews.ReviewRequestError, 'three distinct'):
+                reviews.send(MANIFEST, RECEIPT, environ=config, opener=opener)
+        config = dict(CONFIG, SCIMAP_OPERATIONS_URL=reviews.TARGETS['staging'].operations_origin)
+        with self.assertRaisesRegex(reviews.ReviewRequestError, 'route'):
+            reviews.send(MANIFEST, RECEIPT, environ=config, opener=opener)
+        opener.assert_not_called()
+
     def test_retries_identical_bytes_until_service_returns_existing_review(self):
         slack_unavailable = HTTPError('https://ops.example.org/v1/reviews', 502, '', {},
                                      io.BytesIO(b'{"error":"slack_post_failed"}'))

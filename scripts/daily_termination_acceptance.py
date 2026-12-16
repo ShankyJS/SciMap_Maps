@@ -19,7 +19,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / '.github' / 'workflows' / 'daily-terminations.yml'
-WEBSITE_PIN = '9c138a1c69db053a6492606fb70d1b43191a5cbb'
+WEBSITE_PIN = 'bd746bfafe06f1d2b625a57db16c6c97ac7bf634'
 R2_ENV = {
     'R2_ACCESS_KEY_ID': '${{ secrets.R2_ACCESS_KEY_ID }}',
     'R2_SECRET_ACCESS_KEY': '${{ secrets.R2_SECRET_ACCESS_KEY }}',
@@ -172,7 +172,8 @@ def workflow_checks(text):
         'review_gate': check(
             daily_env.get('SCIMAP_REVIEW_CARDS_ENABLED') == '${{ vars.SCIMAP_REVIEW_CARDS_ENABLED }}'
             and daily_env.get('SCIMAP_OPERATIONS_URL') == '${{ vars.SCIMAP_OPERATIONS_URL }}'
-            and daily_env.get('SCIMAP_REVIEW_API_TOKEN') == '${{ secrets.SCIMAP_REVIEW_API_TOKEN }}',
+            and daily_env.get('SCIMAP_REVIEW_API_TOKEN') == '${{ secrets.SCIMAP_REVIEW_API_TOKEN }}'
+            and daily_env.get('SCIMAP_PRODUCTION_REVIEWER_IDS') == '${{ secrets.SCIMAP_PRODUCTION_REVIEWER_IDS }}',
             'daily review delivery uses the environment opt-in, Worker origin, and review token',
         ),
         'schedule_gate': check(

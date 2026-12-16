@@ -44,6 +44,76 @@ because its most recent event is old. Per-agency event dates and change flags
 remain in the scientific report/manifest. Final operating thresholds require team
 agreement; no invented expiry or automatic retirement is enabled.
 
+## Grant comparison for release review (S01 §§5–7; T06, T08, T10)
+
+`/review/<candidate-release-id>` can read `grant_diff` (schema version 1) in the
+candidate's immutable `terminations/releases/<candidate-release-id>/manifest.json`.
+This is additive; `review_summary` still has its previous meaning and shape.
+The daily publisher reads `https://scienceimpacts.org/termination-selection.json`
+before publication, matching the live `/grants` site. Before sending a production
+card, it rechecks the live release ID and digest and verifies both public grant tables. It verifies the
+selected manifest and its organization downloads by SHA-256. Neither the
+separate `website-release.json` rollback/test marker nor `latest-validated`
+is a fallback. Brief network failures are retried. For caught read or comparison
+errors, the private run log names the affected part and exception type.
+By default a local build reports candidate totals only and writes neither grant
+table. Pass `--compare-live` to read the public selection and build the same
+grant tables as `--publish` without credentials, uploads or pointer changes.
+`--publish` implies the comparison. See [daily review configuration](daily-terminations-runbook.md#enable-daily-slack-review-cards).
+
+**At website cutover:** update `PUBLIC_SELECTION` in `scripts/termination_grant_diff.py`
+and its selection test together with production `VITE_TERMINATION_SELECTION_URL`.
+Confirm both resolve the same release ID and manifest hash before building the
+next candidate. An existing comparison always names its original baseline.
+
+- `totals.before` and `totals.after` use the respective release's verified
+  organization tables at its reporting week. `NIH`, `NSF`, and `combined` each
+  have `current` and `cumulative` values (`grants`, `dollars`). These are the
+  published organization totals, the same numbers the live site shows. They
+  count records, including NIH subawards, so they are not a sum of the changed
+  grants and are not reconciled against the rows. Combined grants equal NIH plus
+  NSF. Combined dollars may differ from NIH plus NSF by one cent, because each
+  is rounded separately. Dollars are USD decimal strings. An unavailable side or
+  agency is `null`, distinct from a verified zero.
+- `counts` covers each changed `(agency, grant_id)` once. The rows are a JSON array
+  in `tables/grant_changes.json`, declared as `artifacts.tables.grant_changes`
+  with `path`, `bytes` and `sha256`. The review page and review senders
+  fetch and verify the table; `/grants` does not need it. NIH records match
+  `(grant_id, subgrant_id)`; NSF events match `(grant_id, date_status)`. A
+  restoration that adds an NSF event or changes a NIH date modifies the grant;
+  it does not insert a second grant. Insertions/deletions describe membership
+  in these release inputs, not awards issued or cancelled. Each item carries
+  before/after institution and impact, plus changed fields by composite record.
+  Source status labels are separate from Current and Cumulative membership
+  at the release cutoff. Current is a subset of Cumulative.
+- `status: not_available` has a reason code, null `counts` and no
+  `grant_changes` entry.
+  This includes a selected release without a verified grant snapshot. Verified
+  totals can still be shown independently. A complete comparison with no
+  changes has zero counts and an empty array in `grant_changes.json`.
+
+The comparison is public, like the rest of the release. If the candidate
+snapshot fails validation, publication can proceed without either grant table,
+but an enabled production review fails rather than sending an incomplete card.
+Otherwise the publisher includes `tables/grant_review.json`, declared in the
+manifest as `artifacts.tables.grant_review`, so the existing publisher uploads
+and verifies it. The next run uses the selected release's copy as its baseline
+after checking its SHA-256. It holds only the fields listed in `FIELDS` in
+`scripts/termination_grant_diff.py`. Never add raw source columns, run
+diagnostics or the private county input.
+
+### First comparison
+
+The release selected when this was added,
+`2026-10-23-s01-reviewed-20261118-guam-local`, is immutable and has no grant
+snapshot. Its review fields are committed in `scripts/baselines/` and pinned in
+`LEGACY_BASELINE` to that release ID, its manifest SHA-256 and the file's own
+SHA-256. They come from a rerun of the original code and inputs whose cleaned
+NIH and NSF files match the hashes in that release's scientific report. Any
+other release without a snapshot gives totals but no grant comparison. Remove
+the file and the pin once a release with a snapshot is live and rollback to the
+October release is no longer needed.
+
 ## Workflow setup and enablement
 
 This section covers the `daily` target. The [staging target](staging-candidate.md) has separate prerequisites and storage.

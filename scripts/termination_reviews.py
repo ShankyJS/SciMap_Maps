@@ -12,9 +12,11 @@ from urllib.request import ProxyHandler, Request, build_opener
 from select_published_termination_release import (
     MANIFEST_SHA256, OPERATIONS_URL_ENV, RefuseRedirects, TARGETS, operations_origin,
 )
+import termination_grant_diff as grant_diff
 import termination_notifications as notifications
 
 TOKEN_ENV = 'SCIMAP_REVIEW_API_TOKEN'
+REVIEWERS_ENV = 'SCIMAP_PRODUCTION_REVIEWER_IDS'
 # Pin the staging channel without exposing the workspace identifier in public logs.
 STAGING_CHANNEL_SHA256 = '224c1d27c1a39dfe843ed536865011e0698b0c86a12049ba6765c4789d5b8faa'
 
@@ -54,6 +56,21 @@ def review_body(manifest_bytes, receipt):
     return body
 
 
+def require_production_comparison(manifest):
+    base = f"{grant_diff.PUBLIC_BASE}/releases/{manifest['release_id']}"
+
+    def read(path):
+        return grant_diff.fetch(f'{base}/{path}')
+
+    try:
+        comparison = grant_diff.require_comparison(manifest, read)
+        grant_diff.read_table(manifest, 'grant_review', read)
+        if (comparison['baseline_release_id'], comparison['baseline_manifest_sha256']) != grant_diff.live_selection():
+            raise ReviewRequestError('Grant comparison baseline is no longer live')
+    except grant_diff.INPUT_ERRORS:
+        raise ReviewRequestError('Cannot verify production grant comparison') from None
+
+
 def staging_links(deployment, release_id):
     if not re.fullmatch('[0-9a-f]{8}', deployment) or not notifications.release_name(release_id):
         raise ReviewRequestError('Invalid staging preview')
@@ -77,10 +94,21 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
     if not re.fullmatch(r'[\x21-\x7e]{1,505}', token):
         raise ReviewRequestError(f'Invalid {TOKEN_ENV}')
     try:
-        url = f'{operations_origin(origin)}/v1/reviews'
+        origin = operations_origin(origin)
+        url = f'{origin}/v1/reviews'
         body = review_body(manifest_bytes, receipt)
         if staging:
             body.update(staging_links(staging_deployment, receipt['release_id']))
+        else:
+            if origin.rstrip('.') == TARGETS['staging'].operations_origin:
+                raise ReviewRequestError('Unexpected production route')
+            ids = environ.get(REVIEWERS_ENV, '').split(',')
+            if len(ids) != 3 or len(set(ids)) != 3 or not all(re.fullmatch('[UW][A-Z0-9]{8,}', i) for i in ids):
+                raise ReviewRequestError(f'Expected three distinct Slack IDs in {REVIEWERS_ENV}')
+            body['reviewerIds'] = ids
+            if 'comparisonUrl' not in body:
+                raise ReviewRequestError('Missing matching release review summary')
+            require_production_comparison(json.loads(manifest_bytes))
     except (ValueError, KeyError, TypeError, AttributeError):
         raise ReviewRequestError('Invalid operations origin or published manifest data') from None
     request = Request(url, data=json.dumps(body).encode(), method='POST', headers={

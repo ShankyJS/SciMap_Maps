@@ -22,13 +22,12 @@ not measured. The first manual run below is how the team confirms they fit.
 
 ## Release tooling pins
 
-Daily release tooling is pinned to `9c138a1c69db053a6492606fb70d1b43191a5cbb`,
-the comparison builder from https://github.com/clvcooke/scimap/pull/57. The
+Daily release tooling is pinned to `bd746bfafe06f1d2b625a57db16c6c97ac7bf634`. The
 builder emits a public projection instead of the raw run report. Before
 uploading, the publisher checks `--scientific-report` and rederives the public
-manifest's `review_summary` from that exact report. When a published
-manifest carries a version 1 `review_summary` for the same release, the
-Slack review card also links to its comparison page,
+manifest's `review_summary` from that exact report. The daily card requires both a matching
+version 1 `review_summary` and a [verified grant comparison](daily-termination-operations.md#grant-comparison-for-release-review-s01-57-t06-t08-t10).
+It links to the candidate map and
 `https://scienceimpacts.org/review/<release-id>`. The workflow still uses
 committed `data/` as its schema baseline, not a verified prior upstream capture.
 Source column changes are therefore reported as `not_compared`.
@@ -82,6 +81,7 @@ workflow have drained. Leave `SCIMAP_REVIEW_CARDS_ENABLED` unset or `false`.
 | `SCIMAP_RUNTIME_READY` | Repository variable | Operations owner, after the team accepts GitHub-hosted runs | Must be `true` or every run fails preflight. |
 | `SCIMAP_DAILY_ENABLED` | Repository variable | Operations owner, after this acceptance and team sign-off | Must be `true` before the 13:15 UTC schedule can start. Leave unset until then. |
 | `SCIMAP_OPERATIONS_URL` | Environment variable | Operations owner | Bare HTTPS origin of the production approval Worker. Shared by the daily review sender and Slack Publish. |
+| `SCIMAP_PRODUCTION_REVIEWER_IDS` | Environment secret | Operations owner | Three distinct Slack member IDs in provisioned order, comma-separated without spaces. |
 | `SCIMAP_REVIEW_CARDS_ENABLED` | Environment variable | Operations owner, only after review delivery is authorized | Defaults off. Only the exact value `true` enables cards. |
 | `SCIMAP_REVIEW_API_TOKEN` | Environment secret | Repository admin | Same value as the Worker’s `REVIEW_API_TOKEN`, not its `PUBLISH_EXECUTOR_TOKEN`. Provision only after the opt-in is live on `main`; the token does not enable cards by itself. |
 | `PUBLISH_EXECUTOR_TOKEN` | Environment secret | Repository admin, when Slack Publish is enabled | Same value as the scimap-operations `PUBLISH_EXECUTOR_TOKEN`. Only runs with a `publish_request_id` receive it. Leave unset until then. |
@@ -173,14 +173,17 @@ To rehearse Slack approval and website selection for an uploaded release, follow
    The first host serves the exact candidate preview; the second serves
    `/review/<release-id>` when the manifest has a matching `review_summary`.
 2. In `scimap-candidates` configure the `SCIMAP_OPERATIONS_URL` variable and
-   `SCIMAP_REVIEW_API_TOKEN` secret. Leave `SCIMAP_REVIEW_CARDS_ENABLED` unset or
-   `false` until delivery is authorized, then set it to `true`. With cards off
-   or either setting missing, the daily run skips cards without disabling alerts.
+   `SCIMAP_REVIEW_API_TOKEN` and `SCIMAP_PRODUCTION_REVIEWER_IDS` secrets.
+   Confirm the list matches the production Worker's full required set and that
+   the Worker requires all three approvals and a separate publisher.
+3. Leave `SCIMAP_REVIEW_CARDS_ENABLED` unset or `false` until authorized, then
+   set it to `true`. Disabled cards do not disable alerts. Enabled delivery
+   fails on missing configuration, invalid IDs or an unverifiable comparison.
 
 Only a non-historical candidate that passed upload verification, private
 receipt retention and `latest-validated` selection triggers a request. The
-request uses the verified manifest's cutoff and NIH/NSF freshness and lets the
-service choose all required reviewers. A network error or `502 slack_post_failed`
+request uses the verified manifest's cutoff and NIH/NSF freshness and sends
+all three IDs explicitly as `reviewerIds`. There is no staging fallback. A network error or `502 slack_post_failed`
 retries the same request up to twice; the service deduplicates by release ID and
 manifest hash. Never regenerate or edit the request to work around a conflict.
 
@@ -364,7 +367,7 @@ For a frozen snapshot, run locally instead of the workflow:
 python scripts/run_daily_terminations.py \
   --as-of YYYY-MM-DD --historical \
   --source-snapshot /approved/snapshot \
-  --scimap /path/to/scimap-at-9c138a1 \
+  --scimap /path/to/scimap-at-bd746bf \
   --source-baseline data --reference-output output \
   --county-commute /approved/county_commute_NIH.csv \
   --district-commute /approved/home_119_workTR.csv \
