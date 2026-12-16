@@ -39,7 +39,7 @@ receipt copy, digest entry, deployment approval or local sender is needed.
 - Set `SCIMAP_STAGING_PUBLIC_TILE_LAYERS` from the reviewed website definitions,
   not candidate tiles. Map each tile directory to allowed layers and public
   property types (`string`, `number`, `boolean`), for example
-  `{"states":{"states":{"id":"string"}}}` (format only).
+  `{"states":{"terminations_states":{"state":"string"}}}` (format only).
 
 ## Automatic handoff
 
@@ -70,6 +70,20 @@ receipt copy, digest entry, deployment approval or local sender is needed.
    without `grant_review` must match the exact legacy pins and public rows in
    `scripts/verify_staging_candidate.py`. Only then does it make one staging
    review POST and read back the Slack channel, message and release by identity.
+
+A handoff failure names the check, not the rejected data. For `inventory`,
+compare the release with the approved paths. Tile directories must contain
+only PBF files; exclude generated `metadata.json` before hashing, never by
+expanding the allowlist. For `release-validation`, check the `candidate`
+manifest, metric definitions, point policy and tile descriptors against the
+website builder. Scientific and release validation must both be `passed`.
+
+For `comparison`, the producer rounds individual review amounts to cents
+but sums full-precision organization amounts before rounding. The check
+bounds the resulting difference by half a cent per contributing rounded
+amount plus final rounding. Unchanged amounts cancel when checking movement
+between cutoffs. This bound does not apply to `downloads`: organization
+sums must match the reported totals exactly after rounding once.
 
 A failure before POST means no card. A reused review, uncertain POST or failed
 readback is not success: inspect the Worker and Slack before another dispatch.

@@ -32,6 +32,14 @@ PRODUCTION = DATA + '/website-release.json'
 LATEST = DATA + '/latest-validated.json'
 
 
+# Tippecanoe polygon tiles with one synthetic string ID per website layer.
+TILES = {
+    'states': ('state', 7, '1a4178020a137465726d696e6174696f6e735f7374617465732880201a057374617465'),
+    'counties': ('FIPS', 9, '1a4278020a157465726d696e6174696f6e735f636f756e746965732880201a0446495053'),
+    'districts': ('GEOID', 9, '1a4478020a167465726d696e6174696f6e735f6469737472696374732880201a0547454f4944'),
+}
+
+
 def digest(data):
     return sha256(data).hexdigest()
 
@@ -108,14 +116,29 @@ class StagingGateTests(unittest.TestCase):
                 self.diff['baseline_manifest_sha256'] = self.receipt['baseline']['manifest_sha256']
                 self.receipt['diff_sha256'] = digest(json.dumps(self.diff, sort_keys=True, separators=(',', ':')).encode())
             manifest = encode({
-                'schema_version': 1, 'created_at': '2026-12-15T12:00:00Z', 'status': 'validated', 'metrics': {},
-                'sources': {}, 'reporting_week': '2026-12-11', 'institution_points': {}, 'limitations': [],
+                'schema_version': 1, 'created_at': '2026-12-15T12:00:00Z', 'status': 'candidate',
+                'metrics': {
+                    'overall': dict(description='Cumulative impact that does not decrease after restoration',
+                                    tile_property='terminated_econ_loss'),
+                    'current': dict(description='Impact still active after restorations',
+                                    tile_property='terminated_current_econ_loss', tables=True, institutions=True),
+                },
+                'sources': sources, 'reporting_week': '2026-12-11', 'limitations': [],
+                'institution_points': {
+                    'minimum_current_loss_dollars': 0.005, 'requires_positive_current_grant_count': True,
+                    'description': 'Suppress sub-half-cent numerical residues; never invent grant counts. Scientific CSVs are unchanged.',
+                },
                 'release_id': name, 'approval_candidate': True, 'as_of': '2026-12-15',
                 **({'grant_diff': self.diff} if key == 'candidate' else {}),
-                'validation': {'status': 'passed'}, 'release_validation': {'status': 'passed'},
+                'validation': {'status': 'passed', 'warnings': validation['warnings']},
+                'release_validation': {'status': 'passed', 'warnings': []},
                 'code': {'SciMap_Maps': code, 'scimap': website},
                 'artifacts': {'inputs': {'scientific_run': {'path': 'inputs/scientific-run.json',
                                                            'sha256': digest(report)}},
+                              'tiles': {level: dict(path=f'tiles/{level}/{{z}}/{{x}}/{{y}}.pbf', layer=f'terminations_{level}',
+                                                    id_property=identifier, min_zoom=0, max_zoom=maximum,
+                                                    file_count=1, sha256='0' * 64)
+                                        for level, (identifier, maximum, _) in TILES.items()},
                               'tables': self.tables(base) if key == 'candidate' else {}},
             })
             self.responses[base + 'manifest.json'] = manifest
@@ -520,29 +543,56 @@ class StagingGateTests(unittest.TestCase):
             (root / report).write_bytes(encode(projection))
             manifest['artifacts']['inputs']['scientific_run']['sha256'] = digest(encode(projection))
             manifest['artifacts']['inputs']['analysis_files'] = artifact('inputs/analysis-files.json', encode(index))
-            polygon = bytes.fromhex('1a2a 7802 0a06 737461746573 1211 12020000 1803 2209 09000012140000140f '
-                                    '1a026964 22040a024d44 288020')
-            compressed = gzip.compress(polygon)
-
-            def tile_digest(first):
-                return digest(b'1/1/1.pbf\0' + sha256(first).digest() + b'10/1/1.pbf\0' + sha256(compressed).digest())
-
-            for tile, data in [('1/1/1', polygon), ('10/1/1', compressed)]:
-                path = root / f'tiles/states/{tile}.pbf'
+            tiles = manifest['artifacts']['tiles']
+            layers = {}
+            for level, (identifier, _, prefix) in TILES.items():
+                data = bytes.fromhex(prefix + '22040a024d441218180312020000221009e4219c1e1a00e401e3010000e3010f')
+                path = root / f'tiles/{level}/0/0/0.pbf'
                 path.parent.mkdir(parents=True)
-                path.write_bytes(data)
-            tiles = 'tiles/states/{z}/{x}/{y}.pbf'
-            manifest['artifacts']['tiles'] = {'states': {'path': tiles, 'file_count': 2, 'sha256': tile_digest(polygon)}}
+                path.write_bytes(gzip.compress(data))
+                layers[level] = {f'terminations_{level}': {identifier: 'string'}}
+                tiles[level]['sha256'] = digest(b'0/0/0.pbf\0' + sha256(path.read_bytes()).digest())
+            compressed = (root / 'tiles/states/0/0/0.pbf').read_bytes()
+            polygon = gzip.decompress(compressed)
+            path = root / 'tiles/states/1/1/1.pbf'
+            path.parent.mkdir(parents=True)
+            path.write_bytes(polygon)
+
+            def tile_digest(second):
+                return digest(b'0/0/0.pbf\0' + sha256(compressed).digest() + b'1/1/1.pbf\0' + sha256(second).digest())
+
+            tiles['states'].update(file_count=2, sha256=tile_digest(polygon))
+            extra.extend(entry['path'] for entry in tiles.values())
             raw = encode(manifest)
             (root / 'manifest.json').write_bytes(raw)
             tables = ['tables/grant_changes.json', 'tables/grant_review.json']
             env = dict(RUNNER_TEMP=work, GITHUB_RUN_ID='1', GITHUB_RUN_ATTEMPT='1',
                        APPROVED_MAPS_SHA=inputs['maps_sha'], APPROVED_WEBSITE_SHA=inputs['website_sha'],
-                       REQUESTED_CUTOFF='2026-12-15', PUBLIC_TILE_LAYERS=json.dumps({'states': {'states': {'id': 'string'}}}),
-                       PUBLIC_RELEASE_PATHS=json.dumps([report, 'institutions.json', tiles, *tables, *extra]), BUILT_MANIFEST_SHA256=digest(raw))
+                       REQUESTED_CUTOFF='2026-12-15', PUBLIC_TILE_LAYERS=json.dumps(layers),
+                       PUBLIC_RELEASE_PATHS=json.dumps([report, 'institutions.json', *tables, *extra]), BUILT_MANIFEST_SHA256=digest(raw))
+            event = Path(work) / 'event.json'
+            event.write_bytes(encode({'inputs': inputs}))
+            for name in ('tiles/states/metadata.json', 'tiles/counties/unexpected.json'):
+                (root / name).write_bytes(encode({'generator_options': 'private'}))
+                with (patch.dict(os.environ, env, GITHUB_EVENT_PATH=str(event)),
+                      patch.object(sys, 'argv', ['run', '--staging-handoff']), self.assertRaises(SystemExit) as error):
+                    daily.main()
+                self.assertEqual(str(error.exception),
+                                 'staging-handoff failed (inventory). See docs/staging-candidate.md before retrying.')
+                (root / name).unlink()
             with self.assertRaises(ValueError):
                 daily.staging_handoff({**env, 'REQUESTED_CUTOFF': '2026-12-16'}, inputs)
             self.assertFalse((root.parent / 'public').exists())
+            # A plausible one-cent rounding residual cannot override the organization CSV sum.
+            wrong = deepcopy(manifest)
+            wrong['grant_diff']['totals']['after']['combined']['cumulative']['dollars'] = '30.11'
+            value = encode(wrong)
+            (root / 'manifest.json').write_bytes(value)
+            checks = []
+            with self.assertRaises(ValueError):
+                daily.staging_handoff({**env, 'BUILT_MANIFEST_SHA256': digest(value)}, inputs, checks.append)
+            self.assertEqual(checks[-1], 'downloads')
+            (root / 'manifest.json').write_bytes(raw)
             baseline_urls = [self.base('live') + name for name in ('manifest.json', report, 'tables/grant_review.json')]
             live = json.loads(self.responses[SITE])
             moved = encode(dict(live, release_id='next', manifest_url=DATA + '/releases/next/manifest.json',
@@ -689,8 +739,8 @@ class StagingGateTests(unittest.TestCase):
                 kept = path.read_bytes()
                 for data in (private, county, gzip.compress(county), gzip.compress(private),
                              gzip.compress(polygon.replace(b'states', b'secret')),
-                             gzip.compress(polygon.replace(b'id', b'xx')),
-                             gzip.compress(polygon.replace(b'\x0f\x1a', b'\x00\x1a')),
+                             gzip.compress(polygon.replace(b'\x05state', b'\x05other')),
+                             gzip.compress(polygon[:-1] + b'\x00'),
                              gzip.compress(polygon) + gzip.compress(county)):
                     path.write_bytes(data)
                     rehashed = deepcopy(manifest)
@@ -1049,6 +1099,56 @@ class StagingGateTests(unittest.TestCase):
         before['current_dollars'] = None
         self.rejected()
 
+    def test_component_rounding_does_not_replace_organization_totals(self):
+        for raw, rounded, total in [('1.000', '1.00', '4.00'), ('1.003', '1.00', '4.01'),
+                                    ('1.004', '1.00', '4.02'), ('1.005', '1.01', '4.02')]:
+            with self.subTest(raw=raw):
+                values = dict(self.snapshot['NSF'][0][2], total_loss=rounded)
+                self.snapshot['NSF'] = [[str(i), 'termination_date', values] for i in range(4)]
+                combined = str(Decimal(total) + Decimal('10.01'))
+                for totals in self.diff['totals'].values():
+                    for scope in ('current', 'cumulative'):
+                        totals['NSF'][scope].update(grants=4, dollars=total)
+                        totals['combined'][scope].update(grants=6, dollars=combined)
+                full = Decimal(raw) * 4
+                self.pin_organizations(nsf=','.join([f'{full},4,0,0'] * 2),
+                                       combined=','.join([f'{full + Decimal("10.01")},6,0,0'] * 2))
+                self.pin_legacy(self.prior_snapshot())
+                self.set_diff()
+                gate.verify(self.approval(), self.inputs, self.fetch)
+        # Inside the rounding bound, but wrong against the pinned baseline downloads.
+        wrong = deepcopy(self.diff['totals'])
+        wrong['before']['NSF']['current']['dollars'] = '4.03'
+        wrong['before']['combined']['current']['dollars'] = '14.04'
+        self.rejected(totals=wrong)
+        self.pin_snapshot(self.prior_snapshot())
+        # Four rounded rows cannot explain a three-cent error, even with no movement.
+        wrong = deepcopy(self.diff['totals'])
+        for totals in wrong.values():
+            totals['NSF']['current']['dollars'] = '4.01'
+            totals['combined']['current']['dollars'] = '14.02'
+        self.rejected(totals=wrong)
+
+    def test_rounding_movement_tracks_only_contributing_components(self):
+        self.earlier_cutoff()
+        values = dict(self.snapshot['NSF'][0][2], date='2026-12-12', total_loss='1.00')
+        self.snapshot['NSF'] = [[str(i), 'termination_date', values] for i in range(4)]
+        before, after = self.diff['totals']['before'], self.diff['totals']['after']
+        for scope in ('current', 'cumulative'):
+            before['NSF'][scope].update(grants=0, dollars='0.00')
+            before['combined'][scope].update(grants=2, dollars='10.01')
+            after['NSF'][scope].update(grants=4, dollars='4.02')
+            after['combined'][scope].update(grants=6, dollars='14.03')
+        self.pin_snapshot(self.prior_snapshot())
+        self.set_diff()
+        gate.verify(self.approval(), self.inputs, self.fetch)
+        values['date'] = '2026-12-01'
+        for scope in ('current', 'cumulative'):
+            before['NSF'][scope].update(grants=4, dollars='4.00')
+            before['combined'][scope].update(grants=6, dollars='14.01')
+        self.pin_snapshot(self.prior_snapshot())
+        self.rejected()
+
     def test_unchanged_snapshot_must_explain_residual_dollars(self):
         self.snapshot['NSF'][0][2]['total_loss'] = '700.00'
         self.rejected()
@@ -1322,8 +1422,21 @@ class StagingGateTests(unittest.TestCase):
 
     def invalid_manifests(self, manifest):
         yield dict(manifest, status='failed')
-        for threshold in (float('nan'), float('inf'), float('-inf')):
-            yield dict(manifest, institution_points={'minimum_current_loss_dollars': threshold})
+        yield dict(manifest, status='validated')
+        yield dict(manifest, metrics={})
+        for section, changes in [('current', dict(tables=1)), ('current', dict(institutions=False)),
+                                 ('overall', dict(description='private')), ('current', dict(tile_property='wrong'))]:
+            modified = deepcopy(manifest)
+            modified['metrics'][section].update(changes)
+            yield modified
+        for changes in (dict(description='private'), dict(requires_positive_current_grant_count=1),
+                        *(dict(minimum_current_loss_dollars=v) for v in (0, '0.005', float('nan'), float('inf'), float('-inf')))):
+            yield dict(manifest, institution_points={**manifest['institution_points'], **changes})
+        for changes in (dict(min_zoom=False), dict(max_zoom=7.0), dict(max_zoom=9), dict(id_property='FIPS'),
+                        dict(layer='states'), dict(path='tiles/counties/{z}/{x}/{y}.pbf'), dict(extra='private')):
+            modified = deepcopy(manifest)
+            modified['artifacts']['tiles']['states'].update(changes)
+            yield modified
         yield dict(manifest, reporting_week='2026-12-04')
         yield dict(manifest, reporting_week='2026-12-15')
         yield dict(manifest, comparison={})

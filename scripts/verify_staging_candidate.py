@@ -321,9 +321,12 @@ def check_evidence(validation):
             require((item['problem_count'] > 0) == (item['status'] == 'warning'))
 
 
+TILE_LEVELS = {'states': ('state', 7), 'counties': ('FIPS', 9), 'districts': ('GEOID', 9)}
+
+
 def check_manifest(manifest, report):
-    require(manifest.keys() == MANIFEST_KEYS and manifest['status'] == 'validated')
-    require(type(manifest['schema_version']) is int
+    require(manifest.keys() == MANIFEST_KEYS and manifest['status'] == 'candidate')
+    require(type(manifest['schema_version']) is int and manifest['schema_version'] == 1
             and manifest['reporting_week'] == reporting_week(date.fromisoformat(manifest['as_of'])).isoformat()
             and isinstance(manifest['created_at'], str))
     require(matches(manifest['code'], {repo: PUBLIC_RUN['code'] for repo in ('scimap', 'SciMap_Maps')}))
@@ -338,28 +341,41 @@ def check_manifest(manifest, report):
     require(isinstance(manifest['sources'], dict) and manifest['sources'].items() <= report['sources'].items())
     check_freshness(manifest['sources'], date.fromisoformat(manifest['as_of']))
     require(matches(manifest['limitations'], [lambda item: isinstance(item, str)]))
-    points = manifest['institution_points']
-    require(isinstance(points, dict) and points.keys() <= {'minimum_current_loss_dollars', 'requires_positive_current_grant_count'}
-            and finite(points.get('minimum_current_loss_dollars', 0))
-            and type(points.get('requires_positive_current_grant_count', True)) is bool)
-    require(matches(manifest['metrics'], (NAME, metric)))
-    for entry in artifact_entries(manifest):
+    require(matches(manifest['institution_points'], {
+        'minimum_current_loss_dollars': lambda value: value == 0.005,
+        'requires_positive_current_grant_count': lambda value: value is True,
+        'description': re.escape('Suppress sub-half-cent numerical residues; never invent grant counts. Scientific CSVs are unchanged.'),
+    }))
+    require(matches(manifest['metrics'], {
+        'overall': {'description': 'Cumulative impact that does not decrease after restoration',
+                    'tile_property': 'terminated_econ_loss'},
+        'current': {'description': 'Impact still active after restorations',
+                    'tile_property': 'terminated_current_econ_loss',
+                    'tables': lambda value: value is True, 'institutions': lambda value: value is True},
+    }))
+    tiles = manifest['artifacts'].get('tiles')
+    require(isinstance(tiles, dict) and tiles.keys() == TILE_LEVELS.keys())
+    for level, (identifier, maximum) in TILE_LEVELS.items():
+        require(matches(tiles[level], {
+            'path': re.escape(f'tiles/{level}/{{z}}/{{x}}/{{y}}.pbf'), 'layer': f'terminations_{level}',
+            'id_property': identifier, 'min_zoom': int, 'max_zoom': int, 'sha256': SHA, 'file_count': int,
+        }))
+        require(tiles[level]['min_zoom'] == 0 and tiles[level]['max_zoom'] == maximum and tiles[level]['file_count'] > 0)
+    for entry in artifact_entries(manifest, include_tiles=False):
         require(isinstance(entry, dict) and {'path', 'sha256'} <= entry.keys() <= {'path', 'sha256', 'bytes', 'file_count', 'rows'}
                 and matches(entry['sha256'], SHA) and isinstance(entry['path'], str)
                 and all(matches(entry[key], int) for key in entry.keys() - {'path', 'sha256'}))
 
 
-def artifact_entries(manifest):
-    for group in manifest['artifacts'].values():
+def artifact_entries(manifest, *, include_tiles=True):
+    for key, group in manifest['artifacts'].items():
+        if key == 'tiles' and not include_tiles:
+            continue
         require(isinstance(group, dict))
         if 'path' in group:
             yield group
         else:
             yield from group.values()
-
-
-def metric(value):
-    return finite(value) or (bool(value) and matches(value, (NAME, metric)))
 
 
 def check_release(manifest, release_id, read, *, baseline=False):
@@ -432,20 +448,60 @@ def contribution(agency, components, scope, cutoff):
 
     if agency == 'NIH':
         if scope == 'current':
-            active = [item for item in components.values() if reached(item['latest_date_impacted'])
-                      and not reached(item['date_reinstated'])]
+            active = {key: item for key, item in components.items() if reached(item['latest_date_impacted'])
+                      and not reached(item['date_reinstated'])}
         else:
-            active = [item for item in components.values() if reached(item['earliest_date_impacted'])]
+            active = {key: item for key, item in components.items() if reached(item['earliest_date_impacted'])}
         units = len(active)
-        amounts = [item['current_loss'] for item in active]
+        amounts = {key: item['current_loss'] for key, item in active.items()}
     else:
         events = {key: item for key, item in components.items() if reached(item['date'])}
         if scope == 'cumulative':
             events.pop('reinstatement_date', None)
         units = int('termination_date' in events and 'reinstatement_date' not in events)
-        amounts = [item['total_loss'] for item in events.values()]
-    known = [value for value in amounts if value is not None]
-    return units, sum(known, Decimal(0)) if known or not amounts else None
+        amounts = {key: item['total_loss'] for key, item in events.items()}
+    known = {key: value for key, value in amounts.items() if value is not None}
+    amount = sum(known.values(), Decimal(0)) if known or not amounts else None
+    return units, amount, known
+
+
+def check_grant_totals(totals, baseline, snapshot, previous_cutoff, cutoff):
+    # Review rows are rendered to cents; organization downloads are summed before rounding.
+    half_cent = CENT / 2
+    for scope in ('current', 'cumulative'):
+        residuals = {}
+        rounded = {}
+        for side, records, as_of in (('before', baseline, previous_cutoff), ('after', snapshot, cutoff)):
+            sums = {}
+            residuals[side] = {}
+            rounded[side] = {}
+            for agency, grants in records.items():
+                count = 0
+                sums[agency] = Decimal(0)
+                rounded[side][agency] = set()
+                for grant, components in grants.items():
+                    units, amount, known = contribution(agency, components, scope, as_of)
+                    count += units
+                    if amount is not None:
+                        sums[agency] += amount
+                    rounded[side][agency].update((agency, grant, key, value) for key, value in known.items()
+                                                 if value.as_tuple().exponent == -2)
+                require(count == totals[side][agency][scope]['grants'])
+            sums['combined'] = sum(sums.values())
+            rounded[side]['combined'] = rounded[side]['NIH'] | rounded[side]['NSF']
+            for group, expected in sums.items():
+                actual = Decimal(totals[side][group][scope]['dollars'])
+                residuals[side][group] = actual - expected
+                n = len(rounded[side][group])
+                # At most half a cent per rounded component and one final rounding.
+                if n:
+                    require(abs(actual - expected) < (n + 1) * half_cent)
+                else:
+                    require(actual == comparison_value(expected))
+        for group in TOTALS:
+            # Unchanged contributions cancel; only changed amounts or cutoff membership add uncertainty.
+            moving = rounded['before'][group] ^ rounded['after'][group]
+            require(abs(residuals['after'][group] - residuals['before'][group]) <= CENT + len(moving) * half_cent)
 
 
 def grant_table(manifest, name, read):
@@ -557,10 +613,7 @@ def comparison(manifest, read, fetch):
     counts = {'insertions': 0, 'deletions': 0, 'modifications': 0}
     seen = set()
     cutoff = date.fromisoformat(manifest['as_of'])
-    remaining = {side: {agency: {scope: total['grants'] for scope, total in totals[agency].items()}
-                        for agency in AGENCY} for side, totals in diff['totals'].items()}
-    balances = {side: {agency: {scope: Decimal(total['dollars']) for scope, total in scopes.items()}
-                       for agency, scopes in totals.items()} for side, totals in diff['totals'].items()}
+    check_grant_totals(diff['totals'], baseline, snapshot, previous_cutoff, cutoff)
     for row in rows:
         require(isinstance(row, dict) and row.keys() == {'agency', 'grant_id', 'category', 'before', 'after', 'records'})
         key = row['agency'], row['grant_id']
@@ -580,31 +633,13 @@ def comparison(manifest, read, fetch):
                 records, as_of = (components, cutoff) if side == 'after' else (previous, previous_cutoff)
                 require(impact['institutions'] == sorted({v['org_name'] for v in records.values() if v['org_name']}))
                 for scope in ('current', 'cumulative'):
-                    units, amount = contribution(agency, records, scope, as_of)
+                    units, amount, _ = contribution(agency, records, scope, as_of)
                     require(bool(units) == impact[scope] and amount_value(impact[scope + '_dollars']) == amount)
-                    remaining[side][agency][scope] -= units
-                    if amount is not None:
-                        for group in (agency, 'combined'):
-                            balances[side][group][scope] -= amount
     require(all(type(count) is int for count in diff['counts'].values()) and counts == diff['counts'])
     for agency, grants in snapshot.items():
         require(baseline[agency].keys() == grants.keys())
         for grant, components in grants.items():
             require(comparison_components(baseline[agency][grant]) == comparison_components(components))
-    for scope in ('current', 'cumulative'):
-        for side, as_of, remaining_grants in (('after', cutoff, snapshot), ('before', previous_cutoff, baseline)):
-            sums = {}
-            for agency, grants in remaining_grants.items():
-                contributions = [contribution(agency, components, scope, as_of) for components in grants.values()]
-                count = sum(units for units, _ in contributions)
-                require(count == remaining[side][agency][scope])
-                sums[agency] = sum(amount for _, amount in contributions if amount is not None)
-            sums['combined'] = sum(sums.values())
-            for group, expected in sums.items():
-                balances[side][group][scope] -= expected
-                require(abs(balances[side][group][scope]) <= CENT)
-        for group in TOTALS:
-            require(abs(balances['after'][group][scope] - balances['before'][group][scope]) <= CENT)
     return prior_report
 
 
