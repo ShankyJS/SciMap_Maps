@@ -36,10 +36,10 @@ not measured. The first manual run below is how the team confirms they fit.
 
 Use the `clvcooke/scimap` checkout `ref` in the `candidate` job of the
 [daily workflow](../.github/workflows/daily-terminations.yml) for daily release tooling. The
-builder emits a public projection instead of the raw run report. Before
-uploading, the publisher checks `--scientific-report` and rederives the public
-manifest's `review_summary` from that exact report. The daily card requires both a matching
-version 1 `review_summary` and a [verified grant comparison](daily-termination-operations.md#grant-comparison-for-release-review-s01-57-t06-t08-t10).
+builder emits a public projection instead of the raw run report. The daily card requires a
+[verified grant comparison](daily-termination-operations.md#grant-comparison-for-release-review-s01-57-t06-t08-t10).
+It derives the comparison link from `grant_diff.candidate_release_id` when the
+legacy `review_summary` is absent. If present, that summary must still match.
 It links to the candidate map and
 `https://scienceimpacts.org/review/<release-id>`. The workflow still uses
 committed `data/` as its schema baseline, not a verified prior upstream capture.
@@ -183,7 +183,7 @@ To rehearse Slack approval and website selection for an uploaded release, follow
    `ALLOWED_PREVIEW_HOSTS` includes both `terminations-candidate.scimap.pages.dev`
    and `scienceimpacts.org` (comma-separated hostnames, no schemes or paths).
    The first host serves the exact candidate preview; the second serves
-   `/review/<release-id>` when the manifest has a matching `review_summary`.
+   `/review/<release-id>` for the verified grant comparison.
 2. In `scimap-candidates` configure the `SCIMAP_OPERATIONS_URL` variable and
    `SCIMAP_REVIEW_API_TOKEN` and `SCIMAP_PRODUCTION_REVIEWER_IDS` secrets.
    Confirm the list matches the production Worker's full required set and that
@@ -198,6 +198,13 @@ request uses the verified manifest's cutoff and NIH/NSF freshness and sends
 all three IDs explicitly as `reviewerIds`. There is no staging fallback. A network error or `502 slack_post_failed`
 retries the same request up to twice; the service deduplicates by release ID and
 manifest hash. Never regenerate or edit the request to work around a conflict.
+
+For the December 16 candidate only, **Recover December 16 termination review**
+on `main` checks the original receipt, pinned manifest, live comparison,
+latest pointer and Worker review status. Leave `send` off for verification.
+Only after a separate duplicate check and authorization, dispatch once with
+`send` enabled. Never retry an uncertain result. This workflow cannot build,
+select, approve or publish. All three approvals and separate Publish still apply.
 
 The card is the only review notification. Data-check and map-coverage
 warnings remain in the run diagnostics and summary; they do not post separate

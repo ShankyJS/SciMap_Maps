@@ -1,4 +1,5 @@
 import io
+import json
 from hashlib import sha256
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -16,6 +17,16 @@ CONFIG = {'SCIMAP_OPERATIONS_URL': 'https://ops.example.org', 'SCIMAP_REVIEW_API
 class ReviewDeliveryTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(reviews, 'require_production_comparison'))
+
+    def test_no_link_for_absent_or_mismatched_grant_comparison(self):
+        opener = Mock()
+        for diff in (None, {'schema_version': 1, 'candidate_release_id': 'other'},
+                     {'schema_version': 2, 'candidate_release_id': 'daily-1'}):
+            raw = json.dumps({'release_id': 'daily-1', 'as_of': '2026-10-26', 'grant_diff': diff}).encode()
+            receipt = dict(RECEIPT, manifest_sha256=sha256(raw).hexdigest())
+            with self.subTest(diff=diff), self.assertRaisesRegex(reviews.ReviewRequestError, 'comparison link'):
+                reviews.send(raw, receipt, environ=CONFIG, opener=opener)
+        opener.assert_not_called()
 
     def test_production_requires_exactly_three_distinct_ids_and_never_routes_to_staging(self):
         opener = Mock()

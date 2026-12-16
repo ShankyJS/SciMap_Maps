@@ -20,7 +20,7 @@ RELEASE_ID = '2026-10-26-daily-20261026T131500Z-1234abcd'
 
 class DailyTests(unittest.TestCase):
     def exercise(self, fail=None, publish=True, historical=False, *, reference_match=False,
-                 data_warning=False, coverage_warning=True, summary_release=RELEASE_ID,
+                 data_warning=False, coverage_warning=True, summary_release=None,
                  review_config=None, review_response=201, alert_delivered=True, grant_snapshot=True,
                  compare_live=False, review_failure=False):
         tmp = tempfile.TemporaryDirectory()
@@ -295,8 +295,8 @@ class DailyTests(unittest.TestCase):
         self.assertNotIn('/review/', '\n'.join(self.messages))
         self.assertEqual(self.requests, [])
 
-    def test_review_requires_matching_summary_and_grant_tables(self):
-        for options in ({'summary_release': None}, {'summary_release': 'other'}, {'grant_snapshot': False}):
+    def test_review_requires_matching_summary_if_present_and_valid_grant_tables(self):
+        for options in ({'summary_release': 'other'}, {'grant_snapshot': False}):
             with self.subTest(options=options):
                 _, _, report = self.exercise(review_failure=True, **options)
                 self.assertEqual(report['failed_stage'], 'review-request')
