@@ -21,7 +21,7 @@ RELEASE_ID = '2026-10-26-daily-20261026T131500Z-1234abcd'
 class DailyTests(unittest.TestCase):
     def exercise(self, fail=None, publish=True, historical=False, *, reference_match=False,
                  data_warning=False, coverage_warning=True, summary_release=None,
-                 review_config=None, review_response=201, alert_delivered=True, grant_snapshot=True,
+                 review_config=None, review_response=201, review_body=b'', alert_delivered=True, grant_snapshot=True,
                  compare_live=False, review_failure=False):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -117,12 +117,13 @@ class DailyTests(unittest.TestCase):
             baseline.return_value.open.side_effect = public_read
             self.requests = []
             response = opener.return_value.open.return_value
-            response.__enter__.return_value.status = 201
+            response.__enter__.return_value.status = review_response
+            response.__enter__.return_value.read.return_value = review_body
 
             def post(request, *, timeout):
                 self.assertEqual(calls[-1][0], 'latest')
                 self.requests.append(request)
-                if review_response != 201:
+                if review_response not in (200, 201):
                     raise HTTPError(request.full_url, review_response, 'refused', {},
                                     io.BytesIO(b'{"error":"invalid_comparison_url"}'))
                 return response
@@ -131,7 +132,7 @@ class DailyTests(unittest.TestCase):
             if fail:
                 with self.assertRaises(RuntimeError):
                     daily.run(args, executor)
-            elif review_response != 201 or review_failure:
+            elif review_response not in (200, 201) or review_failure:
                 with self.assertRaises(daily.reviews.ReviewRequestError):
                     daily.run(args, executor)
             else:
@@ -309,6 +310,19 @@ class DailyTests(unittest.TestCase):
             _, _, report = self.exercise(review_failure=True)
         self.assertFalse(self.requests)
         self.assertIn('no longer live', report['review_request_error'])
+
+    def test_active_release_suppresses_only_the_card(self):
+        with patch.object(daily, 'note') as note:
+            calls, _, report = self.exercise(review_response=200,
+                review_body=b'{"suppressed":true,"reason":"active_release"}')
+        self.assertEqual(calls[-1][0], 'latest')
+        self.assertEqual(report['status'], 'passed')
+        self.assertEqual(report['review_request'], 'suppressed')
+        self.assertEqual(report['review_request_reason'], 'active_release')
+        self.assertEqual(report['stages'][-1], {'stage': 'review-request', 'status': 'suppressed'})
+        note.assert_any_call('Slack review request suppressed: active_release')
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.messages, [])
 
     def test_review_cards_require_explicit_opt_in_even_with_credentials(self):
         for value in ('', 'false', 'TRUE', ' true '):

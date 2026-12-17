@@ -15,6 +15,7 @@ from select_published_termination_release import (
 import termination_grant_diff as grant_diff
 import termination_notifications as notifications
 
+SUPPRESSED = object()
 TOKEN_ENV = 'SCIMAP_REVIEW_API_TOKEN'
 REVIEWERS_ENV = 'SCIMAP_PRODUCTION_REVIEWER_IDS'
 # Pin the staging channel without exposing the workspace identifier in public logs.
@@ -126,7 +127,17 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
                         return (result.status == 200 and review['slackChannelId'] == channel and bool(review['slackMessageTs'])
                                 and all(review[key] == body[key] for key in ('releaseId', 'manifestSha256',
                                                                            'previewUrl', 'comparisonUrl', 'dataCutoff')))
-                if not staging and response.status in (200, 201):
+                if not staging and response.status == 200:
+                    try:
+                        payload = json.loads(response.read(65537))
+                    except ValueError:
+                        # Existing reviews historically required no JSON receipt.
+                        return True
+                    if (isinstance(payload, dict) and payload.get('suppressed') is True
+                            and payload.get('reason') == 'active_release'):
+                        return SUPPRESSED
+                    return True
+                if not staging and response.status == 201:
                     return True
                 raise ReviewRequestError(f'Review service returned HTTP {response.status}')
         except HTTPError as error:

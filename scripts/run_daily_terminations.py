@@ -280,7 +280,12 @@ def run(args, executor=execute):
                     review_stage['status'] = 'skipped'
                     report['review_request'] = 'skipped_disabled'
                     note('Skipping Slack review request: SCIMAP_REVIEW_CARDS_ENABLED is not true')
-                elif reviews.send(manifest_bytes, record):
+                elif (result := reviews.send(manifest_bytes, record)) is reviews.SUPPRESSED:
+                    review_stage['status'] = 'suppressed'
+                    report['review_request'] = 'suppressed'
+                    report['review_request_reason'] = 'active_release'
+                    note('Slack review request suppressed: active_release')
+                elif result:
                     review_stage['status'] = 'passed'
                     report['review_request'] = 'sent'
                     note('Slack review request accepted')

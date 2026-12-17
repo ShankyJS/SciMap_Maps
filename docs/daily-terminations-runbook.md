@@ -211,6 +211,12 @@ The card is the only review notification. Data-check and map-coverage
 warnings remain in the run diagnostics and summary; they do not post separate
 Slack alerts. Use the card and comparison page to review the candidate.
 
+When another production release is active, the service suppresses the card.
+The run passes, retaining the upload and `latest-validated` update. The report
+records `review_request: suppressed`, `review_request_reason: active_release`
+and a `suppressed` review stage. No alert or replacement card is sent. The next
+scheduled run after resolution can request a fresh card.
+
 If the card cannot be posted, the daily
 run fails at `review-request`, sends a short failure alert with the release ID
 and GitHub run link, and records the error in private `daily-report.json`.

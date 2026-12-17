@@ -51,11 +51,27 @@ class ReviewDeliveryTests(unittest.TestCase):
             reviews.send(MANIFEST, RECEIPT, environ=config, opener=opener)
         opener.assert_not_called()
 
+    def test_only_explicit_production_suppression_changes_success(self):
+        response = MagicMock()
+        response.__enter__.return_value.status = 200
+        opener = Mock(return_value=response)
+        for body in (b'', b'{}', b'{"suppressed":1,"reason":"active_release"}', b'{"suppressed":true}'):
+            response.__enter__.return_value.read.return_value = body
+            self.assertIs(reviews.send(MANIFEST, RECEIPT, environ=CONFIG, opener=opener), True)
+
+        staging = dict(SCIMAP_OPERATIONS_URL=reviews.TARGETS['staging'].operations_origin,
+                       SCIMAP_STAGING_CHANNEL_ID='sandbox', SCIMAP_STAGING_REVIEW_API_TOKEN='staging')
+        self.enterContext(patch.object(reviews, 'STAGING_CHANNEL_SHA256', sha256(b'sandbox').hexdigest()))
+        response.__enter__.return_value.read.return_value = b'{"suppressed":true,"reason":"active_release"}'
+        with self.assertRaisesRegex(reviews.ReviewRequestError, 'HTTP 200'):
+            reviews.send(MANIFEST, RECEIPT, environ=staging, opener=opener, staging_deployment='1234abcd')
+
     def test_retries_identical_bytes_until_service_returns_existing_review(self):
         slack_unavailable = HTTPError('https://ops.example.org/v1/reviews', 502, '', {},
                                      io.BytesIO(b'{"error":"slack_post_failed"}'))
         response = MagicMock()
         response.__enter__.return_value.status = 200
+        response.__enter__.return_value.read.return_value = b'{"review":{}}'
         opener = Mock(side_effect=[slack_unavailable, URLError('lost response'), response])
         self.assertTrue(reviews.send(MANIFEST, RECEIPT, environ=CONFIG, opener=opener, sleep=Mock()))
         first, second, third = (call.args[0] for call in opener.call_args_list)
