@@ -202,8 +202,9 @@ To rehearse Slack approval and website selection for an uploaded release, follow
 
 Only a non-historical candidate that passed upload verification, private
 receipt retention and `latest-validated` selection triggers a request. The
-request uses the verified manifest's cutoff and NIH/NSF freshness and sends
-all three IDs explicitly as `reviewerIds`. There is no staging fallback. A network error or `502 slack_post_failed`
+request includes the candidate cutoff, available NIH/NSF freshness, the optional
+[grant change summary](daily-termination-operations.md#grant-comparison-for-release-review-s01-57-t06-t08-t10)
+and all three IDs as `reviewerIds`. There is no staging fallback. A network error or `502 slack_post_failed`
 retries the same request up to twice; the service deduplicates by release ID and
 manifest hash. Never regenerate or edit the request to work around a conflict.
 
