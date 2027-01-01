@@ -15,7 +15,7 @@ from uuid import uuid4
 from compare_termination_rows import AGENCIES, CENT, _identity
 from select_published_termination_release import PUBLIC_BASE, RefuseRedirects, STAGING_RELEASES, TARGETS
 from termination_notifications import release_name
-from termination_reviews import review_links
+from termination_reviews import change_summary, review_links
 from validate_termination_outputs import (
     AGENCIES as SUFFIXES, GEO_MEASURES, LEVEL_KEYS, ORG_KEY, SOURCE_CONTRACT, Report,
     check_geography, check_institutions, reporting_week,
@@ -196,7 +196,7 @@ def verify(env, inputs, fetch=get):
     diff = manifest['grant_diff']
     checked(json.dumps(diff, sort_keys=True, separators=(',', ':'), allow_nan=False).encode(), receipt['diff_sha256'])
     require(diff['baseline_release_id'] == before and diff['baseline_manifest_sha256'] == baseline['manifest_sha256'])
-    prior_report = comparison(manifest, lambda path: fetch(f'{STAGING_RELEASES}/{after}/{path}'), fetch)
+    prior_report, changes = comparison(manifest, lambda path: fetch(f'{STAGING_RELEASES}/{after}/{path}'), fetch)
     check_receipt_outputs(baseline, prior_report)
     check_code(manifest, inputs)
     links = review_links(manifest, receipt['deployment'])
@@ -205,7 +205,7 @@ def verify(env, inputs, fetch=get):
     selections()
     now = time.time()
     require(type(receipt['expires']) is int and now < receipt['expires'] <= now + 86400)
-    return raw, candidate, receipt['deployment']
+    return raw, candidate, receipt['deployment'], changes
 
 
 def finite(value):
@@ -640,7 +640,7 @@ def comparison(manifest, read, fetch):
         require(baseline[agency].keys() == grants.keys())
         for grant, components in grants.items():
             require(comparison_components(baseline[agency][grant]) == comparison_components(components))
-    return prior_report
+    return prior_report, change_summary(manifest, previous_manifest['as_of'], rows)
 
 
 def check_code(manifest, inputs):

@@ -91,6 +91,13 @@ next candidate. An existing comparison always names its original baseline.
   totals can still be shown independently. A complete comparison with no
   changes has zero counts and an empty array in `grant_changes.json`.
 
+Slack review requests include `sources.changes` with the verified public
+manifest’s `as_of` date and the modified, added and removed grant counts.
+`spendingUpdated` counts modified grants with a `spent_at_disruption` change
+once, even when multiple subawards changed. Unknown spending detail omits
+that field. An unavailable or later public cutoff omits the summary without
+relaxing the existing comparison checks.
+
 The comparison is public, like the rest of the release. If the candidate
 snapshot fails validation, publication can proceed without either grant table,
 but an enabled production review fails rather than sending an incomplete card.

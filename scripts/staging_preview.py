@@ -107,7 +107,7 @@ def evidence(env, revisions, run, fetch):
         files[path] = fetch(base + path)
         return files[path]
 
-    prior = gate.comparison(manifest, read, fetch)
+    prior, _ = gate.comparison(manifest, read, fetch)
     changes = gate.parse(files['tables/grant_changes.json'])
     rendered = render(links, base, manifest, manifest_sha, changes)
 

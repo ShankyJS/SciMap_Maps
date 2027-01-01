@@ -235,13 +235,19 @@ def live_selection(get=fetch):
     return release_id, digest
 
 
-def load_baseline(get=fetch):
-    """Pin the public selection once, and verify both its manifest and artifacts."""
-    release_id, digest = live_selection(get)
+def baseline_manifest(release_id, digest, get):
     base = f'{PUBLIC_BASE}/releases/{release_id}'
     manifest = json.loads(verified(get(f'{base}/manifest.json'), digest))
     if manifest.get('release_id') != release_id or manifest.get('schema_version') != 1:
         raise ValueError('Selected manifest identity does not match the public selection')
+    return manifest
+
+
+def load_baseline(get=fetch):
+    """Pin the public selection once, and verify both its manifest and artifacts."""
+    release_id, digest = live_selection(get)
+    manifest = baseline_manifest(release_id, digest, get)
+    base = f'{PUBLIC_BASE}/releases/{release_id}'
     totals = org_totals(manifest, lambda path: get(f'{base}/{path}'))
     records = None
     try:
@@ -319,7 +325,7 @@ def require_comparison(manifest, read):
                     or abs(Decimal(combined['dollars']) - Decimal(nih['dollars']) - Decimal(nsf['dollars']))
                     > Decimal('0.01')):
                 raise ValueError('Combined totals do not match NIH and NSF')
-    return result
+    return result, grants
 
 
 def prepare(analysis: Path, release: Path, outputs):

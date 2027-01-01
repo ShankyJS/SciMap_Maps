@@ -876,6 +876,8 @@ class StagingGateTests(unittest.TestCase):
             self.assertEqual(body['manifestSha256'], env['BUILT_MANIFEST_SHA256'])
             self.assertEqual(body['releaseId'], 'staging-1-1')
             self.assertNotIn('reviewerIds', body)
+            self.assertEqual(body['sources']['changes'], {'publicCutoff': '2026-12-15', 'modified': 1,
+                                                         'added': 1, 'removed': 1, 'spendingUpdated': 0})
             status.update(body)
             self.assertEqual([body['previewUrl'], body['comparisonUrl']], self.calls[-5:-3])
             self.assertEqual([url.split('?')[0] for url in self.calls[-3:]], [SITE, PRODUCTION, LATEST])

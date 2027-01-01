@@ -14,9 +14,61 @@ CONFIG = {'SCIMAP_OPERATIONS_URL': 'https://ops.example.org', 'SCIMAP_REVIEW_API
           reviews.REVIEWERS_ENV: 'U11111111,U22222222,U33333333'}
 
 
+class ReviewSummaryTests(unittest.TestCase):
+    def deliver(self, grants, cutoff='2026-10-01', release='live', corrupt=False):
+        diff = reviews.grant_diff
+        public = json.dumps({'schema_version': 1, 'release_id': release, 'as_of': cutoff}).encode()
+        digest = sha256(public).hexdigest()
+        files = {'tables/grant_changes.json': json.dumps(grants).encode(), 'tables/grant_review.json': b'{}'}
+        tables = {name: {'path': path, 'bytes': len(files[path]), 'sha256': sha256(files[path]).hexdigest()}
+                  for name in ('grant_review', 'grant_changes') for path in [f'tables/{name}.json']}
+        totals = {agency: {model: {'grants': 0, 'dollars': '0.00'} for model in ('current', 'cumulative')}
+                  for agency in diff.ORG_DOWNLOADS}
+        comparison = dict(schema_version=1, status='compared', reason=None, baseline_release_id='live',
+                          baseline_manifest_sha256=digest, candidate_release_id='daily-1',
+                          counts=diff.count_categories(grants), totals=dict(before=totals, after=totals))
+        raw = json.dumps(dict(json.loads(MANIFEST), schema_version=1, grant_diff=comparison,
+                              artifacts={'tables': tables})).encode()
+        receipt = dict(RECEIPT, manifest_sha256=sha256(raw).hexdigest())
+        urls = {f'{diff.PUBLIC_BASE}/releases/daily-1/{path}': data for path, data in files.items()}
+        urls[f'{diff.PUBLIC_BASE}/releases/live/manifest.json'] = public + (b' ' if corrupt else b'')
+        response = MagicMock()
+        response.__enter__.return_value.status = 201
+        opener = Mock(return_value=response)
+        with patch.object(diff, 'fetch', side_effect=urls.__getitem__), patch.object(
+                diff, 'live_selection', return_value=('live', digest)):
+            self.assertTrue(reviews.send(raw, receipt, environ=CONFIG, opener=opener))
+        return json.loads(opener.call_args.args[0].data)
+
+    def test_large_comparison_counts_each_modified_grant_once(self):
+        spending = {'field': 'spent_at_disruption', 'before': '1.00', 'after': '2.00'}
+        other = {'field': 'current_loss', 'before': '3.00', 'after': '2.00'}
+        mixed = [{'changes': [other, spending]}, {'changes': [spending]}]
+        grants = [dict(agency='NIH', grant_id=str(i), category='modification',
+                       records=mixed if i < 2600 else [{'changes': [other]}]) for i in range(3250)]
+        for category, size in [('insertion', 2), ('deletion', 30)]:
+            grants.extend(dict(agency='NIH', grant_id=f'{category}-{i}', category=category, records=mixed)
+                          for i in range(size))
+        body = self.deliver(grants)
+        self.assertEqual(body['sources'], {'changes': {'publicCutoff': '2026-10-01', 'modified': 3250,
+                                                       'added': 2, 'removed': 30, 'spendingUpdated': 2600}})
+
+    def test_verified_zero_and_unavailable_evidence_are_distinct(self):
+        self.assertEqual(self.deliver([])['sources']['changes'], {'publicCutoff': '2026-10-01', 'modified': 0,
+                                                                 'added': 0, 'removed': 0, 'spendingUpdated': 0})
+        for options in ({'cutoff': None}, {'cutoff': '2026-02-30'}, {'cutoff': '2026-10-27'},
+                        {'release': 'other'}, {'corrupt': True}):
+            with self.subTest(options=options):
+                self.assertNotIn('sources', self.deliver([], **options))
+        for records in (None, [], [{'changes': []}], [{'changes': [{'field': 'spent_at_disruption'}]}]):
+            grant = dict(agency='NIH', grant_id='one', category='modification', records=records)
+            self.assertEqual(self.deliver([grant])['sources']['changes'], {
+                'publicCutoff': '2026-10-01', 'modified': 1, 'added': 0, 'removed': 0})
+
+
 class ReviewDeliveryTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(reviews, 'require_production_comparison'))
+        self.enterContext(patch.object(reviews, 'require_production_comparison', return_value=None))
 
     def test_no_link_for_absent_or_mismatched_grant_comparison(self):
         opener = Mock()

@@ -118,7 +118,9 @@ class GrantDiffTests(unittest.TestCase):
         self.assertEqual(body['artifacts']['tables']['grant_changes'], {
             'path': 'tables/grant_changes.json', 'bytes': len(rows), 'sha256': sha256(rows).hexdigest()})
         self.assertNotIn('grants', result)
-        self.assertIs(diff.require_comparison(body, lambda path: (self.release / path).read_bytes()), result)
+        comparison, verified_rows = diff.require_comparison(body, lambda path: (self.release / path).read_bytes())
+        self.assertIs(comparison, result)
+        self.assertEqual(verified_rows, json.loads(rows))
         self.assertEqual(result['counts'], {'modifications': 11, 'insertions': 1, 'deletions': 2})
         self.assertEqual(result['totals']['after'], EXPECTED_TOTALS)
         grants = {grant['grant_id']: grant for grant in json.loads(rows)}

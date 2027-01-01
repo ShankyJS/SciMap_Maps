@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+from datetime import date
 from hashlib import sha256
 from http.client import HTTPException
 from urllib.error import HTTPError
@@ -67,6 +68,64 @@ def review_body(manifest_bytes, receipt, staging_deployment=None):
     return body
 
 
+def spending_updates(grants):
+    fields = {spec.agency: {field.name for field in spec.fields} for spec in grant_diff.FIELDS}
+    count = 0
+    for grant in grants:
+        if grant['category'] != 'modification':
+            continue
+        updated = False
+        records = grant['records']
+        if not isinstance(records, list) or not records:
+            return None
+        for record in records:
+            changes = record['changes']
+            if not isinstance(changes, list) or not changes:
+                return None
+            for change in changes:
+                field = change['field']
+                if field not in fields[grant['agency']] or 'before' not in change or 'after' not in change:
+                    return None
+                if field == 'spent_at_disruption':
+                    before, after = change['before'], change['after']
+                    if any(v is not None and not re.fullmatch(r'-?\d+\.\d{2}', v) for v in (before, after)):
+                        return None
+                    updated |= before != after
+        count += updated
+    return count
+
+
+def change_summary(manifest, public_cutoff, grants):
+    """Project only verified comparison data, never infer changes from source totals."""
+    try:
+        cutoff = date.fromisoformat(public_cutoff)
+        if (cutoff.year < 100 or cutoff.isoformat() != public_cutoff
+                or cutoff > date.fromisoformat(manifest['as_of'])):
+            return None
+        counts = manifest['grant_diff']['counts']
+        if not all(type(n) is int and 0 <= n <= 100_000_000 for n in counts.values()):
+            return None
+        summary = {'publicCutoff': public_cutoff, 'modified': counts['modifications'],
+                   'added': counts['insertions'], 'removed': counts['deletions']}
+    except grant_diff.INPUT_ERRORS:
+        return None
+    try:
+        spending = spending_updates(grants)
+    except grant_diff.INPUT_ERRORS:
+        spending = None
+    if spending is not None:
+        summary['spendingUpdated'] = spending
+    return summary
+
+
+def public_cutoff(release_id, digest):
+    # Missing optional metadata must not block an otherwise valid review.
+    try:
+        return grant_diff.baseline_manifest(release_id, digest, grant_diff.fetch)['as_of']
+    except (*grant_diff.INPUT_ERRORS, RecursionError, OverflowError):
+        return None
+
+
 def require_production_comparison(manifest):
     base = f"{grant_diff.PUBLIC_BASE}/releases/{manifest['release_id']}"
 
@@ -74,15 +133,19 @@ def require_production_comparison(manifest):
         return grant_diff.fetch(f'{base}/{path}')
 
     try:
-        comparison = grant_diff.require_comparison(manifest, read)
+        comparison, grants = grant_diff.require_comparison(manifest, read)
         grant_diff.read_table(manifest, 'grant_review', read)
-        if (comparison['baseline_release_id'], comparison['baseline_manifest_sha256']) != grant_diff.live_selection():
+        baseline = comparison['baseline_release_id'], comparison['baseline_manifest_sha256']
+        changes = change_summary(manifest, public_cutoff(*baseline), grants)
+        if baseline != grant_diff.live_selection():
             raise ReviewRequestError('Grant comparison baseline is no longer live')
     except grant_diff.INPUT_ERRORS:
         raise ReviewRequestError('Cannot verify production grant comparison') from None
+    return changes
 
 
-def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time.sleep, staging_deployment=None):
+def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time.sleep, staging_deployment=None,
+         staging_changes=None):
     staging = staging_deployment is not None
     if staging:
         origin = TARGETS['staging'].operations_origin
@@ -108,7 +171,11 @@ def send(manifest_bytes, receipt, *, environ=os.environ, opener=None, sleep=time
             if len(ids) != 3 or len(set(ids)) != 3 or not all(re.fullmatch('[UW][A-Z0-9]{8,}', i) for i in ids):
                 raise ReviewRequestError(f'Expected three distinct Slack IDs in {REVIEWERS_ENV}')
             body['reviewerIds'] = ids
-            require_production_comparison(json.loads(manifest_bytes))
+            changes = require_production_comparison(json.loads(manifest_bytes))
+        else:
+            changes = staging_changes
+        if changes is not None:
+            body.setdefault('sources', {})['changes'] = changes
     except (ValueError, KeyError, TypeError, AttributeError):
         raise ReviewRequestError('Invalid operations origin or published manifest data') from None
     request = Request(url, data=json.dumps(body).encode(), method='POST', headers={

@@ -541,10 +541,11 @@ def staging_review(env, inputs, fetch, opener=None):
     import verify_staging_candidate as gate
 
     gate.require(env['SCIMAP_STAGING_REVIEW_CARDS_ENABLED'] == 'true')
-    manifest, candidate, deployment = gate.verify(env, approved_revisions(env, inputs), fetch)
+    manifest, candidate, deployment, changes = gate.verify(env, approved_revisions(env, inputs), fetch)
     gate.require(candidate['manifest_sha256'] == env['BUILT_MANIFEST_SHA256']
                  and candidate['release_id'] == staging_run(env) and deployment == env['STAGING_DEPLOYMENT'])
-    gate.require(reviews.send(manifest, candidate, environ=env, opener=opener, staging_deployment=deployment))
+    gate.require(reviews.send(manifest, candidate, environ=env, opener=opener, staging_deployment=deployment,
+                              staging_changes=changes))
 
 
 def main():

@@ -157,6 +157,7 @@ class DailyTests(unittest.TestCase):
                                         {field.name: None for field in spec.fields}]]
                           for spec in diff.FIELDS}).encode()
         manifest = json.dumps({'schema_version': 1, 'release_id': 'live', 'reporting_week': '2026-10-23',
+                               'as_of': '2026-10-24',
                                'grant_diff': {'schema_version': 1}, 'artifacts': {'tables': {'grant_review': {
                                    'path': 'tables/grant_review.json', 'bytes': len(old),
                                    'sha256': sha256(old).hexdigest()}}}}).encode()
@@ -245,6 +246,7 @@ class DailyTests(unittest.TestCase):
             'previewUrl': f'https://terminations-candidate.scimap.pages.dev/grants?release={RELEASE_ID}',
             'comparisonUrl': f'https://scienceimpacts.org/review/{RELEASE_ID}',
             'sources': {
+                'changes': {'publicCutoff': '2026-10-24', 'modified': 0, 'added': 2, 'removed': 2, 'spendingUpdated': 0},
                 'nih': {'latestEventDate': '2026-10-22', 'rows': 5736},
                 'nsf': {'latestEventDate': '2026-05-13', 'rows': 2018},
             },
